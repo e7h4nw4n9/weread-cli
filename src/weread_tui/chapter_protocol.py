@@ -22,13 +22,13 @@ def encode_id(value: str) -> str:
     return encoded + md5(encoded.encode()).hexdigest()[:3]
 
 
-def signature(fields: dict[str, str | int | bool]) -> str:
-    """按字段名排序并签署 fields，s 字段不参与计算。"""
+def signature(fields: dict[str, str | int | bool], *, safe: str = "-_.~") -> str:
+    """按字段名排序签署 fields，s 不参与计算；safe 指定 URL 编码中保留的标点。"""
     parts = []
     for key, value in sorted(fields.items()):
         if key != "s":
             text = str(value).lower() if isinstance(value, bool) else str(value)
-            parts.append(f"{key}={quote(text, safe='-_.~')}")
+            parts.append(f"{key}={quote(text, safe=safe)}")
     payload = "&".join(parts).encode()
     left = right = 0x15051505
     for index in range(len(payload) - 1, 0, -2):
