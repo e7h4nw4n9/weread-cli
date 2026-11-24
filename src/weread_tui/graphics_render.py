@@ -91,13 +91,14 @@ class RenderSession:
                 self._process = None
 
     async def paginate(self, source: str | PreparedDocument, *, stylesheet: str, images: dict[str, Path],
-                       width: int, height: int, font_size: int = 20, line_height: float = 1.6) -> int:
-        """按 source、样式、images、像素视口与 font_size/line_height 分页并保留位置映射。"""
+                       width: int, height: int, font_size: int = 20, line_height: float = 1.6,
+                       foreground: str = "#000000", background: str = "#ffffff") -> int:
+        """按 source、样式、images、像素视口与 字号行距及 foreground/background 配色分页并保留位置映射。"""
         prepared = source if isinstance(source, PreparedDocument) else None
         job = {
             "action": "paginate", "source": prepared.html if prepared is not None else source, "stylesheet": stylesheet,
             "images": {reference: str(path) for reference, path in images.items()}, "width": width, "height": height,
-            "font_size": font_size, "line_height": line_height,
+            "font_size": font_size, "line_height": line_height, "foreground": foreground, "background": background,
         }
         if prepared is not None:
             job["runs"] = {run_id: run.text for run_id, run in prepared.runs.items()}
@@ -115,11 +116,11 @@ class RenderSession:
             await self._run({"action": "rasterize", "index": index})
         return path
 
-    def keep_near(self, index: int) -> None:
-        """仅保留 index 及相邻页，限制一次阅读会话的栅格缓存。"""
+    def keep_pages(self, pages: set[int]) -> None:
+        """只保留可见窗口与邻页 pages 的栅格缓存，整章仅保留分页元数据。"""
         for path in self.directory.glob("page-*.png"):
             page_index = int(path.stem.split("-")[1])
-            if abs(page_index - index) > 1:
+            if page_index not in pages:
                 path.unlink(missing_ok=True)
 
     async def close(self) -> None:

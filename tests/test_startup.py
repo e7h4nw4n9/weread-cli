@@ -20,7 +20,7 @@ def test_terminal_replies_are_used_instead_of_terminal_name(protocol: str, initi
     original = termios.tcgetattr(slave)
     code = "from weread_tui.startup import probe_terminal, initialize_graphics; import json, sys; from dataclasses import asdict; probe=probe_terminal(timeout=.3); "
     if initialize:
-        code += "output=sys.__stdout__; initialize_graphics(probe); assert sys.__stdout__ is output; "
+        code += "output=sys.__stdout__; initialize_graphics(probe); assert sys.__stdout__ is output; from weread_tui.terminal import terminal_capabilities; caps=terminal_capabilities(); assert (caps.foreground,caps.background)==('#ffeedd','#001122'); "
     code += "print('RESULT'+json.dumps(asdict(probe)))"
     process = subprocess.Popen([sys.executable, "-c", code], stdin=slave, stdout=slave, stderr=slave,
                                env={**os.environ, "TERM_PROGRAM": "unsupported-name"})

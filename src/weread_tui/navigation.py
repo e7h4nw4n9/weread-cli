@@ -22,8 +22,12 @@ LOADING_BINDINGS = [*READING_BINDINGS, Binding("r", "reload", "重试读取")]
 
 GRAPHICS_BINDINGS = [
     *READING_BINDINGS,
-    Binding("l,right,pagedown,space", "next_page", "下一页", key_display="l/→"),
-    Binding("h,left,pageup", "previous_page", "上一页", key_display="h/←"),
+    Binding("j,down", "line_down", "向下滚动", key_display="j/↓"),
+    Binding("k,up", "line_up", "向上滚动", key_display="k/↑"),
+    Binding("l,right", "cursor(1)", "光标右移", key_display="l/→"),
+    Binding("h,left", "cursor(-1)", "光标左移", key_display="h/←"),
+    Binding("L,shift+l,pagedown,space", "next_page", "下一页", key_display="L"),
+    Binding("H,shift+h,pageup", "previous_page", "上一页", key_display="H"),
     Binding("plus,equals_sign,shift+plus,shift+equals_sign", "font(2)", "增大字号", key_display="+"),
     Binding("minus", "font(-2)", "缩小字号", key_display="-"),
     Binding("shift+up", "spacing(0.2)", "增大行距", key_display="Shift+↑"),

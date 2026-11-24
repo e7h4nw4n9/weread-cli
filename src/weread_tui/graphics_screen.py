@@ -6,15 +6,15 @@ import sqlite3
 
 from textual import events
 from textual.app import ComposeResult
-from textual.containers import Vertical
 from textual.screen import Screen
 from textual.widgets import Footer, Header, Static
 from textual.worker import WorkType
-from textual_image.widget import Image
+from textual_image.widget import AutoImage, Image, SixelImage
 
 from weread_tui.chapter_protocol import ContentError
 from weread_tui.graphics_render import RenderError, RenderSession
-from weread_tui.positions import ContentAnchor, PositionError
+from weread_tui.positions import ContentAnchor, PositionError, VisibleLine
+from weread_tui.continuous_pages import ContinuousPages
 from weread_tui.source_positions import prepare_document
 from weread_tui.resources import ImageResources
 from weread_tui.models import Chapter, ChapterDocument
@@ -32,8 +32,7 @@ class GraphicsScreen(Screen[Chapter | str | None]):
     BINDINGS = [*GRAPHICS_BINDINGS]
     DEFAULT_CSS = """
     GraphicsScreen #graphics-status { height: auto; padding: 0 1; }
-    GraphicsScreen #graphics-page { height: 1fr; width: 100%; align: center middle; }
-    GraphicsScreen Image { width: auto; height: auto; max-width: 100%; max-height: 100%; }
+
     """
 
     def __init__(self, provider: WereadProvider, document: ChapterDocument, capabilities: TerminalCapabilities,
@@ -53,7 +52,14 @@ class GraphicsScreen(Screen[Chapter | str | None]):
         self.font_size = 20
         self.line_height = 1.6
         self.rendered_settings = (20, 1.6)
-        self.picture = Image(id="page-image")
+        self.pages = ContinuousPages()
+        self._blank_picture = Image()
+        self.visible_lines: list[VisibleLine] = []
+        self.visible_characters = 0
+        self.has_displayed_content = False
+        self.pending_scroll_anchor: ContentAnchor | None = None
+        self.cursor_anchor: ContentAnchor | None = None
+        self.pending_cursor_anchor: ContentAnchor | None = None
         self.target_page = 0
         self.current_page = 0
         self.reading_anchor: ContentAnchor | None = None
@@ -82,8 +88,7 @@ class GraphicsScreen(Screen[Chapter | str | None]):
         """生成页图像区域及加载状态。"""
         yield Header()
         yield Static("正在进行图形排版…", id="graphics-status", markup=False)
-        with Vertical(id="graphics-page"):
-            yield self.picture
+        yield self.pages
         yield Footer()
 
     def on_mount(self) -> None:
@@ -98,7 +103,7 @@ class GraphicsScreen(Screen[Chapter | str | None]):
             capabilities = refresh_terminal_capabilities(event.size, event.pixel_size)
             if capabilities is not None:
                 self.capabilities = capabilities
-            self.picture.image = None
+            self.pages.release_images()
             self.start_render()
 
     def check_terminal_size(self) -> None:
@@ -108,14 +113,19 @@ class GraphicsScreen(Screen[Chapter | str | None]):
         capabilities = refresh_terminal_capabilities()
         if capabilities is not None and capabilities != self.capabilities:
             self.capabilities = capabilities
-            self.picture.image = None
+            self.pages.release_images()
             self.start_render()
 
     def start_render(self) -> None:
         """在后台生成当前章节的 PDF 和首张图片。"""
         if self.closing:
             return
+        if self.pages.user_scroll_pending and self.pending_scroll_anchor is None:
+            lines = self.pages.lines_at(self.pages.target_row)
+            if lines:
+                self.pending_scroll_anchor = self.reading_anchor = lines[0].anchor
         self.render_version += 1
+        self.pages.request_layout(self.render_version)
         self.rendering = True
         work: WorkType[None] = partial(self.render_chapter, self.reading_anchor, self.render_version)
         self.run_worker(work, group="graphics", exclusive=True)
@@ -129,6 +139,7 @@ class GraphicsScreen(Screen[Chapter | str | None]):
         font_size, line_height = self.font_size, self.line_height
         pending = RenderSession(self.provider.cache_root.parent / "render")
         self.pending = pending
+        previous: RenderSession | None = None
         try:
             if self.resources is None:
                 self.resources = await self.provider.get_images(self.document)
@@ -145,6 +156,7 @@ class GraphicsScreen(Screen[Chapter | str | None]):
                 width=area.width * self.capabilities.cell_width,
                 height=area.height * self.capabilities.cell_height,
                 font_size=font_size, line_height=line_height,
+                foreground=self.capabilities.foreground, background=self.capabilities.background,
             )
             if version != self.render_version or self.closing:
                 return
@@ -159,37 +171,36 @@ class GraphicsScreen(Screen[Chapter | str | None]):
                     raise
                 self.position_notice = f"无法准确恢复本地位置：{error}旧记录已保留，从章首显示。"
                 index, anchor = 0, None
-            path = await pending.page(index)
+            row = index * area.height
+            if anchor is not None:
+                row += int(pending.page_map.line_for(anchor).top // self.capabilities.cell_height)
+            row = max(0, min(row, (pending.page_count - 1) * area.height))
+            paths = await self.pages.load_visible(pending, row, area.height)
             if version != self.render_version or self.closing:
                 return
             previous = self.session
-            first_display = not previous.page_count
             self.session = pending
-            self.picture.image = path
-            self.current_page = self.target_page = index
-            # 连续重排沿用同一个字符，只有主动翻页才重新选取锚点。
+            self.current_page = self.target_page = row // area.height
             self.reading_anchor = anchor if anchor is not None else pending.page_map.first_anchor(index)
-            self.rendered_settings = (font_size, line_height)
-            self.update_status()
-            if first_display:
-                if self.resume_position is not None and self.resume_position.source == "cloud":
-                    # 未知阅读时间用 0 标记，不用本次抓取或恢复时间冒充。
-                    self.save_position(updated_at=self.resume_position.updated_at or 0.0)
-                elif self.saved_progress is None and self.resume_position is None:
-                    self.save_position()
-            await previous.close()
+            await self.pages.install(pending, area.height, self.capabilities.cell_height, version, row, paths)
+            if version == self.render_version and not self.closing:
+                self.rendered_settings = font_size, line_height
+                self.update_status()
         except (ContentError, ProviderError, RenderError, PositionError) as error:
             if version != self.render_version or self.closing:
                 return
             self.font_size, self.line_height = self.rendered_settings
             self.query_one("#graphics-status", Static).update(f"图形排版未完成：{error}")
         finally:
+            if previous is not None:
+                await previous.close()
             if pending is not self.session:
                 await pending.close()
             if self.pending is pending:
                 self.pending = None
-            if version == self.render_version:
+            if version == self.render_version and not self.closing:
                 self.rendering = False
+                self.pages.activate()
 
     def update_status(self) -> None:
         """显示实际书页及本次排版参数。"""
@@ -224,79 +235,152 @@ class GraphicsScreen(Screen[Chapter | str | None]):
         self.start_render()
 
     def action_font(self, offset: int) -> None:
-        """按 offset 调整字号，范围为 16 至 28 像素。"""
+        """按 offset 调整字号，范围为 8 至 40 像素。"""
         if self.session.page_map is None:
             self.notify("正在完成首次排版，请稍候。")
             return
-        target = min(28, max(16, self.font_size + offset))
+        target = min(40, max(8, self.font_size + offset))
         if target == self.font_size:
-            self.notify("字号范围为 16–28，已达到边界。")
+            self.notify("字号范围为 8–40，已达到边界。")
             return
         self.font_size = target
         self.reflow()
 
     def action_spacing(self, offset: float) -> None:
-        """按 offset 调整行高倍数，范围为 1.2 至 2.0。"""
+        """按 offset 调整行高倍数，范围为 0.2 至 4.0。"""
         if self.session.page_map is None:
             self.notify("正在完成首次排版，请稍候。")
             return
-        target = round(min(2.0, max(1.2, self.line_height + offset)), 1)
+        target = round(min(4.0, max(0.2, self.line_height + offset)), 1)
         if target == self.line_height:
-            self.notify("行距范围为 1.2–2.0，已达到边界。")
+            self.notify("行距范围为 0.2–4.0，已达到边界。")
             return
         self.line_height = target
         self.reflow()
 
-    async def show_page(self, index: int, version: int) -> None:
-        """显示 index 页；version 过期后不更新界面或报错。"""
-        session = self.session
-        try:
-            path = await session.page(index)
-            if version != self.render_version or self.closing:
-                return
-            changed = index != self.current_page
-            self.picture.image = path
-            self.current_page = index
-            assert session.page_map is not None
-            self.reading_anchor = session.page_map.first_anchor(index)
-            if changed:
-                self.position_notice = ""
-                self.save_position()
-            self.update_status()
-            for neighbour in (index - 1, index + 1):
-                if 0 <= neighbour < session.page_count:
-                    await session.page(neighbour)
-                    if version != self.render_version or self.closing:
-                        return
-            session.keep_near(index)
-        except RenderError as error:
-            if version != self.render_version or self.closing:
-                return
-            self.target_page = self.current_page
-            self.query_one("#graphics-status", Static).update(f"书页生成失败：{error}")
+    @property
+    def picture(self) -> AutoImage | SixelImage:
+        """当前视口首个布局页的图像；加载或关闭后返回空图像。"""
+        return self.pages.images.get(self.current_page, self._blank_picture)
 
-    def move_page(self, offset: int) -> None:
-        """按 offset 调整目标页，快速按键只保留最新目标。"""
-        if self.rendering:
-            self.notify("正在重排，请稍候。")
+    def on_continuous_pages_frame_changed(self, message: ContinuousPages.FrameChanged) -> None:
+        """message 来自实际显示帧；只为用户改变的可见内容更新时间。"""
+        if (self.closing or message.generation != self.pages.requested_generation
+                or message.version != self.pages.view_version):
             return
-        target = self.target_page + offset
-        if not self.session.page_count:
+        self.current_page = message.page
+        self.visible_lines = message.lines
+        self.visible_characters = sum(line.nonblank_characters for line in message.lines)
+        anchor = message.lines[0].anchor if message.lines else None
+        if message.remember:
+            # 滚轮与键盘滚动均接管尚未完成的字符定位。
+            self.pending_cursor_anchor = None
+        if message.rolled_back:
+            self.pending_scroll_anchor = None
+            self.pending_cursor_anchor = None
+            self.reading_anchor = self.saved_progress.anchor if self.saved_progress else anchor
+        elif self.pending_cursor_anchor is not None:
+            # 等待目标字素真正显示，不让同时到达的滚动帧覆盖光标目标。
+            pass
+        elif message.remember and not self.rendering and anchor is not None:
+            self.reading_anchor = anchor
+            self.position_notice = ""
+            if self.saved_progress is None or self.saved_progress.anchor != anchor:
+                self.save_position()
+            if message.row == self.pages.target_row:
+                self.pages.user_scroll_pending = False
+                self.pending_scroll_anchor = None
+        elif (not message.remember and self.pending_scroll_anchor is not None
+              and self.session.page_map is not None
+              and self.session.page_map.line_for(self.pending_scroll_anchor) in message.lines):
+            # 用户刚滚动就重排：实际显示新图后才提交请求的字符，而非记录重排时间。
+            if self.saved_progress is None or self.saved_progress.anchor != self.pending_scroll_anchor:
+                self.save_position()
+            self.pages.user_scroll_pending = False
+            self.pending_scroll_anchor = None
+        self.refresh_cursor()
+        if (self.pending_cursor_anchor is not None and self.cursor_anchor == self.pending_cursor_anchor
+                and self.pages.cursor.widget.display):
+            self.save_position()
+            self.pending_cursor_anchor = None
+        if not self.has_displayed_content and message.lines:
+            self.has_displayed_content = True
+            if self.reading_anchor is None:
+                self.reading_anchor = anchor
+            if self.resume_position is not None and self.resume_position.source == "cloud":
+                self.save_position(updated_at=self.resume_position.updated_at or 0.0)
+            elif self.saved_progress is None and self.resume_position is None:
+                self.save_position()
+        if not self.rendering:
+            self.update_status()
+
+    def refresh_cursor(self) -> None:
+        """按当前源锚点更新覆盖层；非文字页不伪造字符停靠点。"""
+        mapping = self.session.page_map
+        if mapping is None:
+            return
+        cell = mapping.character_for(self.reading_anchor) if self.reading_anchor else None
+        if self.pending_cursor_anchor is not None and (cell is None or not self.pages.character_visible(cell)):
+            self.pages.paint_cursor(None, self.capabilities.foreground)
+            return
+        if cell is None or not self.pages.character_visible(cell):
+            cell = next((character for character in mapping.characters if self.pages.character_visible(character)), None)
+        shown = self.pages.paint_cursor(cell, self.capabilities.foreground)
+        self.cursor_anchor = cell.anchor if cell is not None and shown else None
+
+    def action_cursor(self, offset: int) -> None:
+        """按 offset 移动一个原生字素，越过布局页时自动显示端点，不触发重排。"""
+        mapping = self.session.page_map
+        if self.rendering or mapping is None:
             self.notify("正在排版，请稍候。")
             return
+        if self.pages.user_scroll_pending:
+            lines = self.pages.lines_at(self.pages.target_row)
+            if lines:
+                cell = mapping.character_for(lines[0].anchor)
+                self.cursor_anchor = cell.anchor if cell else None
+        target = mapping.adjacent_character(self.cursor_anchor, offset) if self.cursor_anchor else None
+        if target is None:
+            self.notify("当前没有可继续移动的文字。")
+            return
+        self.pending_scroll_anchor = None
+        self.cursor_anchor = self.reading_anchor = self.pending_cursor_anchor = target.anchor
+        if self.pages.cursor_to(target, self.capabilities.foreground):
+            self.save_position()
+            self.pending_cursor_anchor = None
+
+    def move_page(self, offset: int) -> None:
+        """按 offset 跳到相邻布局页顶部，快速输入基于最后目标页继续计算。"""
+        if self.rendering or not self.pages.page_rows:
+            self.notify("正在排版，请稍候。")
+            return
+        target = self.pages.target_row // self.pages.page_rows + offset
         if 0 <= target < self.session.page_count:
+            self.pending_cursor_anchor = None
             self.target_page = target
-            self.render_version += 1
-            work: WorkType[None] = partial(self.show_page, target, self.render_version)
-            self.run_worker(work, group="graphics", exclusive=True)
+            self.pages.move(target * self.pages.page_rows - self.pages.target_row)
+        else:
+            self.notify("已到布局页边界。")
 
     def action_next_page(self) -> None:
-        """显示下一页。"""
+        """跳到下一布局页。"""
         self.move_page(1)
 
     def action_previous_page(self) -> None:
-        """显示上一页。"""
+        """跳到上一布局页。"""
         self.move_page(-1)
+
+    def action_line_down(self) -> None:
+        """向下滚动一个终端行，按最终布局保存可见内容。"""
+        if not self.rendering:
+            self.pending_cursor_anchor = None
+            self.pages.move(1)
+
+    def action_line_up(self) -> None:
+        """向上滚动一个终端行。"""
+        if not self.rendering:
+            self.pending_cursor_anchor = None
+            self.pages.move(-1)
 
     def action_catalogue(self) -> None:
         """目录初始定位当前章；首次排版未完成时不叠加弹窗，避免云端定位失败与弹窗冲突。"""
@@ -339,7 +423,7 @@ class GraphicsScreen(Screen[Chapter | str | None]):
         self.closing = True
         self.render_version += 1
         self.workers.cancel_group(self, "graphics")
-        self.picture.image = None
+        self.pages.close()
         if self.pending is not None:
             await self.pending.close()
         await self.session.close()

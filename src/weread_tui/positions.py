@@ -1,6 +1,7 @@
 """阅读锚点与当前分页结果，统一使用 Unicode 码点索引。"""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import cached_property
 
 LAYOUT_WHITESPACE = " \t\r\n\f"
 
@@ -72,6 +73,35 @@ class PageSpan:
     start: int
     end: int
     page: int
+    line: int = -1
+    top: float = 0
+    bottom: float = 0
+    nonblank_characters: int = 0
+    cells: list[dict[str, int | float]] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class VisibleLine:
+    """最终布局行的 anchor/page、像素 top/bottom 与非空白 Unicode 码点数量。"""
+
+    anchor: ContentAnchor
+    page: int
+    top: float
+    bottom: float
+    nonblank_characters: int
+
+
+@dataclass(frozen=True)
+class CharacterBox:
+    """anchor/end 标识原文字素区间，page/x/top/width/height 来自原生排版像素矩形。"""
+
+    anchor: ContentAnchor
+    end: int
+    page: int
+    x: float
+    top: float
+    width: float
+    height: float
 
 
 @dataclass(frozen=True)
@@ -97,3 +127,56 @@ class PageMap:
             return None
         first = next((span for span in candidates if not span.run_id.startswith("i")), candidates[0])
         return ContentAnchor(first.run_id, first.start, self.revision)
+
+    @cached_property
+    def _lines(self) -> dict[tuple[int, int], VisibleLine]:
+        """合并同一原生行的源片段，图片保留对象锚点且字符数为零。"""
+        groups: dict[tuple[int, int], list[PageSpan]] = {}
+        for index, span in enumerate(self.spans):
+            key = span.page, span.line if span.line >= 0 else -index - 1
+            groups.setdefault(key, []).append(span)
+        return {key: VisibleLine(ContentAnchor(parts[0].run_id, parts[0].start, self.revision), parts[0].page,
+                            min(part.top for part in parts), max(part.bottom for part in parts),
+                            sum(part.nonblank_characters for part in parts)) for key, parts in groups.items()}
+
+    def visible_lines(self, page: int, top: float, bottom: float) -> list[VisibleLine]:
+        """返回 page 内与像素区间 top/bottom 相交的最终行，不按页比例估计字符。"""
+        return [line for line in self._lines.values() if line.page == page and line.bottom > top and line.top < bottom]
+
+    def line_for(self, anchor: ContentAnchor) -> VisibleLine:
+        """定位实际包含 anchor 的布局行；版本不符或内容不可见时拒绝猜测。"""
+        page = self.locate(anchor)
+        index, span = next((index, span) for index, span in enumerate(self.spans)
+                           if span.page == page and span.run_id == anchor.run_id
+                           and span.start <= anchor.text_offset < span.end)
+        return self._lines[page, span.line if span.line >= 0 else -index - 1]
+
+    @cached_property
+    def characters(self) -> list[CharacterBox]:
+        """保留实际显示的字素顺序和源身份，图片不作为文字光标停靠点。"""
+        return [CharacterBox(ContentAnchor(span.run_id, int(cell["start"]), self.revision), int(cell["end"]),
+                             span.page, float(cell["x"]), float(cell["top"]), float(cell["width"]), float(cell["height"]))
+                for span in self.spans for cell in span.cells]
+
+    @cached_property
+    def _character_indices(self) -> dict[ContentAnchor, int]:
+        """为逐字移动建立字素起点索引，不反复扫描整章。"""
+        return {cell.anchor: index for index, cell in enumerate(self.characters)}
+
+    def character_for(self, anchor: ContentAnchor) -> CharacterBox | None:
+        """定位 anchor 所属字素，组合字符内部的锚点仍指向完整字素矩形。"""
+        if anchor.revision != self.revision:
+            raise PositionError("正文版本已变化，无法定位光标。")
+        index = self._character_indices.get(anchor)
+        if index is not None:
+            return self.characters[index]
+        return next((cell for cell in self.characters if cell.anchor.run_id == anchor.run_id
+                     and cell.anchor.text_offset <= anchor.text_offset < cell.end), None)
+
+    def adjacent_character(self, anchor: ContentAnchor, offset: int) -> CharacterBox | None:
+        """沿实际字素顺序从 anchor 移动 offset；边界不猜测其他章节内容。"""
+        cell = self.character_for(anchor)
+        if cell is None:
+            return None
+        target = self._character_indices[cell.anchor] + offset
+        return self.characters[target] if 0 <= target < len(self.characters) else None

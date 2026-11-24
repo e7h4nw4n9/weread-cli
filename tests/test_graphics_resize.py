@@ -1,6 +1,7 @@
 """从真实界面和原生输出验证窗口重排。"""
 
 import asyncio
+import json
 from collections.abc import AsyncIterator
 from pathlib import Path
 import sys
@@ -43,7 +44,7 @@ async def test_resize_updates_real_page_and_keeps_character(
 ) -> None:
     """reading_view 提供正在阅读的界面，缩放后图像大小与新视口一致。"""
     app, pilot, screen = reading_view
-    await pilot.press("l")
+    await pilot.press("L")
     await asyncio.wait_for(app.workers.wait_for_complete(), 15)
     anchor = screen.reading_anchor
     assert anchor is not None
@@ -99,11 +100,19 @@ async def test_rapid_settings_only_launch_final_render(
     app, pilot, screen = reading_view
     spawn = asyncio.create_subprocess_exec
     children: list[asyncio.subprocess.Process] = []
+    actions: list[str] = []
 
     async def tracked_spawn(*command: str, **options: Any) -> asyncio.subprocess.Process:
         """按 command/options 启动真实子进程并记录其退出状态。"""
         process = await spawn(*command, **options)
         children.append(process)
+        communicate = process.communicate
+        async def receive(input: bytes | None = None) -> tuple[bytes, bytes]:
+            """在真实进程输入边界区分分页与按需邻页任务，不限制合法的栅格化数量。"""
+            assert input is not None
+            actions.append(json.loads(input)["action"])
+            return await communicate(input)
+        monkeypatch.setattr(process, "communicate", receive)
         return process
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", tracked_spawn)
@@ -112,7 +121,8 @@ async def test_rapid_settings_only_launch_final_render(
     await pilot.pause()
     await asyncio.wait_for(app.workers.wait_for_complete(), 15)
     assert screen.rendered_settings == (24, 1.6)
-    assert len(children) == 1
+    assert actions.count("paginate") == 1
+    assert all(child.returncode == 0 for child in children)
     assert children[0].returncode == 0
 
 
@@ -193,7 +203,10 @@ async def test_late_result_cannot_replace_new_settings(
         await asyncio.wait_for(old_ready.wait(), 10)
         await pilot.press("plus")
         await asyncio.wait_for(latest_ready.wait(), 10)
-        await pilot.pause()
+        # 原生排版响应不代表可见页已挂载，等待实际界面完成再放行旧响应。
+        async with asyncio.timeout(15):
+            while screen.rendered_settings != (24, 1.6):
+                await pilot.pause()
         assert screen.rendered_settings == (24, 1.6)
         latest = screen.session
         release_old.set()
@@ -260,7 +273,7 @@ async def test_late_neighbour_page_cannot_delete_current_image(
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", delay_first_output)
     try:
-        await pilot.press("l")
+        await pilot.press("L")
         await asyncio.wait_for(old_ready.wait(), 10)
         await pilot.press("plus")
 
@@ -271,7 +284,7 @@ async def test_late_neighbour_page_cannot_delete_current_image(
 
         await asyncio.wait_for(wait_for_reflow(), 10)
         target = screen.current_page + 3
-        await pilot.press("l", "l", "l")
+        await pilot.press("L", "L", "L")
 
         async def wait_for_page() -> None:
             """等最新翻页完成，不等待仍被延迟的旧邻页任务。"""

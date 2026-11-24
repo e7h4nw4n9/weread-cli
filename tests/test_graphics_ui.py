@@ -43,7 +43,7 @@ async def test_graphics_pages_can_turn_and_close(tmp_path: Path) -> None:
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=15)
         assert screen.session.page_count == 2
         assert screen.picture.image is not None
-        await pilot.press("l")
+        await pilot.press("L")
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=10)
         assert screen.current_page == 1
         directory = screen.session.directory
@@ -117,7 +117,7 @@ async def test_font_and_spacing_keep_current_character(tmp_path: Path, monkeypat
         await app.push_screen(screen)
         await pilot.pause()
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=15)
-        await pilot.press("l", "l")
+        await pilot.press("L", "L")
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=15)
         assert screen.current_page == 2
         assert screen.session.page_map is not None

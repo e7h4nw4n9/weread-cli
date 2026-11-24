@@ -37,7 +37,7 @@ class CachedResources(URLFetcher):  # type: ignore[misc]  # WeasyPrint 尚未标
         return URLFetcherResponse(url, body=data, headers={"Content-Type": mime})
 
 
-def paginate(job: dict[str, Any]) -> tuple[int, list[dict[str, str | int]]]:
+def paginate(job: dict[str, Any]) -> tuple[int, list[dict[str, Any]]]:
     """按 job 中的源文档、缓存资源和像素视口生成分页 PDF。"""
     width, height = int(job["width"]), int(job["height"])
     if width < 160 or height < 160:
@@ -45,11 +45,13 @@ def paginate(job: dict[str, Any]) -> tuple[int, list[dict[str, str | int]]]:
     fetcher = CachedResources(job["images"])
     font_size = job.get("font_size", 20)
     line_height = job.get("line_height", 1.6)
+    foreground, background = job["foreground"], job["background"]
     css = f"""
     @page {{ size: {width}px {height}px !important; margin: 24px 32px !important;
-             background: #f5ead7; }}
+             background: {background} !important; }}
     body {{ font-family: 'Songti SC', serif !important; font-size: {font_size}px !important;
-            line-height: {line_height} !important; color: #302a24; }}
+            line-height: {line_height} !important; }}
+    html, body, *, *::before, *::after {{ color: {foreground} !important; background: transparent !important; }}
     img {{ max-width: 100%; max-height: {height - 48}px; height: auto; }}
     pre {{ white-space: pre-wrap; overflow-wrap: anywhere; }}
     """

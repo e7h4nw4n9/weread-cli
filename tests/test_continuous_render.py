@@ -1,0 +1,135 @@
+"""通过真实 PDF/PNG 验证终端配色和最终布局的行数据。"""
+
+from pathlib import Path
+
+from PIL import Image
+import pytest
+
+from weread_tui.graphics_render import RenderSession
+from weread_tui.source_positions import prepare_document
+
+
+@pytest.mark.parametrize("foreground,background,paper,ink", [
+    ("#c0caf5", "#24283b", (36, 40, 59), (192, 202, 245)),
+    ("#203040", "#f0f4f8", (240, 244, 248), (32, 48, 64)),
+])
+async def test_page_uses_terminal_colors_and_keeps_images_unchanged(
+    tmp_path: Path, foreground: str, background: str, paper: tuple[int, int, int], ink: tuple[int, int, int],
+) -> None:
+    """tmp_path 隔离原图；foreground/background 为终端颜色，paper/ink 是独立预期像素。"""
+    picture = tmp_path / "red.png"
+    Image.new("RGB", (32, 32), "red").save(picture)
+    session = RenderSession(tmp_path / "render")
+    try:
+        await session.paginate(prepare_document('<p style="color:red;background:yellow">中文甲乙</p><img src="red.png">'),
+                               stylesheet="", images={"red.png": picture}, width=320, height=400,
+                               foreground=foreground, background=background)
+        with Image.open(await session.page(0)) as page:
+            assert page.convert("RGB").getpixel((0, 0)) == paper
+            data = page.convert("RGB").tobytes()
+            colors = set(zip(data[0::3], data[1::3], data[2::3]))
+            assert ink in colors and (255, 0, 0) in colors
+            assert (255, 255, 0) not in colors
+    finally:
+        await session.close()
+
+
+async def test_visible_lines_match_final_layout_and_count_only_nonblank_characters(tmp_path: Path) -> None:
+    """合并同一行的不同源片段；可见行统计不能把空格当阅读字符。"""
+    import pypdfium2 as pdfium  # type: ignore[import-untyped]
+
+    source = '<p>甲 乙<span>丙</span></p><p>丁戊</p>'
+    prepared = prepare_document(source)
+    session = RenderSession(tmp_path)
+    try:
+        await session.paginate(prepared, stylesheet="", images={}, width=320, height=400)
+        mapping = session.page_map
+        assert mapping is not None
+        lines = mapping.visible_lines(0, 0, 400)
+        assert [line.nonblank_characters for line in lines] == [3, 2]
+        assert [prepared.source_offset(line.anchor) for line in lines] == [source.index("甲"), source.index("丁")]
+        assert 0 < lines[0].top < lines[0].bottom <= lines[1].top < lines[1].bottom < 400
+        assert mapping.visible_lines(0, lines[1].top, lines[1].bottom) == [lines[1]]
+        with pdfium.PdfDocument(session.directory / "chapter.pdf") as pdf:
+            page = pdf[0]
+            text = page.get_textpage()
+            try:
+                assert "".join(text.get_text_range().split()) == "甲乙丙丁戊"
+            finally:
+                text.close()
+                page.close()
+    finally:
+        await session.close()
+
+
+async def test_viewport_showing_only_inline_image_does_not_count_text_below_it(tmp_path: Path) -> None:
+    """同行高图上半部分可见时，不能把下方尚未露出的文字计为可见字符。"""
+    picture = tmp_path / "tall.png"
+    Image.new("RGB", (32, 160), "red").save(picture)
+    session = RenderSession(tmp_path / "render")
+    try:
+        await session.paginate(prepare_document('<p><img src="tall.png">甲乙</p>'), stylesheet="",
+                               images={"tall.png": picture}, width=320, height=400)
+        mapping = session.page_map
+        assert mapping is not None
+        image = next(span for span in mapping.spans if span.run_id.startswith("i"))
+        text = next(span for span in mapping.spans if span.nonblank_characters)
+        assert text.top > image.top + 80
+        lines = mapping.visible_lines(0, image.top + 4, image.top + 20)
+        assert lines and sum(line.nonblank_characters for line in lines) == 0
+    finally:
+        await session.close()
+
+
+async def test_inline_svg_keeps_its_original_current_color(tmp_path: Path) -> None:
+    """SVG 插图的 currentColor 属于原图，不应被书页文字配色重写。"""
+    session = RenderSession(tmp_path)
+    try:
+        await session.paginate('<svg width="32" height="32" style="color:red"><rect width="32" height="32" fill="currentColor"/></svg>',
+                               stylesheet="", images={}, width=320, height=400, foreground="#c0caf5", background="#24283b")
+        with Image.open(await session.page(0)) as page:
+            assert page.convert("RGB").getpixel((50, 50)) == (255, 0, 0)
+    finally:
+        await session.close()
+
+
+async def test_character_cells_follow_native_graphemes_and_original_source(tmp_path: Path) -> None:
+    """逐字光标使用原生字符矩形，组合字符不拆开，重复文字/实体仍有独立源身份。"""
+    prepared = prepare_document('<p>甲乙 e\u0301 😀 &amp;甲</p>')
+    session = RenderSession(tmp_path)
+    try:
+        await session.paginate(prepared, stylesheet="", images={}, width=320, height=400)
+        mapping = session.page_map
+        assert mapping is not None
+        cells = mapping.characters
+        texts = [prepared.runs[cell.anchor.run_id].text[cell.anchor.text_offset:cell.end] for cell in cells]
+        assert texts == ["甲", "乙", " ", "e\u0301", " ", "😀", " ", "&", "甲"]
+        assert cells[0].x < cells[1].x < cells[2].x
+        assert all(cell.height > 0 for cell in cells)
+        assert cells[0].anchor != cells[-1].anchor
+        assert prepared.source_offset(cells[-2].anchor) == '<p>甲乙 e\u0301 😀 &amp;甲</p>'.index("&amp;")
+    finally:
+        await session.close()
+
+
+async def test_native_cursor_rectangles_contain_the_actual_pdf_characters(tmp_path: Path) -> None:
+    """Pango 矩形必须包住 PDF 中实际绘制的字，不只验证元数据自洽。"""
+    import pypdfium2 as pdfium
+    session = RenderSession(tmp_path)
+    try:
+        await session.paginate(prepare_document('<p>甲乙</p>'), stylesheet="", images={}, width=320, height=400)
+        assert session.page_map is not None
+        with pdfium.PdfDocument(session.directory / "chapter.pdf") as pdf:
+            page = pdf[0]
+            text = page.get_textpage()
+            try:
+                for index, cell in enumerate(session.page_map.characters):
+                    left, bottom, right, top = text.get_charbox(index)
+                    assert cell.x - 1 <= left * 4 / 3 <= right * 4 / 3 <= cell.x + cell.width + 1
+                    assert cell.top - 1 <= (page.get_height() - top) * 4 / 3
+                    assert (page.get_height() - bottom) * 4 / 3 <= cell.top + cell.height + 1
+            finally:
+                text.close()
+                page.close()
+    finally:
+        await session.close()

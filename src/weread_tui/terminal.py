@@ -10,6 +10,15 @@ from textual_image.renderable.sixel import Image as SixelRenderable
 from textual_image.renderable.tgp import Image as TGPRenderable
 
 
+_terminal_colors = ("#000000", "#ffffff")
+
+
+def set_terminal_colors(foreground: str, background: str) -> None:
+    """缓存启动探测所得 foreground/background；不在 TUI 运行中再次读取终端。"""
+    global _terminal_colors
+    _terminal_colors = foreground, background
+
+
 @dataclass(frozen=True)
 class TerminalCapabilities:
     """cell_width/cell_height 为单元格像素，graphics 表示图像协议探测结果。"""
@@ -17,12 +26,14 @@ class TerminalCapabilities:
     cell_width: int
     cell_height: int
     graphics: bool
+    foreground: str = "#000000"
+    background: str = "#ffffff"
 
 
 def terminal_capabilities() -> TerminalCapabilities:
     """读取启动前已探测并缓存的结果，不在运行中的 Textual 抢读输入。"""
     cell = get_cell_size()
-    return TerminalCapabilities(cell.width, cell.height, Image in (TGPRenderable, SixelRenderable))
+    return TerminalCapabilities(cell.width, cell.height, Image in (TGPRenderable, SixelRenderable), *_terminal_colors)
 
 
 def refresh_terminal_capabilities(size: Size | None = None, pixel_size: Size | None = None) -> TerminalCapabilities | None:
@@ -42,4 +53,4 @@ def refresh_terminal_capabilities(size: Size | None = None, pixel_size: Size | N
         return None
     # textual-image 0.13.2 的所有图像控件共享此缓存，兼容操作集中于本模块。
     setattr(get_cell_size, "_result", cell)
-    return TerminalCapabilities(cell.width, cell.height, Image in (TGPRenderable, SixelRenderable))
+    return TerminalCapabilities(cell.width, cell.height, Image in (TGPRenderable, SixelRenderable), *_terminal_colors)
