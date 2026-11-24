@@ -1,20 +1,51 @@
-"""命令行入口。"""
+"""命令行入口；帮助解析完成之前不加载界面或原生排版依赖。"""
 
 import typer
 
-def launch() -> None:
-    """启动微信读书终端阅读器。"""
-    # 帮助命令不导入图像组件，终端能力探测仅发生在真正启动界面之前。
-    from weread_tui.app import WereadApp
-    from weread_tui.terminal import terminal_capabilities
-    from weread_tui.progress import ProgressStore
-    from pathlib import Path
+from weread_tui.startup import TerminalProbe
 
-    terminal_capabilities()
+app = typer.Typer(invoke_without_command=True, help="微信读书终端阅读器")
+
+
+def check_startup() -> TerminalProbe:
+    """启动与 doctor 共用诊断；必要能力缺失时集中显示修复办法并退出。"""
+    from weread_tui.startup import check_environment
+
+    report = check_environment()
+    if report.issues:
+        typer.echo("环境检查未通过：")
+        for issue in report.issues:
+            typer.echo(f"- {issue}")
+        raise typer.Exit(1)
+    terminal = report.terminal
+    typer.echo(f"环境检查通过：{terminal.protocol}，单元格 {terminal.cell_width}×{terminal.cell_height}px，"
+               f"前景 {terminal.foreground}，背景 {terminal.background}；中文排版与栅格化正常。")
+    return terminal
+
+
+@app.callback()
+def launch(context: typer.Context) -> None:
+    """context 无子命令时先检测，再启动微信读书终端阅读器。"""
+    if context.invoked_subcommand is not None:
+        return
+    terminal = check_startup()
+    from weread_tui.startup import initialize_graphics
+
+    initialize_graphics(terminal)
+    from pathlib import Path
+    from weread_tui.app import WereadApp
+    from weread_tui.progress import ProgressStore
+
     progress = ProgressStore(Path.home() / ".local/share/weread-tui/progress.sqlite3")
     WereadApp(progress=progress).run()
 
 
+@app.command()
+def doctor() -> None:
+    """检查终端、中文字体与原生图形依赖，不打开阅读器。"""
+    check_startup()
+
+
 def main() -> None:
-    """解析命令行参数并启动应用。"""
-    typer.run(launch)
+    """解析帮助或子命令，然后执行相应入口。"""
+    app()

@@ -11,10 +11,19 @@
 ```bash
 uv sync --dev
 uv run weread --help
+uv run weread doctor
 uv run weread
 ```
 
 也可使用 `uv run python -m weread_tui`。首页按 `?` 显示或隐藏帮助，按 `q` 退出。
+
+## 启动检查与诊断
+
+启动前会检查 macOS、交互式输入输出、实际 Kitty Graphics/Sixel 回复、单元格像素、默认前景/背景色，以及中文小页的字形、PDF 排版和栅格化。终端查询总超时 1 秒，原生检查子进程超时 20 秒；不凭终端名称或默认尺寸判断支持。缺少必要能力时集中显示修复办法，非零退出，不进入 TUI 或提供文字回退。
+
+`uv run weread doctor` 使用同一套检查，只诊断、不登录或打开阅读器。请直接在 macOS 原生 Ghostty 中执行，不使用管道或重定向；正式终端验收以 Ghostty 为准。帮助命令不查询终端、不加载图像组件或原生排版依赖。
+
+诊断不会读取账号、安装软件或修改终端/系统配置。Pango/依赖问题按提示手动执行 `brew install pango`、`uv sync --dev`；中文缺字时使用字体册启用或下载 Songti SC 后重试。中文小页只证明测试字符可排版，不保证所有罕见字都有字形。
 
 ## 登录
 

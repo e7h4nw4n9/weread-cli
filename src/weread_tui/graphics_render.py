@@ -11,6 +11,16 @@ from typing import Any
 from weread_tui.positions import PageMap, PageSpan, PreparedDocument
 
 
+def render_environment() -> dict[str, str]:
+    """返回原生子进程环境，仅为本次子进程补充已安装的 Homebrew 库路径。"""
+    environment = os.environ.copy()
+    if sys.platform == "darwin":
+        libraries = [path for path in ("/opt/homebrew/lib", "/usr/local/lib") if Path(path).is_dir()]
+        existing = environment.get("DYLD_FALLBACK_LIBRARY_PATH", "")
+        environment["DYLD_FALLBACK_LIBRARY_PATH"] = os.pathsep.join(filter(None, [existing, *libraries]))
+    return environment
+
+
 class RenderError(Exception):
     """图形排版未完成，可向用户显示的原因。"""
 
@@ -41,15 +51,10 @@ class RenderSession:
     async def _run(self, job: dict[str, Any]) -> dict[str, Any]:
         """执行 job；communicate 同时排空输出，避免子进程日志堵塞。"""
         async with self._lock:
-            environment = os.environ.copy()
-            if sys.platform == "darwin":
-                libraries = [path for path in ("/opt/homebrew/lib", "/usr/local/lib") if Path(path).is_dir()]
-                existing = environment.get("DYLD_FALLBACK_LIBRARY_PATH", "")
-                environment["DYLD_FALLBACK_LIBRARY_PATH"] = os.pathsep.join(filter(None, [existing, *libraries]))
             creation = asyncio.create_task(asyncio.create_subprocess_exec(
                 sys.executable, "-m", "weread_tui.render_worker",
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                env=environment,
+                env=render_environment(),
             ))
             self._creation = creation
             try:
