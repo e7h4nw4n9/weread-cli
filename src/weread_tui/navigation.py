@@ -1,4 +1,4 @@
-"""阅读导航键位与帮助，未交付的 a、/、逗号、s 不注册动作或提示。"""
+"""阅读导航键位与帮助，未交付的 a、/、逗号 不注册动作或提示。"""
 
 from textual.binding import Binding
 from textual.widgets import ListView
@@ -22,6 +22,7 @@ LOADING_BINDINGS = [*READING_BINDINGS, Binding("r", "reload", "重试读取")]
 
 GRAPHICS_BINDINGS = [
     *READING_BINDINGS,
+    Binding("s", "sync", "重试同步"),
     Binding("j,down", "line_down", "向下滚动", key_display="j/↓"),
     Binding("k,up", "line_up", "向上滚动", key_display="k/↑"),
     Binding("l,right", "cursor(1)", "光标右移", key_display="l/→"),

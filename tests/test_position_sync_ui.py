@@ -1,0 +1,202 @@
+"""真实 Pilot、SQLite 和原生书页下的停稳同步与有界离书。"""
+
+import asyncio
+from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator
+import json
+from pathlib import Path
+from time import monotonic, time
+
+import httpx
+import pytest
+from textual.pilot import Pilot
+from textual_image._terminal import CellSize, get_cell_size
+from textual_image.renderable.tgp import Image as TGPRenderable
+
+from weread_tui import terminal
+from weread_tui.account import AccountService
+from weread_tui.app import WereadApp
+from weread_tui.credentials import Credentials, CredentialStore
+from weread_tui.graphics_screen import GraphicsScreen
+from weread_tui.library import LibraryScreen
+from weread_tui.progress import ProgressStore
+
+
+class CloudServer:
+    """HTTP 服务场景：只替换外部请求，所有账号/阅读/存储流程真实执行。"""
+
+    def __init__(self) -> None:
+        """初始化独立正文样本、早于本地阅读的云端位置和故障开关。"""
+        self.fixture = json.loads((Path(__file__).parent / "fixtures/chapter.json").read_text())
+        self.cloud = {"chapterUid": 2, "chapterOffset": self.fixture["source"].index("你好"),
+                      "updateTime": time() - 100, "progress": 17}
+        self.writes: list[dict[str, str | int]] = []
+        self.offline = False
+        self.empty_shelf = False
+        self.hang = False
+        self.refuse = False
+        self.started = asyncio.Event()
+
+    async def respond(self, request: httpx.Request) -> httpx.Response:
+        """按 request 返回真实端点形态，仅 /read 模拟写入、拒绝或无回执。"""
+        if self.offline:
+            raise httpx.ConnectError("offline", request=request)
+        path = request.url.path
+        if path == "/api/userInfo":
+            return httpx.Response(200, json={})
+        if path == "/api/skills/apikeyGet":
+            return httpx.Response(200, json={"apikey": "key"})
+        if path == "/web/login/renewal":
+            return httpx.Response(200, json={"succ": 1})
+        if path.startswith("/web/reader/"):
+            return httpx.Response(200, text="window.__INITIAL_STATE__=" + json.dumps({"reader": {
+                "psvts": "state", "bookInfo": {"bookId": "1", "version": 1},
+                "currentChapter": {"chapterUid": 2, "chapterIdx": 1}}}))
+        if path.startswith("/web/book/chapter/"):
+            name = path.rsplit("/", 1)[1]
+            return httpx.Response(200, json={}) if name == "e_2" else httpx.Response(200,
+                text=self.fixture["parts"][("e_0", "e_1", "e_3").index(name)])
+        if path == "/web/book/read":
+            body = json.loads(request.content)
+            self.writes.append(body)
+            self.started.set()
+            if self.hang:
+                await asyncio.Future[None]()
+            if self.refuse:
+                return httpx.Response(200, json={"errCode": -1000})
+            assert "rt" not in body
+            self.cloud.update(chapterUid=2, chapterOffset=body["co"], updateTime=time())
+            return httpx.Response(200, json={"succ": 1})
+        assert path == "/api/agent/gateway"
+        api = json.loads(request.content)["api_name"]
+        if api == "/shelf/sync":
+            return httpx.Response(200, json={"books": [] if self.empty_shelf else [{"bookId": "1", "title": "书"}]})
+        if api == "/book/chapterinfo":
+            return httpx.Response(200, json={"chapters": [{"chapterUid": 2, "title": "章"}]})
+        if api == "/book/getprogress":
+            return httpx.Response(200, json={"bookId": "1", "book": self.cloud})
+        assert api == "/_list"
+        return httpx.Response(200, json={})
+
+
+@asynccontextmanager
+async def sync_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: CloudServer) -> AsyncIterator[tuple[WereadApp, Pilot[None], ProgressStore]]:
+    """tmp_path 隔离真实文件，monkeypatch 仅设置测试终端，server 为外部 HTTP。"""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(terminal, "Image", TGPRenderable)
+    monkeypatch.setattr(get_cell_size, "_result", CellSize(8, 16), raising=False)
+    credentials = CredentialStore()
+    credentials.save(Credentials(vid="reader", skey="session", api_key="key"))
+    store = ProgressStore(tmp_path / "progress.sqlite3")
+    app = WereadApp(AccountService(credentials, httpx.MockTransport(server.respond)), store)
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        yield app, pilot, store
+
+
+async def open_page(app: WereadApp, pilot: Pilot[None]) -> GraphicsScreen:
+    """通过 pilot 选书，并等待 app 中真实图形页显示。"""
+    await pilot.press("enter")
+    async with asyncio.timeout(15):
+        while not (isinstance(app.screen, GraphicsScreen) and not app.screen.rendering and app.screen.picture.image is not None):
+            await pilot.pause(.02)
+    assert isinstance(app.screen, GraphicsScreen)
+    return app.screen
+
+
+async def test_idle_sync_and_reflow_do_not_create_additional_reading_events(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """实际移动后 5 秒同步；恢复及重排不增加写入，s 可核实当前状态。"""
+    server = CloudServer()
+    async with sync_app(tmp_path, monkeypatch, server) as (app, pilot, store):
+        screen = await open_page(app, pilot)
+        assert not server.writes and store.pending_position("reader", "1") is None
+        await pilot.press("l")
+        saved = store.load("reader", "1")
+        assert saved is not None and store.pending_position("reader", "1") is not None
+        await pilot.press("plus", "shift+up")
+        await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+        assert store.load("reader", "1") == saved
+        assert not server.writes
+        await asyncio.wait_for(server.started.wait(), 7)
+        await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+        assert len(server.writes) == 1 and screen.sync is not None and screen.sync.status == "同步成功"
+        assert store.pending_position("reader", "1") is None
+        await pilot.press("s")
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        assert len(server.writes) == 1
+
+
+async def test_leave_flush_is_bounded_and_restart_retains_unknown_intent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """离书最多等待 3 秒，取消仍保留待确认日志；重启不重复发未知报文。"""
+    server = CloudServer()
+    async with sync_app(tmp_path, monkeypatch, server) as (app, pilot, store):
+        await open_page(app, pilot)
+        await pilot.press("l")
+        server.hang = True
+        start = monotonic()
+        await pilot.press("escape")
+        async with asyncio.timeout(5):
+            while not isinstance(app.screen, LibraryScreen):
+                await pilot.pause(.02)
+        assert monotonic() - start < 4.5
+        assert store.pending_position("reader", "1", attempt=True) is not None
+    server.hang = False
+    async with sync_app(tmp_path, monkeypatch, server) as (app, pilot, store):
+        await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+        assert len(server.writes) == 1
+        assert store.pending_position("reader", "1", attempt=True) is not None
+
+
+@pytest.mark.parametrize("removed_from_shelf", [False, True])
+async def test_offline_position_is_automatically_uploaded_after_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, removed_from_shelf: bool) -> None:
+    """离线先本地保存，重启在书架核实云端后自动补传，不使用重启时间作为阅读时间。"""
+    server = CloudServer()
+    async with sync_app(tmp_path, monkeypatch, server) as (app, pilot, store):
+        await open_page(app, pilot)
+        await pilot.press("l")
+        saved = store.load("reader", "1")
+        server.offline = True
+        await pilot.press("escape")
+        await asyncio.wait_for(app.workers.wait_for_complete(), 10)
+        assert isinstance(app.screen, LibraryScreen)
+        assert store.pending_position("reader", "1") is not None and not server.writes
+    server.offline = False
+    server.empty_shelf = removed_from_shelf
+    async with sync_app(tmp_path, monkeypatch, server) as (app, _, store):
+        await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+        assert len(server.writes) == 1
+        assert store.pending_position("reader", "1") is None
+        assert store.load("reader", "1") == saved
+
+
+async def test_explicit_refusal_waits_for_s_instead_of_automatic_resend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """服务拒绝后离书不重发，重新选书时 s 才执行显式重试。"""
+    server = CloudServer()
+    server.refuse = True
+    async with sync_app(tmp_path, monkeypatch, server) as (app, pilot, store):
+        await open_page(app, pilot)
+        await pilot.press("l", "s")
+        await asyncio.wait_for(app.workers.wait_for_complete(), 10)
+        assert len(server.writes) == 1
+        await pilot.press("escape")
+        await asyncio.wait_for(app.workers.wait_for_complete(), 10)
+        assert len(server.writes) == 1 and store.pending_position("reader", "1") is not None
+        server.refuse = False
+        await open_page(app, pilot)
+        await pilot.press("s")
+        await asyncio.wait_for(app.workers.wait_for_complete(), 10)
+        assert len(server.writes) == 2 and store.pending_position("reader", "1") is None
+
+
+async def test_first_reading_creates_pending_but_reopening_does_not(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """首次显示正文属于阅读事件；已有本地位置的自动恢复不产生新事件。"""
+    server = CloudServer()
+    server.cloud = {}
+    async with sync_app(tmp_path, monkeypatch, server) as (app, pilot, store):
+        await open_page(app, pilot)
+        pending = store.pending_position("reader", "1")
+        assert pending is not None
+        await pilot.press("escape")
+        await asyncio.wait_for(app.workers.wait_for_complete(), 10)
+        await open_page(app, pilot)
+        assert store.pending_position("reader", "1") == pending

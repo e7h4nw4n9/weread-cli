@@ -1,6 +1,6 @@
 """云端位置及实际阅读时间选择，不把请求时间冒充阅读时间。"""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import isfinite
 import re
 from typing import Literal
@@ -20,6 +20,7 @@ class CloudProgress:
     chapter_uid: str
     chapter_offset: int
     updated_at: float | None
+    percentage: int | None = field(default=None, compare=False)
 
 
 def choose_progress(local: ReadingProgress | None, cloud: CloudProgress | None,

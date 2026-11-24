@@ -49,7 +49,14 @@ async def select_resume(provider: WereadProvider, store: ProgressStore, book: Bo
     now = time()
     if cloud is not None and cloud.updated_at is not None and cloud.updated_at > now:
         cloud = replace(cloud, updated_at=None)
-    chosen = choose_progress(local, cloud, now=now)
+    # 自身已核实的上传时间不是其他设备的新阅读时间。
+    from weread_tui.position_sync import cloud_fingerprint
+    attempt = store.pending_position(book.account_id, book.book_id, attempt=True)
+    if (cloud is not None and attempt is not None
+            and (cloud.chapter_uid, cloud.chapter_offset) == (attempt.position.chapter_uid, attempt.offset)):
+        store.finish_attempt(attempt, cloud_fingerprint(cloud))
+    own_upload = cloud is not None and store.sync_receipt(book.account_id, book.book_id) == cloud_fingerprint(cloud)
+    chosen = "local" if local is not None and own_upload else choose_progress(local, cloud, now=now)
     if chosen == "cloud":
         assert cloud is not None
         notice = "采用云端阅读位置。"

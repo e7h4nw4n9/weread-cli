@@ -12,6 +12,7 @@ from weread_tui.reader import ReaderScreen
 from weread_tui.navigation import NavigationList
 from weread_tui.progress import ProgressStore
 from weread_tui.reading_resume import select_resume
+from weread_tui.position_sync import PositionSync
 
 
 class LibraryScreen(Screen[None]):
@@ -61,6 +62,7 @@ class LibraryScreen(Screen[None]):
         """启动当前账号的书架读取。"""
         self.action_refresh()
         self.query_one("#books", ListView).focus()
+        self.set_interval(30, self.retry_pending_books)
 
     def action_refresh(self) -> None:
         """刷新前取消旧目录请求，避免已清空的书籍被旧响应填回。"""
@@ -77,8 +79,11 @@ class LibraryScreen(Screen[None]):
         try:
             self.source_books = await self.provider.get_bookshelf()
             await self.render_books()
+            self.retry_pending_books()
         except ProviderError as error:
             self.show_error(error)
+            if not isinstance(error, AuthenticationExpired):
+                self.retry_pending_books()
 
     async def render_books(self) -> None:
         """置顶优先，组内取当前账号本地/云端较新阅读时间；稳定排序并保留高亮书籍。"""
@@ -99,12 +104,17 @@ class LibraryScreen(Screen[None]):
 
     def on_screen_resume(self) -> None:
         """阅读页关闭后重新排序，保留当前高亮书籍和目录；初次进入仍由加载任务负责。"""
+        if self.home and "已失效" in (self.account.web_status, self.account.key_status):
+            self.post_message(self.KeyRequired())
+            return
         if self.books:
+            self.retry_pending_books()
             self.run_worker(self.render_books(), group="shelf", exclusive=True)
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:
         """event 指定当前选中的书架行。"""
         if event.list_view.id == "books":
+            self.workers.cancel_group(self, "pending-sync")
             self.run_worker(self.load_chapters(self.books[event.index]), group="catalogue", exclusive=True)
 
     async def load_chapters(self, book: Book) -> None:
@@ -145,6 +155,36 @@ class LibraryScreen(Screen[None]):
                                              progress=self.progress))
         except ProviderError as error:
             self.show_error(error)
+
+    def on_screen_suspend(self) -> None:
+        """进入阅读或登录界面时取消书架补传，未确认请求由持久日志接管。"""
+        self.workers.cancel_group(self, "pending-sync")
+
+    def retry_pending_books(self) -> None:
+        """仅在书架可见时补传已有队列，进入阅读前取消，避免同书并发发送。"""
+        if self.progress is not None and self.app.screen is self:
+            if not any(worker.group == "pending-sync" and not worker.is_finished for worker in self.workers):
+                self.run_worker(self.sync_pending_books(), group="pending-sync")
+
+    async def sync_pending_books(self) -> None:
+        """按当前账号补传 source_books 中的待同步位置，未知结果只读回核实。"""
+        if self.progress is None:
+            return
+        books = {book.book_id: book for book in self.source_books}
+        for book_id in self.progress.pending_books(self.provider.account_id):
+            if self.app.screen is not self:
+                return
+            book = books.get(book_id, Book(self.provider.account_id, book_id, "待同步书籍"))
+            sync = PositionSync(self.provider, self.progress, book)
+            await sync.sync()
+            if sync.authentication_expired:
+                self.account.web_status = "已失效"
+            if sync.key_expired:
+                self.account.key_status = "已失效"
+            if sync.authentication_expired or sync.key_expired:
+                self.post_message(self.KeyRequired())
+                return
+            self.show_status(sync.status)
 
     def show_status(self, message: str) -> None:
         """显示 message，升级提示不阻断当前业务数据。"""

@@ -1,6 +1,7 @@
 """以整页图像显示 XHTML/CSS 排版结果。"""
 
 import asyncio
+from collections.abc import Callable
 from functools import partial
 import sqlite3
 
@@ -22,6 +23,7 @@ from weread_tui.catalogue import CatalogueScreen
 from weread_tui.navigation import GRAPHICS_BINDINGS, key_help
 from weread_tui.provider import ProviderError, WereadProvider
 from weread_tui.progress import ProgressStore
+from weread_tui.position_sync import PositionSync
 from weread_tui.reading_resume import ResumePoint
 from weread_tui.terminal import TerminalCapabilities, refresh_terminal_capabilities
 
@@ -37,8 +39,9 @@ class GraphicsScreen(Screen[Chapter | str | None]):
 
     def __init__(self, provider: WereadProvider, document: ChapterDocument, capabilities: TerminalCapabilities,
                  progress: ProgressStore | None = None, resume: ResumePoint | None = None, *, from_start: bool = False,
-                 chapters: list[Chapter] | None = None) -> None:
-        """provider/document 提供正文，capabilities 描述终端，progress/resume 控制保存及续读，from_start 指定章首跳转，chapters 提供目录导航。"""
+                 chapters: list[Chapter] | None = None, sync: PositionSync | None = None, record_start: bool = False,
+                 reading_changed: Callable[[], None] | None = None, retry_sync: Callable[[], None] | None = None) -> None:
+        """provider/document 提供正文，capabilities 描述终端，progress/resume 控制保存及续读，from_start 指定章首跳转，chapters 提供目录导航；sync/record_start 控制实际阅读入队，两个回调交由阅读控制器处理。"""
         super().__init__()
         self.provider = provider
         self.document = document
@@ -64,6 +67,11 @@ class GraphicsScreen(Screen[Chapter | str | None]):
         self.current_page = 0
         self.reading_anchor: ContentAnchor | None = None
         self.progress = progress
+        self.sync = sync
+        self.reading_changed, self.retry_sync = reading_changed, retry_sync
+        self.record_start = record_start
+        if sync is not None:
+            sync.attach(document)
         self.resume_position = resume
         self.saved_progress = progress.load(document.book.account_id, document.book.book_id, document.chapter.uid) if progress and not from_start else None
         self.position_notice = resume.notice if resume else ""
@@ -209,14 +217,20 @@ class GraphicsScreen(Screen[Chapter | str | None]):
             f"{self.document.chapter.title} · 第 {self.current_page + 1}/{self.session.page_count} 页"
             f" · 字号 {font_size} · 行距 {line_height:.1f}"
             f" {self.position_notice}"
+            + (f" · {self.sync.status}" if self.sync is not None else "")
             + (" 部分数据来自本地缓存。" if self.provider.using_cache else "")
         )
 
-    def save_position(self, *, updated_at: float | None = None) -> None:
-        """提交实际翻页位置；updated_at 用于原样保留已验证云端记录的阅读时间。"""
+    def save_position(self, *, updated_at: float | None = None, reading_event: bool = True) -> None:
+        """提交实际翻页位置；updated_at 保留云端原时间，reading_event 区分实际阅读与自动恢复。"""
         if self.progress is not None and self.reading_anchor is not None:
             try:
-                self.saved_progress = self.progress.save(self.document, self.reading_anchor, updated_at=updated_at)
+                if self.sync is not None and reading_event and updated_at is None:
+                    self.saved_progress = self.sync.record(self.document, self.reading_anchor)
+                    if self.reading_changed is not None:
+                        self.reading_changed()
+                else:
+                    self.saved_progress = self.progress.save(self.document, self.reading_anchor, updated_at=updated_at)
             except sqlite3.Error as error:
                 self.notify(f"本地阅读位置保存失败：{error}", severity="error")
 
@@ -265,54 +279,58 @@ class GraphicsScreen(Screen[Chapter | str | None]):
 
     def on_continuous_pages_frame_changed(self, message: ContinuousPages.FrameChanged) -> None:
         """message 来自实际显示帧；只为用户改变的可见内容更新时间。"""
-        if (self.closing or message.generation != self.pages.requested_generation
-                or message.version != self.pages.view_version):
-            return
-        self.current_page = message.page
-        self.visible_lines = message.lines
-        self.visible_characters = sum(line.nonblank_characters for line in message.lines)
-        anchor = message.lines[0].anchor if message.lines else None
-        if message.remember:
-            # 滚轮与键盘滚动均接管尚未完成的字符定位。
-            self.pending_cursor_anchor = None
-        if message.rolled_back:
-            self.pending_scroll_anchor = None
-            self.pending_cursor_anchor = None
-            self.reading_anchor = self.saved_progress.anchor if self.saved_progress else anchor
-        elif self.pending_cursor_anchor is not None:
-            # 等待目标字素真正显示，不让同时到达的滚动帧覆盖光标目标。
-            pass
-        elif message.remember and not self.rendering and anchor is not None:
-            self.reading_anchor = anchor
-            self.position_notice = ""
-            if self.saved_progress is None or self.saved_progress.anchor != anchor:
-                self.save_position()
-            if message.row == self.pages.target_row:
+        try:
+            if (self.closing or message.generation != self.pages.requested_generation
+                    or message.version != self.pages.view_version):
+                return
+            self.current_page = message.page
+            self.visible_lines = message.lines
+            self.visible_characters = sum(line.nonblank_characters for line in message.lines)
+            anchor = message.lines[0].anchor if message.lines else None
+            if message.remember:
+                # 滚轮与键盘滚动均接管尚未完成的字符定位。
+                self.pending_cursor_anchor = None
+            if message.rolled_back:
+                self.pending_scroll_anchor = None
+                self.pending_cursor_anchor = None
+                self.reading_anchor = self.saved_progress.anchor if self.saved_progress else anchor
+            elif self.pending_cursor_anchor is not None:
+                # 等待目标字素真正显示，不让同时到达的滚动帧覆盖光标目标。
+                pass
+            elif message.remember and not self.rendering and anchor is not None:
+                self.reading_anchor = anchor
+                self.position_notice = ""
+                if self.saved_progress is None or self.saved_progress.anchor != anchor:
+                    self.save_position()
+                if message.row == self.pages.target_row:
+                    self.pages.user_scroll_pending = False
+                    self.pending_scroll_anchor = None
+            elif (not message.remember and self.pending_scroll_anchor is not None
+                  and self.session.page_map is not None
+                  and self.session.page_map.line_for(self.pending_scroll_anchor) in message.lines):
+                # 用户刚滚动就重排：实际显示新图后才提交请求的字符，而非记录重排时间。
+                if self.saved_progress is None or self.saved_progress.anchor != self.pending_scroll_anchor:
+                    self.save_position()
                 self.pages.user_scroll_pending = False
                 self.pending_scroll_anchor = None
-        elif (not message.remember and self.pending_scroll_anchor is not None
-              and self.session.page_map is not None
-              and self.session.page_map.line_for(self.pending_scroll_anchor) in message.lines):
-            # 用户刚滚动就重排：实际显示新图后才提交请求的字符，而非记录重排时间。
-            if self.saved_progress is None or self.saved_progress.anchor != self.pending_scroll_anchor:
+            self.refresh_cursor()
+            if (self.pending_cursor_anchor is not None and self.cursor_anchor == self.pending_cursor_anchor
+                    and self.pages.cursor.widget.display):
                 self.save_position()
-            self.pages.user_scroll_pending = False
-            self.pending_scroll_anchor = None
-        self.refresh_cursor()
-        if (self.pending_cursor_anchor is not None and self.cursor_anchor == self.pending_cursor_anchor
-                and self.pages.cursor.widget.display):
-            self.save_position()
-            self.pending_cursor_anchor = None
-        if not self.has_displayed_content and message.lines:
-            self.has_displayed_content = True
-            if self.reading_anchor is None:
-                self.reading_anchor = anchor
-            if self.resume_position is not None and self.resume_position.source == "cloud":
-                self.save_position(updated_at=self.resume_position.updated_at or 0.0)
-            elif self.saved_progress is None and self.resume_position is None:
-                self.save_position()
-        if not self.rendering:
-            self.update_status()
+                self.pending_cursor_anchor = None
+            if not self.has_displayed_content and message.lines:
+                self.has_displayed_content = True
+                if self.reading_anchor is None:
+                    self.reading_anchor = anchor
+                if self.resume_position is not None and self.resume_position.source == "cloud":
+                    self.save_position(updated_at=self.resume_position.updated_at or 0.0)
+                elif self.saved_progress is None and self.resume_position is None:
+                    self.save_position(reading_event=self.record_start)
+            if not self.rendering:
+                self.update_status()
+        finally:
+            if message.processed is not None:
+                message.processed.set()
 
     def refresh_cursor(self) -> None:
         """按当前源锚点更新覆盖层；非文字页不伪造字符停靠点。"""
@@ -409,6 +427,13 @@ class GraphicsScreen(Screen[Chapter | str | None]):
     def action_next_chapter(self) -> None:
         """请求下一章。"""
         self.change_chapter(1)
+
+    def action_sync(self) -> None:
+        """请求控制器重试同步，不在图形页直接发送网络请求。"""
+        if self.retry_sync is not None:
+            self.retry_sync()
+        else:
+            self.notify("当前未启用云端同步。")
 
     def action_help(self) -> None:
         """显示与实际图形键位一致的帮助。"""

@@ -6,6 +6,9 @@ from dataclasses import dataclass
 from pathlib import Path
 import sqlite3
 import time
+from uuid import uuid4
+
+from weread_tui.sync_records import PendingPosition, get_record, put_record
 
 from weread_tui.models import ChapterDocument
 from weread_tui.positions import ContentAnchor
@@ -39,6 +42,13 @@ class ProgressStore:
                 )
             """)
 
+            database.execute("""
+                CREATE TABLE IF NOT EXISTS position_sync (
+                    account_id TEXT NOT NULL, book_id TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL,
+                    PRIMARY KEY (account_id, book_id, kind)
+                )
+            """)
+
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
         """提供短生命周期连接；事务成功时提交，异常时回滚。"""
@@ -49,18 +59,28 @@ class ProgressStore:
         finally:
             database.close()
 
-    def save(self, document: ChapterDocument, anchor: ContentAnchor, *, updated_at: float | None = None) -> ReadingProgress:
-        """保存 document 的 anchor；updated_at 默认取本次实际位置变化的 Unix 时间。"""
+    def save(self, document: ChapterDocument, anchor: ContentAnchor, *, updated_at: float | None = None,
+             sync_offset: int | None = None) -> ReadingProgress:
+        """保存 document 的 anchor；updated_at 默认取实际变化时间；sync_offset 非空时在同一事务合并待同步事件。"""
         position = ReadingProgress(document.book.account_id, document.book.book_id, document.chapter.uid,
                                    anchor, time.time() if updated_at is None else updated_at)
         with self._connect() as database:
-            database.execute("""
+            self._save_position(database, position)
+            if sync_offset is not None:
+                event = PendingPosition(uuid4().hex, position, sync_offset)
+                put_record(database, position.account_id, position.book_id, "pending", event.encode())
+        return position
+
+    @staticmethod
+    def _save_position(database: sqlite3.Connection, position: ReadingProgress) -> None:
+        """在 database 当前事务中保存 position，不独立提交。"""
+        anchor = position.anchor
+        database.execute("""
                 INSERT INTO reading_progress VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (account_id, book_id, chapter_uid, revision) DO UPDATE SET
                     run_id=excluded.run_id, text_offset=excluded.text_offset, updated_at=excluded.updated_at
             """, (position.account_id, position.book_id, position.chapter_uid, anchor.revision,
                   anchor.run_id, anchor.text_offset, position.updated_at))
-        return position
 
     def load(self, account_id: str, book_id: str, chapter_uid: str | None = None,
              revision: str | None = None) -> ReadingProgress | None:
@@ -87,3 +107,57 @@ class ProgressStore:
                 (account_id,),
             ).fetchall()
         return {str(book_id): float(timestamp) for book_id, timestamp in rows}
+
+    def pending_position(self, account: str, book: str, *, attempt: bool = False) -> PendingPosition | None:
+        """读取 account/book 最新待发送事件；attempt 指定曾经可能发出的未核实事件。"""
+        with self._connect() as database:
+            value = get_record(database, account, book, "attempt" if attempt else "pending")
+        return PendingPosition.decode(value) if value else None
+
+    def start_attempt(self, event: PendingPosition) -> None:
+        """发送 event 前持久化意图，中断或异常后必须先读回而非重复发送。"""
+        with self._connect() as database:
+            put_record(database, event.position.account_id, event.position.book_id, "attempt", event.encode())
+
+    def finish_attempt(self, event: PendingPosition, receipt: str | None = None) -> None:
+        """完成 event 核验；receipt 保存实际云端指纹，晚回执不能删去新阅读事件。"""
+        account, book = event.position.account_id, event.position.book_id
+        with self._connect() as database:
+            if receipt is not None:
+                put_record(database, account, book, "receipt", receipt)
+                database.execute("DELETE FROM position_sync WHERE account_id=? AND book_id=? AND kind='pending' AND payload=?",
+                                 (account, book, event.encode()))
+            database.execute("DELETE FROM position_sync WHERE account_id=? AND book_id=? AND kind='attempt' AND payload=?",
+                             (account, book, event.encode()))
+
+    def sync_receipt(self, account: str, book: str) -> str | None:
+        """读取 account/book 上次已核实的云端指纹。"""
+        with self._connect() as database:
+            return get_record(database, account, book, "receipt")
+
+    def adopt_cloud(self, event: PendingPosition, document: ChapterDocument, anchor: ContentAnchor, updated_at: float) -> bool:
+        """仅当 event 仍是当前事件时原子采用云端 document/anchor/updated_at，不覆盖新阅读。"""
+        account, book = event.position.account_id, event.position.book_id
+        with self._connect() as database:
+            if get_record(database, account, book, "pending") != event.encode():
+                return False
+            position = ReadingProgress(account, book, document.chapter.uid, anchor, updated_at)
+            self._save_position(database, position)
+            database.execute("DELETE FROM position_sync WHERE account_id=? AND book_id=? AND kind IN ('pending', 'attempt')", (account, book))
+        return True
+
+    def block_sync(self, event: PendingPosition) -> None:
+        """持久化被服务明确拒绝的 event，只允许用户主动重试。"""
+        with self._connect() as database:
+            put_record(database, event.position.account_id, event.position.book_id, "blocked", event.encode())
+
+    def sync_blocked(self, event: PendingPosition) -> bool:
+        """判断 event 是否是上次明确拒绝的事件，不阻止后续新阅读。"""
+        with self._connect() as database:
+            return get_record(database, event.position.account_id, event.position.book_id, "blocked") == event.encode()
+
+    def pending_books(self, account: str) -> list[str]:
+        """枚举 account 持久队列中的书籍，不依赖当前书架是否仍包含它。"""
+        with self._connect() as database:
+            rows = database.execute("SELECT book_id FROM position_sync WHERE account_id=? AND kind='pending'", (account,)).fetchall()
+        return [str(row[0]) for row in rows]

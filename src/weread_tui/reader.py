@@ -1,6 +1,11 @@
 """图形阅读的加载与续读控制；不再渲染独立文字阅读界面。"""
 
+import asyncio
+from time import monotonic
+from functools import partial
+
 from textual.app import ComposeResult
+from textual.timer import Timer
 from textual.screen import Screen
 from textual.widgets import Footer, Header, Static
 
@@ -15,6 +20,7 @@ from weread_tui.provider import ProviderError, WereadProvider
 from weread_tui.reading_resume import ResumePlan, load_resume
 from weread_tui.terminal import terminal_capabilities
 from weread_tui.progress import ProgressStore
+from weread_tui.position_sync import PositionSync
 from weread_tui.web_reader import WebSessionExpired
 
 
@@ -40,6 +46,12 @@ class ReaderScreen(Screen[None]):
         self.load_version = 0
         self.closing = False
         self.loading = False
+        self.sync = PositionSync(provider, progress, book) if progress is not None else None
+        self.sync_timer: Timer | None = None
+        self.syncing = False
+        self.last_reading_event = 0.0
+        self.record_start = resume_plan is None
+        self.graphic_screen: GraphicsScreen | None = None
 
     def compose(self) -> ComposeResult:
         """只显示加载状态，不提供文字正文或 g 模式切换。"""
@@ -50,6 +62,9 @@ class ReaderScreen(Screen[None]):
     def on_mount(self) -> None:
         """进入后加载当前章节。"""
         self.action_reload()
+        self.set_interval(30, self.retry_sync)
+        if self.sync is not None and self.progress is not None and self.progress.pending_position(self.book.account_id, self.book.book_id):
+            self.sync_timer = self.set_timer(5, self.retry_sync)
 
     def action_reload(self) -> None:
         """重试当前章节，取消旧请求并使旧结果失效。"""
@@ -75,8 +90,11 @@ class ReaderScreen(Screen[None]):
             capabilities = terminal_capabilities()
             if not capabilities.graphics:
                 raise ContentError("图像协议不可用，请退出后运行 weread doctor 检查终端；不提供文字回退。")
-            self.app.push_screen(GraphicsScreen(self.provider, document, capabilities, progress=self.progress,
-                                                resume=point, from_start=point is None, chapters=self.chapters), self.graphics_closed)
+            self.graphic_screen = GraphicsScreen(self.provider, document, capabilities, progress=self.progress,
+                resume=point, from_start=point is None, chapters=self.chapters, sync=self.sync, record_start=self.record_start,
+                reading_changed=self.reading_changed, retry_sync=partial(self.retry_sync, manual=True))
+            self.record_start = False
+            self.app.push_screen(self.graphic_screen, self.graphics_closed)
         except (ContentError, ProviderError, PositionError) as error:
             if version == self.load_version and not self.closing:
                 if isinstance(error, WebSessionExpired):
@@ -91,8 +109,11 @@ class ReaderScreen(Screen[None]):
         if isinstance(reason, Chapter):
             self.chapter_selected(reason)
             return
+        if reason == "sync-cloud":
+            self.action_reload()
+            return
         if reason is None:
-            self.action_back()
+            self.run_worker(self.leave_book(), group="leave")
             return
         fallback = self.resume_plan.local_fallback(reason) if self.resume_plan else None
         if fallback is not None:
@@ -113,6 +134,7 @@ class ReaderScreen(Screen[None]):
         """chapter 明确选择后从章首加载；取消不影响正在进行的任务。"""
         if chapter is not None:
             self.chapter = chapter
+            self.record_start = True
             self.document = None
             self.resume_plan = None
             self.action_reload()
@@ -137,9 +159,70 @@ class ReaderScreen(Screen[None]):
         """显示加载状态下真正支持的键位。"""
         self.notify(key_help(LOADING_BINDINGS), timeout=8)
 
-    def action_back(self) -> None:
-        """退出加载页；绑定的 HTTP 请求随卸载取消。"""
+    def reading_changed(self) -> None:
+        """真实阅读已落盘，重新计算 5 秒停稳窗口。"""
+        self.last_reading_event = monotonic()
+        if self.sync_timer is not None:
+            self.sync_timer.stop()
+        self.sync_timer = self.set_timer(5, self.retry_sync)
+
+    def retry_sync(self, *, manual: bool = False) -> None:
+        """停稳或定期重连后安排一次同步；manual 表示明确的 s 重试。"""
+        if self.sync is not None and not self.closing and not self.syncing:
+            if not manual and monotonic() - self.last_reading_event < 5:
+                return
+            self.run_worker(self.synchronize(manual=manual), group="sync")
+
+    async def synchronize(self, *, manual: bool = False) -> None:
+        """同步状态传回图形页，manual 允许明确重试；较新云端沿用既有恢复流程。"""
+        if self.sync is None or self.syncing:
+            return
+        self.syncing = True
+        started = self.progress.pending_position(self.book.account_id, self.book.book_id) if self.progress else None
+        try:
+            await self.sync.sync(manual=manual)
+            if self.sync.authentication_expired:
+                self.account.web_status = "已失效"
+            if self.sync.key_expired:
+                self.account.key_status = "已失效"
+            graphic = self.graphic_screen
+            if self.sync.remote is not None and not self.closing and graphic is not None and graphic.is_mounted:
+                self.resume_plan = ResumePlan(self.sync.remote, None, "采用较新云端阅读位置。")
+                self.sync.remote = None
+                graphic.dismiss("sync-cloud")
+            elif graphic is not None and graphic.is_mounted:
+                graphic.update_status()
+        finally:
+            self.syncing = False
+            pending = self.progress.pending_position(self.book.account_id, self.book.book_id) if self.progress else None
+            if pending is not None and pending != started and not self.closing:
+                if self.sync_timer is not None:
+                    self.sync_timer.stop()
+                self.sync_timer = self.set_timer(max(0.01, 5 - (monotonic() - self.last_reading_event)), self.retry_sync)
+
+    async def leave_book(self) -> None:
+        """离书最多等待 3 秒；未完成写入意图已落盘，下次先读回核对。"""
+        if self.closing:
+            return
+        self.closing = True
+        if self.sync_timer is not None:
+            self.sync_timer.stop()
+        if self.sync is not None:
+            try:
+                async with asyncio.timeout(3):
+                    await self.sync.sync()
+            except TimeoutError:
+                pass
+        if self.sync is not None:
+            if self.sync.authentication_expired:
+                self.account.web_status = "已失效"
+            if self.sync.key_expired:
+                self.account.key_status = "已失效"
         self.app.pop_screen()
+
+    async def action_back(self) -> None:
+        """退出加载页时先有界补发，再返回书架。"""
+        await self.leave_book()
 
     def on_unmount(self) -> None:
         """使取消后仍返回的旧任务无法打开新页面。"""

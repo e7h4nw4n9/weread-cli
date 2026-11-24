@@ -1,4 +1,4 @@
-"""显式调用的网页写回边界；不自动重试，不改变现有阅读器行为。"""
+"""网页写回请求边界；单次发送，不在 HTTP 层自动重试。"""
 
 import base64
 from dataclasses import dataclass, field

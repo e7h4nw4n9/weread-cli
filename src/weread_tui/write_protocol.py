@@ -1,4 +1,4 @@
-"""从官网静态证据独立实现的写回报文，仅供显式调用，不接入阅读器。"""
+"""从官网静态证据独立实现的写回报文，供验证工具与阅读位置同步调用。"""
 
 from dataclasses import dataclass, field
 from functools import reduce

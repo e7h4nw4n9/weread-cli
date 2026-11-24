@@ -30,11 +30,12 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
     class FrameChanged(Message):
         """已显示的一帧；remember 只对用户滚动为真，重排/恢复不刷新阅读时间。"""
 
-        def __init__(self, generation: int, version: int, page: int, row: int, lines: list[VisibleLine], remember: bool, rolled_back: bool = False) -> None:
-            """generation 隔离布局，page 为首个布局页，row 为终端滚动行，lines 为实际可见行。"""
+        def __init__(self, generation: int, version: int, page: int, row: int, lines: list[VisibleLine], remember: bool, rolled_back: bool = False, processed: asyncio.Event | None = None) -> None:
+            """generation/version 隔离布局与视口，page/row 标识画面，lines 为可见行，processed 确认首帧处理。"""
             super().__init__()
             self.generation, self.version, self.page, self.row = generation, version, page, row
             self.lines, self.remember, self.rolled_back = lines, remember, rolled_back
+            self.processed = processed
 
     def __init__(self) -> None:
         """初始化空视口，不提前分配整章图像。"""
@@ -125,14 +126,14 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
             lines.extend(self.session.page_map.visible_lines(page, max(0, top), bottom))
         return lines
 
-    def frame(self, row: int, remember: bool, *, rolled_back: bool = False) -> None:
-        """提交 row 已完成的画面；remember 为用户滚动的实际显示结果。"""
+    def frame(self, row: int, remember: bool, *, rolled_back: bool = False, processed: asyncio.Event | None = None) -> None:
+        """提交 row 已完成的画面；remember 标记用户滚动，processed 用于等待首帧位置落盘。"""
         visible = self.visible_pages(row, self.page_rows, self.session.page_count) if self.session else range(0)
         available = all(index in self.images and self.images[index].image is not None for index in visible)
         if available:
             self.displayed_row = row
         self.post_message(self.FrameChanged(self.generation, self.view_version, row // self.page_rows, row,
-                                            self.lines_at(row) if available else [], remember, rolled_back))
+                                            self.lines_at(row) if available else [], remember, rolled_back, processed))
 
     async def install(self, session: RenderSession, page_rows: int, cell_height: int,
                       generation: int, row: int, paths: dict[int, Path]) -> None:
@@ -142,16 +143,20 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
         self.generation, self.target_row = generation, row
         self.query_one("#page-canvas", Vertical).styles.height = session.page_count * page_rows
         resident = await self.mount_window(row, paths)
-        refreshed = asyncio.Event()
+        refreshed, processed = asyncio.Event(), asyncio.Event()
         def restore() -> None:
             """布局刷新后定位；只检查实际画布代次，不让更新中的排版抢先改写旧图位置。"""
             if self.generation == generation:
                 self.scroll_to(y=row, animate=False, immediate=True, force=True)
                 self.target_row = self.scroll_offset.y
-                self.frame(self.target_row, False)
+                self.frame(self.target_row, False, processed=processed)
+            else:
+                processed.set()
             refreshed.set()
         self.call_after_refresh(restore)
         await refreshed.wait()
+        # 首帧的位置及阅读事件处理完毕，才对外宣告排版完成。
+        await processed.wait()
         if generation == self.requested_generation:
             session.keep_pages(set(resident))
             work: WorkType[None] = partial(self.warm_neighbors, session, resident, generation, self.view_version)

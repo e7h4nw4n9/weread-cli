@@ -169,7 +169,9 @@ class WereadProvider:
         updated_at = float(stamp) if isinstance(stamp, (int, float)) and not isinstance(stamp, bool) else None
         if updated_at is not None and (not isfinite(updated_at) or updated_at <= 0):
             updated_at = None
-        return CloudProgress(self.account_id, book.book_id, str(position["chapterUid"]), offset, updated_at)
+        percentage = position.get("progress")
+        percentage = percentage if type(percentage) is int and 0 <= percentage <= 100 else None
+        return CloudProgress(self.account_id, book.book_id, str(position["chapterUid"]), offset, updated_at, percentage)
 
     async def get_images(self, document: ChapterDocument) -> ImageResources:
         """获取 document 的图片，按当前账号及内容版本复用缓存。"""
