@@ -13,9 +13,8 @@ from textual import events
 from textual.pilot import Pilot
 from textual_image._terminal import CellSize, get_cell_size
 
-from weread_tui.account import AccountService
-from weread_tui.app import WereadApp
-from weread_tui.credentials import Credentials, CredentialStore
+from textual.app import App
+from weread_tui.credentials import Credentials
 from weread_tui.graphics_screen import GraphicsScreen
 from weread_tui.models import Book, Chapter, ChapterDocument
 from weread_tui.provider import WereadProvider
@@ -24,11 +23,11 @@ from weread_tui import terminal
 
 
 @pytest.fixture
-async def reading_view(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[tuple[WereadApp, Pilot[None], GraphicsScreen]]:
+async def reading_view(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[tuple[App[None], Pilot[None], GraphicsScreen]]:
     """tmp_path 隔离资源；monkeypatch 固定终端像素缓存，HTTP 使用测试响应。"""
     monkeypatch.setattr(get_cell_size, "_result", CellSize(8, 16), raising=False)
     transport = httpx.MockTransport(lambda request: httpx.Response(200, json={}))
-    app = WereadApp(account=AccountService(CredentialStore(), transport=transport))
+    app = App[None]()
     provider = WereadProvider(Credentials(vid="reader", skey="session"), transport, tmp_path / "resources")
     document = ChapterDocument(Book("reader", "1", "书"), Chapter("2", "长章"), "重复文字 English。" * 400, "txt")
     async with app.run_test(size=(80, 30)) as pilot:
@@ -40,7 +39,7 @@ async def reading_view(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Async
 
 
 async def test_resize_updates_real_page_and_keeps_character(
-    reading_view: tuple[WereadApp, Pilot[None], GraphicsScreen],
+    reading_view: tuple[App[None], Pilot[None], GraphicsScreen],
 ) -> None:
     """reading_view 提供正在阅读的界面，缩放后图像大小与新视口一致。"""
     app, pilot, screen = reading_view
@@ -62,7 +61,7 @@ async def test_resize_updates_real_page_and_keeps_character(
 
 
 async def test_pixel_density_change_with_same_grid_updates_page_and_image_cache(
-    reading_view: tuple[WereadApp, Pilot[None], GraphicsScreen],
+    reading_view: tuple[App[None], Pilot[None], GraphicsScreen],
 ) -> None:
     """reading_view 接收同一字符网格的新像素尺寸，模拟终端字号或跨屏变化。"""
     app, pilot, screen = reading_view
@@ -78,7 +77,7 @@ async def test_pixel_density_change_with_same_grid_updates_page_and_image_cache(
 
 
 async def test_pixel_size_poll_detects_changes_without_resize_event(
-    reading_view: tuple[WereadApp, Pilot[None], GraphicsScreen], monkeypatch: pytest.MonkeyPatch,
+    reading_view: tuple[App[None], Pilot[None], GraphicsScreen], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """reading_view 没有收到 Resize；monkeypatch 模拟跨屏后 ioctl 返回新像素。"""
     app, pilot, screen = reading_view
@@ -94,7 +93,7 @@ async def test_pixel_size_poll_detects_changes_without_resize_event(
 
 
 async def test_rapid_settings_only_launch_final_render(
-    reading_view: tuple[WereadApp, Pilot[None], GraphicsScreen], monkeypatch: pytest.MonkeyPatch,
+    reading_view: tuple[App[None], Pilot[None], GraphicsScreen], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """reading_view 连续调整字号；monkeypatch 统计真实外部进程，验证防抖效果。"""
     app, pilot, screen = reading_view
@@ -119,7 +118,7 @@ async def test_rapid_settings_only_launch_final_render(
 
 @pytest.mark.parametrize("partial_output", [False, True])
 async def test_native_crash_keeps_current_page_and_next_attempt_recovers(
-    reading_view: tuple[WereadApp, Pilot[None], GraphicsScreen], monkeypatch: pytest.MonkeyPatch,
+    reading_view: tuple[App[None], Pilot[None], GraphicsScreen], monkeypatch: pytest.MonkeyPatch,
     partial_output: bool,
 ) -> None:
     """reading_view 保留可读页；monkeypatch 模拟崩溃，partial_output 决定是否输出半截结果。"""
@@ -155,7 +154,7 @@ async def test_native_crash_keeps_current_page_and_next_attempt_recovers(
 
 @pytest.mark.parametrize("old_error", [False, True])
 async def test_late_result_cannot_replace_new_settings(
-    reading_view: tuple[WereadApp, Pilot[None], GraphicsScreen], monkeypatch: pytest.MonkeyPatch, old_error: bool,
+    reading_view: tuple[App[None], Pilot[None], GraphicsScreen], monkeypatch: pytest.MonkeyPatch, old_error: bool,
 ) -> None:
     """reading_view 启动新排版；monkeypatch 延迟旧外部响应，old_error 区分旧结果与旧错误。"""
     app, pilot, screen = reading_view
@@ -210,7 +209,7 @@ async def test_late_result_cannot_replace_new_settings(
 
 
 async def test_close_during_debounce_does_not_launch_process(
-    reading_view: tuple[WereadApp, Pilot[None], GraphicsScreen], monkeypatch: pytest.MonkeyPatch,
+    reading_view: tuple[App[None], Pilot[None], GraphicsScreen], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """reading_view 刚收到设置就返回；monkeypatch 确保取消后不启动系统进程。"""
     app, pilot, screen = reading_view
@@ -229,7 +228,7 @@ async def test_close_during_debounce_does_not_launch_process(
 
 
 async def test_late_neighbour_page_cannot_delete_current_image(
-    reading_view: tuple[WereadApp, Pilot[None], GraphicsScreen], monkeypatch: pytest.MonkeyPatch,
+    reading_view: tuple[App[None], Pilot[None], GraphicsScreen], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """reading_view 已翻到新位置时，monkeypatch 延迟的旧邻页完成不能清理新图像。"""
     app, pilot, screen = reading_view

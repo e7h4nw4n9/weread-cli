@@ -18,6 +18,13 @@ from weread_tui.cloud_progress import CloudProgress
 from weread_tui.read_cache import ReadCache
 
 
+def reading_timestamp(value: object) -> float:
+    """value 只接受有效的实际阅读 Unix 时间；缺失或异常时不猜测替代时间。"""
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value) and value > 0:
+        return float(value)
+    return 0
+
+
 class ProviderError(Exception):
     """可在阅读界面显示的数据源错误。"""
 
@@ -90,12 +97,15 @@ class WereadProvider:
             self.using_cache = True
             return [Book(**book) for book in cached["books"]]
         account = self.account_id
-        books = [Book(account, str(book["bookId"]), str(book["title"]), str(book.get("author", "")))
+        books = [Book(account, str(book["bookId"]), str(book["title"]), str(book.get("author", "")),
+                      pinned=book.get("isTop") == 1, read_updated_at=reading_timestamp(book.get("readUpdateTime")))
                  for book in data.get("books", [])]
         for entry in data.get("albums", []):
             album = entry["albumInfo"]
             books.append(Book(account, str(album["albumId"]), str(album["name"]),
-                              str(album.get("authorName", "")), kind="audio"))
+                              str(album.get("authorName", "")), kind="audio",
+                              pinned=entry.get("albumInfoExtra", {}).get("isTop") == 1,
+                              read_updated_at=reading_timestamp(entry.get("albumInfoExtra", {}).get("lectureReadUpdateTime"))))
         if data.get("mp"):
             books.append(Book(account, "mp", "文章收藏", kind="articles"))
         if self.read_cache is not None:

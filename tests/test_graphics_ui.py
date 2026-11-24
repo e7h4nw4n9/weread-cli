@@ -11,7 +11,7 @@ from textual import events
 from textual._xterm_parser import XTermParser
 
 from weread_tui.account import AccountService
-from weread_tui.app import WereadApp
+from textual.app import App
 from weread_tui.credentials import Credentials, CredentialStore
 from weread_tui.graphics_screen import GraphicsScreen
 from weread_tui.models import Book, Chapter, ChapterDocument
@@ -35,7 +35,7 @@ async def test_graphics_pages_can_turn_and_close(tmp_path: Path) -> None:
     provider = WereadProvider(Credentials(vid="reader", skey="session"), account.transport, tmp_path)
     document = ChapterDocument(Book("reader", "1", "书"), Chapter("2", "章"),
         '<p>第一页 First</p><p style="break-before:page">第二页 Second</p>', "epub")
-    app = WereadApp(account=account)
+    app = App[None]()
     async with app.run_test(size=(100, 40)) as pilot:
         screen = GraphicsScreen(provider, document, TerminalCapabilities(8, 16, True))
         await app.push_screen(screen)
@@ -83,7 +83,7 @@ async def test_graphics_view_closes_during_native_render(
     account = AccountService(CredentialStore(), transport=httpx.MockTransport(respond))
     provider = WereadProvider(Credentials(vid="reader", skey="session"), account.transport, tmp_path)
     document = ChapterDocument(Book("reader", "1", "书"), Chapter("2", "章"), "<p>中文</p>", "epub")
-    app = WereadApp(account=account)
+    app = App[None]()
     async with app.run_test(size=(100, 40)) as pilot:
         screen = GraphicsScreen(provider, document, TerminalCapabilities(8, 16, True))
         await app.push_screen(screen)
@@ -111,7 +111,7 @@ async def test_font_and_spacing_keep_current_character(tmp_path: Path, monkeypat
     provider = WereadProvider(Credentials(vid="reader", skey="session"), transport, tmp_path)
     document = ChapterDocument(Book("reader", "1", "书"), Chapter("2", "长段"),
                                "重复句 English 中文 😀 e\u0301。" * 300, "txt")
-    app = WereadApp(account=account)
+    app = App[None]()
     async with app.run_test(size=(80, 30)) as pilot:
         screen = GraphicsScreen(provider, document, TerminalCapabilities(8, 16, True))
         await app.push_screen(screen)

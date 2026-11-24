@@ -6,13 +6,15 @@ from hashlib import sha256
 
 @dataclass(frozen=True)
 class Book:
-    """账号内的条目；book_id 是源标识，kind 区分非电子书内容。"""
+    """账号内条目；kind 区分类型，pinned 为云端置顶，read_updated_at 为实际阅读 Unix 时间（0 未知）。"""
 
     account_id: str
     book_id: str
     title: str
     author: str = ""
     kind: str = "book"
+    pinned: bool = False
+    read_updated_at: float = 0
 
 
 @dataclass(frozen=True)

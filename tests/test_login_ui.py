@@ -6,12 +6,12 @@ import httpx
 
 from weread_tui.account import AccountService
 from weread_tui.app import WereadApp
-from weread_tui.credentials import CredentialStore
+from weread_tui.credentials import Credentials, CredentialStore
 from textual.widgets import Input, Static
 
 
 async def test_cancel_stops_pending_login_request() -> None:
-    """取消登录时停止长轮询，保留首页可继续操作。"""
+    """新账号取消自动扫码时停止长轮询并退出应用。"""
     polling = asyncio.Event()
     cancelled = asyncio.Event()
 
@@ -32,33 +32,35 @@ async def test_cancel_stops_pending_login_request() -> None:
     app = WereadApp(account=account)
     async with app.run_test(size=(80, 40)) as pilot:
         await pilot.pause()
-        await pilot.click("#login")
         await asyncio.wait_for(polling.wait(), timeout=2)
         await pilot.press("escape")
         await asyncio.wait_for(cancelled.wait(), timeout=2)
-        assert app.query_one("#login").display
+        assert not app.is_running
 
 
 async def test_user_can_supply_api_key_without_exposing_it() -> None:
-    """通过隐藏输入提交官方密钥，首页仅显示验证状态。"""
+    """已有网页会话缺少 Key 时自动引导隐藏输入，成功后显示书架而非重复扫码。"""
     def respond(request: httpx.Request) -> httpx.Response:
         """验证 request 使用了新密钥，然后返回可用状态。"""
+        if request.url.path == "/api/userInfo":
+            return httpx.Response(200, json={})
         assert request.headers["Authorization"] == "Bearer wrk-user-key"
         return httpx.Response(200, json={"errcode": 0})
 
-    account = AccountService(CredentialStore(), transport=httpx.MockTransport(respond))
+    store = CredentialStore()
+    store.save(Credentials(vid="reader", skey="session"))
+    account = AccountService(store, transport=httpx.MockTransport(respond))
     app = WereadApp(account=account)
     async with app.run_test(size=(80, 40)) as pilot:
         await pilot.pause()
-        await pilot.click("#set-api-key")
         field = app.screen.query_one("#api-key", Input)
         assert field.password
         await pilot.click("#api-key")
         await pilot.press(*"wrk-user-key", "enter")
         await pilot.pause()
-        status = str(app.query_one("#account-status", Static).content)
+        status = str(app.screen.query_one("#library-status", Static).content)
         assert "官方 API Key：可用" in status
-        assert "网页会话：未提供" in status
+        assert "网页会话：可用" in status
         assert "wrk-user-key" not in status
 
 
@@ -82,12 +84,16 @@ async def test_successful_scan_updates_homepage_and_preserves_web_session() -> N
     app = WereadApp(account=account)
     async with app.run_test(size=(80, 40)) as pilot:
         await pilot.pause()
-        await pilot.click("#login")
         await pilot.pause()
         status = str(app.query_one("#account-status", Static).content)
         assert "网页会话：可用" in status
         assert "官方 API Key：未提供" in status
         assert "secret" not in status
+        from weread_tui.login import ApiKeyScreen
+        assert isinstance(app.screen, ApiKeyScreen)
+        await pilot.press("escape")
+        assert app.query_one("#set-api-key").display
+        assert not isinstance(app.screen, ApiKeyScreen)
 
 
 async def test_expired_qr_can_be_replaced_in_place() -> None:
@@ -112,7 +118,6 @@ async def test_expired_qr_can_be_replaced_in_place() -> None:
     app = WereadApp(account=account)
     async with app.run_test(size=(80, 40)) as pilot:
         await pilot.pause()
-        await pilot.click("#login")
         await asyncio.wait_for(expired.wait(), timeout=2)
         await pilot.pause()
         assert "过期" in str(app.screen.query_one("#login-message", Static).content)

@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 import pytest
 from textual.pilot import Pilot
+from textual.app import App
 from textual_image.renderable.tgp import Image as TGPRenderable
 
 from weread_tui.account import AccountService
@@ -35,12 +36,11 @@ def sample_document(account_id: str = "reader", source: str | None = None) -> Ch
 
 @asynccontextmanager
 async def graphic_view(path: Path, document: ChapterDocument, store: ProgressStore,
-                       size: tuple[int, int] = (80, 30)) -> AsyncIterator[tuple[WereadApp, Pilot[None], GraphicsScreen]]:
+                       size: tuple[int, int] = (80, 30)) -> AsyncIterator[tuple[App[None], Pilot[None], GraphicsScreen]]:
     """path 隔离缓存；document/store 为真实阅读输入，size 指定重启后的窗口。"""
     transport = httpx.MockTransport(lambda request: httpx.Response(200, json={}))
-    account = AccountService(CredentialStore(), transport=transport)
     provider = WereadProvider(Credentials(vid=document.book.account_id, skey="session"), transport, path / "resources")
-    app = WereadApp(account=account)
+    app = App[None]()
     async with app.run_test(size=size) as pilot:
         screen = GraphicsScreen(provider, document, TerminalCapabilities(8, 16, True), progress=store)
         await app.push_screen(screen)
@@ -201,7 +201,6 @@ async def test_selecting_book_resumes_saved_chapter_and_chapter_change_is_commit
     app = WereadApp(account=account, progress=store)
     async with app.run_test(size=(100, 40)) as pilot:
         await asyncio.wait_for(app.workers.wait_for_complete(), 5)
-        await pilot.click("#bookshelf")
         await pilot.pause()
         await pilot.click("#books ListItem")
 

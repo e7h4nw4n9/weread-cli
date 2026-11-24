@@ -94,7 +94,6 @@ async def selected_book(scenario: CloudScenario) -> AsyncIterator[tuple[WereadAp
     async with app.run_test(size=(100, 40)) as pilot:
         await pilot.pause()
         await asyncio.wait_for(app.workers.wait_for_complete(), 5)
-        await pilot.click("#bookshelf")
         await pilot.pause()
         await pilot.click("#books ListItem")
 

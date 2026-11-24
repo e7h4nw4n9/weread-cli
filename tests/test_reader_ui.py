@@ -13,7 +13,7 @@ from textual_image.widget import Image as ImageWidget
 from PIL import Image as PillowImage
 
 from weread_tui.account import AccountService
-from weread_tui.app import WereadApp
+from textual.app import App
 from weread_tui.credentials import Credentials, CredentialStore
 from weread_tui.provider import Book, Chapter, WereadProvider
 from weread_tui.reader import ReaderScreen
@@ -43,7 +43,7 @@ async def test_chinese_chapter_is_visible_and_original_is_preserved() -> None:
     credentials = Credentials(vid="reader", skey="session")
     provider = WereadProvider(credentials, account.transport)
     book, chapter = Book("reader", "1", "示例书"), Chapter("2", "示例章节")
-    app = WereadApp(account=account)
+    app = App[None]()
     async with app.run_test(size=(100, 40)) as pilot:
         screen = ReaderScreen(provider, account, book, chapter)
         await app.push_screen(screen)
@@ -55,7 +55,7 @@ async def test_chinese_chapter_is_visible_and_original_is_preserved() -> None:
         assert screen.document.source == fixture["source"]
         assert screen.document.revision == fixture["revision"]
         await pilot.press("escape")
-        assert app.query_one("#welcome").display
+        assert len(app.screen_stack) == 1
 
 
 async def test_returning_to_catalogue_cancels_chapter_request() -> None:
@@ -73,7 +73,7 @@ async def test_returning_to_catalogue_cancels_chapter_request() -> None:
 
     account = AccountService(CredentialStore(), transport=httpx.MockTransport(respond))
     provider = WereadProvider(Credentials(vid="reader", skey="session"), account.transport)
-    app = WereadApp(account=AccountService(CredentialStore()))
+    app = App[None]()
     async with app.run_test(size=(100, 40)) as pilot:
         await app.push_screen(ReaderScreen(provider, account, Book("reader", "1", "书"), Chapter("2", "章")))
         await asyncio.wait_for(pending.wait(), timeout=2)
@@ -107,7 +107,7 @@ async def test_illustrated_chapter_displays_image_in_original_order(tmp_path: Pa
 
     account = AccountService(CredentialStore(), transport=httpx.MockTransport(respond))
     provider = WereadProvider(Credentials(vid="reader", skey="session"), account.transport, tmp_path)
-    app = WereadApp(account=account)
+    app = App[None]()
     async with app.run_test(size=(100, 40)) as pilot:
         screen = ReaderScreen(provider, account, Book("reader", "1", "书"), Chapter("2", "章"))
         await app.push_screen(screen)
@@ -156,7 +156,7 @@ async def test_three_chapter_navigation_cancels_previous_images(tmp_path: Path) 
 
     account = AccountService(CredentialStore(), transport=httpx.MockTransport(respond))
     provider = WereadProvider(Credentials(vid="reader", skey="session"), account.transport, tmp_path)
-    app = WereadApp(account=account)
+    app = App[None]()
     async with app.run_test(size=(100, 40)) as pilot:
         screen = ReaderScreen(provider, account, Book("reader", "1", "书"), chapters[0], chapters)
         await app.push_screen(screen)

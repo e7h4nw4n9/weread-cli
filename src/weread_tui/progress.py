@@ -78,3 +78,12 @@ class ProgressStore:
             return None
         return ReadingProgress(str(row[0]), str(row[1]), str(row[2]),
                                ContentAnchor(str(row[4]), int(row[5]), str(row[3])), float(row[6]))
+
+    def reading_times(self, account_id: str) -> dict[str, float]:
+        """批量读取 account_id 各书最近的实际阅读时间，不更新记录。"""
+        with self._connect() as database:
+            rows = database.execute(
+                "SELECT book_id, MAX(updated_at) FROM reading_progress WHERE account_id=? GROUP BY book_id",
+                (account_id,),
+            ).fetchall()
+        return {str(book_id): float(timestamp) for book_id, timestamp in rows}

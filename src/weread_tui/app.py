@@ -1,9 +1,8 @@
-"""阅读器基础界面。"""
+"""自动恢复登录、扫码及书架首页的启动流程。"""
 
 from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal
 from textual.widgets import Button, Footer, Header, Static
 
 from weread_tui.account import AccountService
@@ -15,109 +14,111 @@ from weread_tui.progress import ProgressStore
 
 
 class WereadApp(App[None]):
-    """提供首页、键位帮助和退出操作。"""
+    """启动后直接显示扫码或书架；凭据补充失败时保留明确的重试入口。"""
 
     TITLE = "微信读书终端阅读器"
-    BINDINGS = [
-        Binding("q", "quit", "退出"),
-        Binding("question_mark", "toggle_help", "帮助"),
-    ]
+    BINDINGS = [Binding("q", "quit", "退出")]
     CSS = """
     Screen { align: center middle; }
-    #welcome { width: 80%; height: auto; padding: 1 2; }
-    #help { display: none; width: 80%; height: auto; padding: 1 2; }
-    #account-status { width: 80%; height: auto; padding: 0 2; }
-    #account-actions { width: auto; height: auto; }
-    #account-actions Button { margin: 1; }
+    #account-status { width: 80%; height: auto; padding: 1 2; }
+    #login, #set-api-key { display: none; }
     """
 
     def __init__(self, account: AccountService | None = None, progress: ProgressStore | None = None) -> None:
-        """account 提供账号边界；progress 注入本地位置存储，命令入口提供实际数据库。"""
+        """account 提供账号边界；progress 按账号保存本地位置，正式入口提供实际数据库。"""
         super().__init__()
+        self.theme = "textual-ansi"
         self.account = account if account is not None else AccountService(CredentialStore.system())
         self.progress = progress
 
     def compose(self) -> ComposeResult:
-        """生成首页内容与键位提示。"""
+        """启动期间仅显示恢复状态；没有欢迎页或打开书架按钮。"""
         yield Header()
-        yield Static("微信读书终端阅读器\n\n尚未登录。\n按 ? 查看帮助，按 q 退出。", id="welcome")
-        yield Static("正在读取登录状态…", id="account-status", markup=False)
-        with Horizontal(id="account-actions"):
-            yield Button("扫码登录", id="login", disabled=True)
-            yield Button("补充 API Key", id="set-api-key", disabled=True)
-            yield Button("打开书架", id="bookshelf", disabled=True)
-        yield Static("键位帮助\n\n?：显示或隐藏帮助\nq：退出应用", id="help")
+        yield Static("正在恢复登录…", id="account-status", markup=False)
+        yield Button("重新扫码", id="login")
+        yield Button("补充 API Key", id="set-api-key")
         yield Footer()
 
     def on_mount(self) -> None:
-        """后台恢复凭据，避免 Keychain 和网络操作阻塞界面。"""
-        self.run_worker(self.restore_account(), group="account")
+        """在后台读取凭据并选择启动页面。"""
+        self.run_worker(self.restore_account(), group="account", exclusive=True)
 
     def on_resize(self, event: events.Resize) -> None:
-        """用 event 更新全局像素缓存，覆盖尚未打开阅读界面的尺寸变化。"""
+        """用 event 更新像素缓存，不在运行期间查询终端输入。"""
         refresh_terminal_capabilities(event.size, event.pixel_size)
 
     async def restore_account(self) -> None:
-        """恢复完成后启用账号操作。"""
+        """恢复后分别处理网页凭据、官方密钥及无法验证的离线状态。"""
         await self.account.restore()
-        self.update_account()
-        self.enable_account_buttons(True)
-
-    def enable_account_buttons(self, enabled: bool) -> None:
-        """enabled 控制账号操作，避免保存期间启动另一次账号变更。"""
-        self.query_one("#login", Button).disabled = not enabled
-        self.query_one("#set-api-key", Button).disabled = not enabled
-        self.query_one("#bookshelf", Button).disabled = not enabled or not self.account.credentials.api_key
+        self.route_account(scan_if_missing=True)
 
     def update_account(self) -> None:
-        """显示独立的凭据状态及存储提示，不显示任何令牌。"""
+        """仅显示两项独立状态和存储提示，不显示凭据。"""
         account = self.account
+        offline = "网络或服务暂不可用，保留已有凭据。\n" if "待验证" in (account.web_status, account.key_status) else ""
         self.query_one("#account-status", Static).update(
-            f"网页会话：{account.web_status}\n官方 API Key：{account.key_status}\n{account.store.warning}"
-        )
-        welcome = "已登录。" if account.web_status == "可用" else "尚未登录。"
-        self.query_one("#welcome", Static).update(
-            f"微信读书终端阅读器\n\n{welcome}\n按 ? 查看帮助，按 q 退出。"
+            f"{offline}网页会话：{account.web_status}\n官方 API Key：{account.key_status}\n{account.store.warning}"
         )
 
+        self.set_account_busy(False)
+        web_missing = account.web_status in ("未提供", "已失效")
+        self.query_one("#login", Button).display = web_missing
+        self.query_one("#set-api-key", Button).display = not web_missing
+
+    def set_account_busy(self, busy: bool) -> None:
+        """busy 为真时禁止再次扫码或补 Key，避免验证/保存期间发生并发账号修改。"""
+        self.query_one("#login", Button).disabled = busy
+        self.query_one("#set-api-key", Button).disabled = busy
+
+    def route_account(self, *, scan_if_missing: bool = False) -> None:
+        """scan_if_missing 仅在首次恢复时自动扫码；后续失败保留操作入口，避免循环。"""
+        self.update_account()
+        web_missing = self.account.web_status in ("未提供", "已失效")
+        if web_missing:
+            if scan_if_missing:
+                self.push_screen(LoginScreen(self.account), self.login_finished)
+            return
+        if self.account.key_status in ("未提供", "已失效"):
+            self.push_screen(ApiKeyScreen(), self.key_submitted)
+        else:
+            self.push_screen(LibraryScreen(self.account, self.progress, home=True))
+
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        """event 指定扫码登录或补充密钥操作。"""
+        """event 指定用户主动重试扫码或补充密钥。"""
         if event.button.id == "login":
             self.push_screen(LoginScreen(self.account), self.login_finished)
         elif event.button.id == "set-api-key":
             self.push_screen(ApiKeyScreen(), self.key_submitted)
-        elif event.button.id == "bookshelf":
-            self.push_screen(LibraryScreen(self.account, self.progress), lambda _: self.update_account())
+
+    async def on_library_screen_key_required(self) -> None:
+        """书架明确拒绝密钥时返回凭据修复流程，无需退出或再次扫码。"""
+        if isinstance(self.screen, LibraryScreen):
+            await self.pop_screen()
+            self.route_account()
 
     def login_finished(self, credentials: Credentials | None) -> None:
-        """扫码完成后在首页保存 credentials；取消扫描不改变当前账号。"""
-        if credentials is not None:
-            self.enable_account_buttons(False)
-            self.query_one("#account-status", Static).update("已授权，正在验证并保存凭据…")
-            self.run_worker(self.finish_login(credentials), group="account")
+        """新账号取消即退出；授权 credentials 在独立任务中验证并保存。"""
+        if credentials is None:
+            self.exit()
+            return
+        self.set_account_busy(True)
+        self.query_one("#account-status", Static).update("已授权，正在验证并保存凭据…")
+        self.run_worker(self.finish_login(credentials), group="account", exclusive=True)
 
     async def finish_login(self, credentials: Credentials) -> None:
-        """提交已确认的 credentials，保存期间不再属于可取消的扫码尝试。"""
+        """保存 credentials 后直接进入书架或引导补充密钥，不重复扫码。"""
         await self.account.accept_login(credentials)
-        self.update_account()
-        self.enable_account_buttons(True)
+        self.route_account()
 
     def key_submitted(self, value: str | None) -> None:
-        """value 为用户提交的密钥；取消时不修改账号。"""
+        """取消 value 保留手动补充入口；已提交值只经后台验证，不回显。"""
         if value is not None:
-            self.enable_account_buttons(False)
+            self.set_account_busy(True)
             self.run_worker(self.save_key(value), group="account", exclusive=True)
 
     async def save_key(self, value: str) -> None:
-        """验证并保存 value，不将其显示在界面中。"""
+        """保存 value 后仅在密钥可用或待验证时进入书架，拒绝时保留重试入口。"""
         await self.account.set_api_key(value)
         self.update_account()
-        self.enable_account_buttons(True)
-
-    def action_toggle_help(self) -> None:
-        """切换键位帮助的显示状态。"""
-        if len(self.screen_stack) > 1:
-            self.notify("Esc 返回；请按当前界面的提示操作。")
-            return
-        help_panel = self.query_one("#help", Static)
-        help_panel.display = not help_panel.display
+        if self.account.key_status in ("可用", "待验证") and self.account.web_status in ("可用", "待验证"):
+            self.push_screen(LibraryScreen(self.account, self.progress, home=True))

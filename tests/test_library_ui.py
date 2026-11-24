@@ -1,22 +1,37 @@
-"""通过界面与 HTTP 边界验证选书到目录的路径。"""
+"""通过界面与 HTTP 边界验证书架单栏、直接阅读及选书取消。"""
 
 import json
 import asyncio
+from pathlib import Path
 
 import httpx
+from textual.app import App
 from textual.widgets import Label, ListItem, Static
 
 from weread_tui.account import AccountService
 from weread_tui.app import WereadApp
 from weread_tui.credentials import Credentials, CredentialStore
+from weread_tui.chapter_protocol import encode_id
+from weread_tui.library import LibraryScreen
+from weread_tui.reader import ReaderScreen
 
 
-async def test_selecting_book_shows_hierarchical_chapters() -> None:
-    """用户从首页进入书架，选书后看到原始 UID 对应的层级目录。"""
+async def test_selecting_book_opens_reading_without_a_catalogue_pane() -> None:
+    """回车直读首章，章节列表仅供阅读页切章，不在书架显示。"""
+    fixture = json.loads((Path(__file__).parent / "fixtures/chapter.json").read_text())
     def respond(request: httpx.Request) -> httpx.Response:
-        """根据 request 返回认证、书架与目录数据。"""
-        if request.url.host == "weread.qq.com":
-            return httpx.Response(200, json={"name": "读者"})
+        """根据 request 提供独立样本，不调用真实账号或书籍。"""
+        path = request.url.path
+        if path.startswith("/web/reader/"):
+            uid = "c9" if path.endswith("k" + encode_id("c9")) else "c8"
+            return httpx.Response(200, text="window.__INITIAL_STATE__=" + json.dumps({"reader": {
+                "psvts": "state", "bookInfo": {"bookId": "b1"}, "currentChapter": {"chapterUid": uid}}}))
+        if path.startswith("/web/book/chapter/"):
+            endpoint = path.rsplit("/", 1)[1]
+            return httpx.Response(200, json={}) if endpoint == "e_2" else httpx.Response(
+                200, text=fixture["parts"][("e_0", "e_1", "e_3").index(endpoint)])
+        if path == "/api/userInfo":
+            return httpx.Response(200, json={})
         data = json.loads(request.content)
         if data["api_name"] == "/shelf/sync":
             return httpx.Response(200, json={"books": [{"bookId": "b1", "title": "示例书"}]})
@@ -26,33 +41,37 @@ async def test_selecting_book_shows_hierarchical_chapters() -> None:
                 {"chapterUid": "c8", "title": "第一部分", "level": 1},
                 {"chapterUid": "c9", "title": "中文章节", "level": 2},
             ]})
-        return httpx.Response(200, json={"errcode": 0})
+        return httpx.Response(200, json={})
 
     store = CredentialStore()
     store.save(Credentials(vid="reader", skey="session", api_key="wrk-test"))
-    account = AccountService(store, transport=httpx.MockTransport(respond))
-    app = WereadApp(account=account)
+    app = WereadApp(AccountService(store, httpx.MockTransport(respond)))
     async with app.run_test(size=(100, 40)) as pilot:
         await pilot.pause()
-        await pilot.click("#bookshelf")
-        await pilot.pause()
-        await pilot.click("#books ListItem")
+        assert not app.screen.query("#chapters")
         await pilot.press("enter")
         await pilot.pause()
-        labels = [str(label.content) for label in app.screen.query("#chapters Label").results(Label)]
-        assert labels == ["第一部分", "  中文章节"]
-        assert "示例书" in str(app.screen.query_one("#library-status", Static).content)
+        assert isinstance(app.screen, ReaderScreen)
+        assert "第一部分" in str(app.screen.query_one("#reading-status", Static).content)
+        assert app.screen.document is not None
+        await pilot.press("]")
+        await pilot.pause()
+        assert "中文章节" in str(app.screen.query_one("#reading-status", Static).content)
         await pilot.press("escape")
-        assert app.query_one("#bookshelf").display
+        assert isinstance(app.screen, LibraryScreen)
+        await pilot.press("q")
+        assert not app.is_running
 
 
 async def test_selecting_another_book_cancels_previous_catalogue() -> None:
-    """前一本书目录仍在等待时切书，旧请求被取消且不覆盖新目录。"""
+    """前一本书目录未返回时仍可切书，旧请求取消且不会打开错误书籍。"""
     first_pending = asyncio.Event()
     first_cancelled = asyncio.Event()
 
     async def respond(request: httpx.Request) -> httpx.Response:
-        """按 request 模拟第一本慢、第二本快的目录响应。"""
+        """按 request 模拟第一本慢、第二本快；无正文权限只显示可解释错误。"""
+        if request.method == "GET":
+            return httpx.Response(403)
         data = json.loads(request.content)
         if data["api_name"] == "/shelf/sync":
             return httpx.Response(200, json={"books": [
@@ -68,13 +87,11 @@ async def test_selecting_another_book_cancels_previous_catalogue() -> None:
             {"chapterUid": "fast-uid", "title": "第二本的章节"},
         ]})
 
-    account = AccountService(CredentialStore(), transport=httpx.MockTransport(respond))
+    account = AccountService(CredentialStore(), httpx.MockTransport(respond))
     account.credentials = Credentials(vid="reader", api_key="wrk-test")
-    from weread_tui.library import LibraryScreen
-
-    app = WereadApp(account=AccountService(CredentialStore()))
+    app = App[None]()
     async with app.run_test(size=(100, 40)) as pilot:
-        await pilot.app.push_screen(LibraryScreen(account))
+        await app.push_screen(LibraryScreen(account))
         await pilot.pause()
         rows = list(app.screen.query("#books ListItem").results(ListItem))
         await pilot.click(rows[0])
@@ -82,5 +99,5 @@ async def test_selecting_another_book_cancels_previous_catalogue() -> None:
         await pilot.click(rows[1])
         await asyncio.wait_for(first_cancelled.wait(), timeout=2)
         await pilot.pause()
-        labels = [str(label.content) for label in app.screen.query("#chapters Label").results(Label)]
-        assert labels == ["第二本的章节"]
+        assert isinstance(app.screen, ReaderScreen)
+        assert "第二本的章节" in str(app.screen.query_one("#reading-status", Static).content)
