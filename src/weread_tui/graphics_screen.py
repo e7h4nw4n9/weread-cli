@@ -6,7 +6,6 @@ import sqlite3
 
 from textual import events
 from textual.app import ComposeResult
-from textual.binding import Binding
 from textual.containers import Vertical
 from textual.screen import Screen
 from textual.widgets import Footer, Header, Static
@@ -18,25 +17,19 @@ from weread_tui.graphics_render import RenderError, RenderSession
 from weread_tui.positions import ContentAnchor, PositionError
 from weread_tui.source_positions import prepare_document
 from weread_tui.resources import ImageResources
-from weread_tui.models import ChapterDocument
+from weread_tui.models import Chapter, ChapterDocument
+from weread_tui.catalogue import CatalogueScreen
+from weread_tui.navigation import GRAPHICS_BINDINGS, key_help
 from weread_tui.provider import ProviderError, WereadProvider
 from weread_tui.progress import ProgressStore
 from weread_tui.reading_resume import ResumePoint
 from weread_tui.terminal import TerminalCapabilities, refresh_terminal_capabilities
 
 
-class GraphicsScreen(Screen[str | None]):
+class GraphicsScreen(Screen[Chapter | str | None]):
     """分页与栅格化在子进程执行，界面只读取已完成的页面图片。"""
 
-    BINDINGS = [
-        Binding("escape,q", "back", "返回文字"),
-        Binding("l,right,pagedown,space", "next_page", "下一页"),
-        Binding("h,left,pageup", "previous_page", "上一页"),
-        Binding("plus,equals_sign,shift+plus,shift+equals_sign", "font(2)", "增大字号", key_display="+"),
-        Binding("minus", "font(-2)", "缩小字号", key_display="-"),
-        Binding("shift+up", "spacing(0.2)", "增大行距", key_display="Shift+↑"),
-        Binding("shift+down", "spacing(-0.2)", "缩小行距", key_display="Shift+↓"),
-    ]
+    BINDINGS = [*GRAPHICS_BINDINGS]
     DEFAULT_CSS = """
     GraphicsScreen #graphics-status { height: auto; padding: 0 1; }
     GraphicsScreen #graphics-page { height: 1fr; width: 100%; align: center middle; }
@@ -44,11 +37,13 @@ class GraphicsScreen(Screen[str | None]):
     """
 
     def __init__(self, provider: WereadProvider, document: ChapterDocument, capabilities: TerminalCapabilities,
-                 progress: ProgressStore | None = None, resume: ResumePoint | None = None) -> None:
-        """provider/document 提供正文，capabilities 描述终端，progress/resume 控制位置保存及续读来源。"""
+                 progress: ProgressStore | None = None, resume: ResumePoint | None = None, *, from_start: bool = False,
+                 chapters: list[Chapter] | None = None) -> None:
+        """provider/document 提供正文，capabilities 描述终端，progress/resume 控制保存及续读，from_start 指定章首跳转，chapters 提供目录导航。"""
         super().__init__()
         self.provider = provider
         self.document = document
+        self.chapters = chapters if chapters is not None else [document.chapter]
         self.capabilities = capabilities
         self.session = RenderSession(provider.cache_root.parent / "render")
         self.pending: RenderSession | None = None
@@ -64,7 +59,7 @@ class GraphicsScreen(Screen[str | None]):
         self.reading_anchor: ContentAnchor | None = None
         self.progress = progress
         self.resume_position = resume
-        self.saved_progress = progress.load(document.book.account_id, document.book.book_id, document.chapter.uid) if progress else None
+        self.saved_progress = progress.load(document.book.account_id, document.book.book_id, document.chapter.uid) if progress and not from_start else None
         self.position_notice = resume.notice if resume else ""
         if resume is not None and resume.source == "cloud":
             self.reading_anchor = resume.anchor
@@ -79,7 +74,7 @@ class GraphicsScreen(Screen[str | None]):
                 if not self.position_notice:
                     self.position_notice = "已恢复本地阅读位置。"
         self.render_version = 0
-        self.rendering = False
+        self.rendering = True
         self.closing = False
         self.ready = False
 
@@ -303,8 +298,40 @@ class GraphicsScreen(Screen[str | None]):
         """显示上一页。"""
         self.move_page(-1)
 
+    def action_catalogue(self) -> None:
+        """目录初始定位当前章；首次排版未完成时不叠加弹窗，避免云端定位失败与弹窗冲突。"""
+        if self.rendering and not self.session.page_count:
+            self.notify("正在完成首次排版；请稍候，或用 [ / ] 切章，Esc 返回。")
+            return
+        self.app.push_screen(CatalogueScreen(self.chapters, self.document.chapter.uid), self.chapter_selected)
+
+    def chapter_selected(self, chapter: Chapter | None) -> None:
+        """chapter 为明确选择的目标，取消时保持图像、锚点和时间不变。"""
+        if chapter is not None:
+            self.dismiss(chapter)
+
+    def change_chapter(self, offset: int) -> None:
+        """按 offset 请求相邻章节，边界不关闭当前书页。"""
+        index = self.chapters.index(self.document.chapter) + offset
+        if 0 <= index < len(self.chapters):
+            self.dismiss(self.chapters[index])
+        else:
+            self.notify("已到章节边界。")
+
+    def action_previous_chapter(self) -> None:
+        """请求上一章。"""
+        self.change_chapter(-1)
+
+    def action_next_chapter(self) -> None:
+        """请求下一章。"""
+        self.change_chapter(1)
+
+    def action_help(self) -> None:
+        """显示与实际图形键位一致的帮助。"""
+        self.notify(key_help(GRAPHICS_BINDINGS), timeout=8)
+
     def action_back(self) -> None:
-        """返回文字阅读界面。"""
+        """关闭书页，由调用者返回书架。"""
         self.dismiss(None)
 
     async def on_unmount(self) -> None:

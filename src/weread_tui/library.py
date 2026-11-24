@@ -9,14 +9,9 @@ from textual.widgets import Footer, Header, Label, ListItem, ListView, Static
 from weread_tui.account import AccountService
 from weread_tui.provider import AuthenticationExpired, Book, Chapter, ProviderError, WereadProvider
 from weread_tui.reader import ReaderScreen
+from weread_tui.navigation import NavigationList
 from weread_tui.progress import ProgressStore
 from weread_tui.reading_resume import select_resume
-
-
-class NavigationList(ListView):
-    """为书籍列表增加 Vim 风格移动键。"""
-
-    BINDINGS = [Binding("j", "cursor_down", show=False), Binding("k", "cursor_up", show=False)]
 
 
 class LibraryScreen(Screen[None]):
@@ -144,7 +139,7 @@ class LibraryScreen(Screen[None]):
                         self.notify("保存的章节已不在目录中；旧记录保留，从首章开始。")
                     else:
                         self.app.push_screen(ReaderScreen(self.provider, self.account, book, saved_chapter, self.chapters,
-                                                         progress=self.progress, resume=True, resume_plan=plan))
+                                                         progress=self.progress, resume_plan=plan))
                         return
             self.app.push_screen(ReaderScreen(self.provider, self.account, book, self.chapters[0], self.chapters,
                                              progress=self.progress))

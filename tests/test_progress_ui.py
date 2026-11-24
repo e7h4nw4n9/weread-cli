@@ -216,13 +216,11 @@ async def test_selecting_book_resumes_saved_chapter_and_chapter_change_is_commit
         assert screen.document.chapter.uid == "3"
         assert screen.reading_anchor == anchor
         assert store.load("reader", "1") == saved
-        await pilot.press("escape")
-        assert isinstance(app.screen, ReaderScreen)
         await pilot.press("]")
         await asyncio.wait_for(app.workers.wait_for_complete(), 5)
         changed = store.load("reader", "1")
         assert changed is not None and changed.chapter_uid == "4"
-        await pilot.press("r")
+        await pilot.press("g")
         await asyncio.wait_for(app.workers.wait_for_complete(), 5)
         assert store.load("reader", "1") == changed
     assert ProgressStore(path).load("reader", "1") == changed

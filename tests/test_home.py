@@ -111,9 +111,12 @@ async def test_return_from_reading_updates_sort_and_keeps_selected_book(
     import asyncio
     from textual.widgets import ListView
     from weread_tui.progress import ProgressStore
-    from weread_tui.reader import ReaderScreen
+    from weread_tui.graphics_screen import GraphicsScreen
+    from weread_tui import terminal
+    from textual_image.renderable.tgp import Image as TGPRenderable
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(terminal, "Image", TGPRenderable)
     fixture = json.loads((Path(__file__).parent / "fixtures/chapter.json").read_text())
     def respond(request: httpx.Request) -> httpx.Response:
         """完整外部 HTTP 返回实际解码所需原文，进度只从真实阅读动作保存。"""
@@ -155,7 +158,7 @@ async def test_return_from_reading_updates_sort_and_keeps_selected_book(
         await pilot.press("down", "enter")
         await pilot.pause()
         await asyncio.wait_for(app.workers.wait_for_complete(), 5)
-        assert isinstance(app.screen, ReaderScreen)
+        assert isinstance(app.screen, GraphicsScreen)
         assert progress.load("reader", "2") is not None
         if removed_chapter:
             assert progress.load("reader", "2", "removed") == previous

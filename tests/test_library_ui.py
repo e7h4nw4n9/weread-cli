@@ -4,7 +4,12 @@ import json
 import asyncio
 from pathlib import Path
 
+import pytest
 import httpx
+from textual_image._terminal import CellSize, get_cell_size
+from textual_image.renderable.tgp import Image as TGPRenderable
+from weread_tui import terminal
+from weread_tui.graphics_screen import GraphicsScreen
 from textual.app import App
 from textual.widgets import Label, ListItem, Static
 
@@ -14,6 +19,14 @@ from weread_tui.credentials import Credentials, CredentialStore
 from weread_tui.chapter_protocol import encode_id
 from weread_tui.library import LibraryScreen
 from weread_tui.reader import ReaderScreen
+
+
+@pytest.fixture(autouse=True)
+def graphical_terminal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """仅隔离终端系统能力和真实用户缓存目录。"""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(terminal, "Image", TGPRenderable)
+    monkeypatch.setattr(get_cell_size, "_result", CellSize(8, 16), raising=False)
 
 
 async def test_selecting_book_opens_reading_without_a_catalogue_pane() -> None:
@@ -51,12 +64,14 @@ async def test_selecting_book_opens_reading_without_a_catalogue_pane() -> None:
         assert not app.screen.query("#chapters")
         await pilot.press("enter")
         await pilot.pause()
-        assert isinstance(app.screen, ReaderScreen)
-        assert "第一部分" in str(app.screen.query_one("#reading-status", Static).content)
+        await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+        assert isinstance(app.screen, GraphicsScreen)
+        assert "第一部分" in str(app.screen.query_one("#graphics-status", Static).content)
         assert app.screen.document is not None
         await pilot.press("]")
         await pilot.pause()
-        assert "中文章节" in str(app.screen.query_one("#reading-status", Static).content)
+        await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+        assert "中文章节" in str(app.screen.query_one("#graphics-status", Static).content)
         await pilot.press("escape")
         assert isinstance(app.screen, LibraryScreen)
         await pilot.press("q")

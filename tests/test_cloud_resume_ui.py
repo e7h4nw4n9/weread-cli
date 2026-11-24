@@ -163,7 +163,7 @@ async def test_complete_network_loss_restores_cached_local_position_after_restar
 async def test_reopening_graphics_uses_latest_local_position(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, local_time: float,
 ) -> None:
-    """隔离系统边界；首次续读之后的新记录不得被再次打开图形视图覆盖。"""
+    """隔离系统边界；首次续读之后的新记录不得被返回书架重开同书时覆盖。"""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(terminal, "Image", TGPRenderable)
     scenario = CloudScenario(tmp_path, mode, local_time, 150)
@@ -171,7 +171,7 @@ async def test_reopening_graphics_uses_latest_local_position(
         target = "你好" if mode == "cloud-new" else "微信"
         anchor = prepare_document(screen.document.source).anchor_from_source(screen.document.source.index(target))
         latest = scenario.store.save(screen.document, anchor, updated_at=300)
-        await pilot.press("escape", "g")
+        await pilot.press("escape", "enter")
         await pilot.pause()
         await asyncio.wait_for(app.workers.wait_for_complete(), 15)
         reopened = app.screen

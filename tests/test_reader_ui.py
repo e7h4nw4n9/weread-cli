@@ -1,4 +1,4 @@
-"""从网页响应到可见中文正文的完整诊断阅读路径。"""
+"""从网页响应到可见中文正文的完整图形阅读路径。"""
 
 import asyncio
 import json
@@ -9,8 +9,12 @@ from typing import Any
 
 import httpx
 from textual.widgets import Static
-from textual_image.widget import Image as ImageWidget
 from PIL import Image as PillowImage
+import pytest
+from textual_image._terminal import CellSize, get_cell_size
+from textual_image.renderable.tgp import Image as TGPRenderable
+from weread_tui import terminal
+from weread_tui.graphics_screen import GraphicsScreen
 
 from weread_tui.account import AccountService
 from textual.app import App
@@ -20,6 +24,14 @@ from weread_tui.reader import ReaderScreen
 from weread_tui.chapter_protocol import encode_id
 
 
+@pytest.fixture(autouse=True)
+def graphical_terminal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """tmp_path/monkeypatch 仅隔离实际终端能力、单元格像素与用户缓存目录。"""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(terminal, "Image", TGPRenderable)
+    monkeypatch.setattr(get_cell_size, "_result", CellSize(8, 16), raising=False)
+
+
 def sample() -> dict[str, Any]:
     """读取自造固定章节样本，预期正文不由被测解码器生成。"""
     data: dict[str, Any] = json.loads((Path(__file__).parent / "fixtures/chapter.json").read_text())
@@ -27,7 +39,7 @@ def sample() -> dict[str, Any]:
 
 
 async def test_chinese_chapter_is_visible_and_original_is_preserved() -> None:
-    """MD5 校验与整体解码后显示中文，样式不显示，原始 XHTML 不丢失。"""
+    """校验正文后直接生成中文图形页，原始 XHTML 与版本保持不变。"""
     fixture = sample()
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -36,6 +48,8 @@ async def test_chinese_chapter_is_visible_and_original_is_preserved() -> None:
             state = {"reader": {"psvts": "state", "bookInfo": {"bookId": "1"},
                                 "currentChapter": {"chapterUid": 2}}}
             return httpx.Response(200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>")
+        if request.url.path.endswith("/e_2"):
+            return httpx.Response(200, json={})
         index = {"e_0": 0, "e_1": 1, "e_3": 2}[request.url.path.rsplit("/", 1)[1]]
         return httpx.Response(200, text=fixture["parts"][index])
 
@@ -48,9 +62,10 @@ async def test_chinese_chapter_is_visible_and_original_is_preserved() -> None:
         screen = ReaderScreen(provider, account, book, chapter)
         await app.push_screen(screen)
         await pilot.pause()
-        visible = "\n".join(str(widget.content) for widget in screen.query("#reading-content Static").results(Static))
-        assert "你好，微信读书。" in visible
-        assert "color:red" not in visible
+        await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+        graphic = app.screen
+        assert isinstance(graphic, GraphicsScreen) and graphic.picture.image is not None
+        assert not app.query("#reading-content")
         assert screen.document is not None
         assert screen.document.source == fixture["source"]
         assert screen.document.revision == fixture["revision"]
@@ -82,7 +97,7 @@ async def test_returning_to_catalogue_cancels_chapter_request() -> None:
 
 
 async def test_illustrated_chapter_displays_image_in_original_order(tmp_path: Path) -> None:
-    """tmp_path 隔离缓存；正文图片从资源包映射到实际图像组件。"""
+    """tmp_path 隔离缓存；正文图片从资源包参与真实排版，生成书页中能看到红色插图。"""
     fixture = json.loads((Path(__file__).parent / "fixtures/illustrated-chapter.json").read_text())
     picture = io.BytesIO()
     PillowImage.new("RGB", (8, 8), "red").save(picture, format="PNG")
@@ -102,6 +117,8 @@ async def test_illustrated_chapter_displays_image_in_original_order(tmp_path: Pa
             return httpx.Response(200, json=[{"bookId": "1", "updated": [
                 {"chapterUid": 2, "tar": "https://res.weread.qq.com/assets"},
             ]}])
+        if request.url.path.endswith("/e_2"):
+            return httpx.Response(200, json={})
         index = {"e_0": 0, "e_1": 1, "e_3": 2}[request.url.path.rsplit("/", 1)[1]]
         return httpx.Response(200, text=fixture["parts"][index])
 
@@ -111,16 +128,21 @@ async def test_illustrated_chapter_displays_image_in_original_order(tmp_path: Pa
     async with app.run_test(size=(100, 40)) as pilot:
         screen = ReaderScreen(provider, account, Book("reader", "1", "书"), Chapter("2", "章"))
         await app.push_screen(screen)
-        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=5)
         await pilot.pause()
-        content = screen.query_one("#reading-content")
-        before, image_slot, after = content.children
-        assert isinstance(before, Static) and "图片之前" in str(before.content)
-        picture_widget = image_slot.query_one(ImageWidget)
-        assert picture_widget.image is not None
-        assert isinstance(after, Static) and "图片之后" in str(after.content)
+        await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+        graphic = app.screen
+        assert isinstance(graphic, GraphicsScreen)
+        assert graphic.resources is not None and "Images/picture-key" in graphic.resources.paths
+        assert isinstance(graphic.picture.image, Path)
+        with PillowImage.open(graphic.picture.image) as page:
+            rgb = page.convert("RGB")
+            pixels = rgb.tobytes()
+            rgb.close()
+            assert any(red > 200 and green < 80 and blue < 80
+                       for red, green, blue in zip(pixels[0::3], pixels[1::3], pixels[2::3]))
         await pilot.press("escape")
-        assert picture_widget.image is None
+        assert graphic.picture.image is None
+
 
 
 async def test_three_chapter_navigation_cancels_previous_images(tmp_path: Path) -> None:
@@ -149,8 +171,12 @@ async def test_three_chapter_navigation_cancels_previous_images(tmp_path: Path) 
             return httpx.Response(200, json=[{"bookId": "1", "updated": [
                 {"chapterUid": 2, "tar": "https://res.weread.qq.com/slow-image"},
             ]}])
+        if request.url.path.endswith("/e_2"):
+            return httpx.Response(200, json={})
         uid = encoded_ids[json.loads(request.content)["c"]]
         fixture = illustrated if uid == "2" else plain
+        if request.url.path.endswith("/e_2"):
+            return httpx.Response(200, json={})
         index = {"e_0": 0, "e_1": 1, "e_3": 2}[request.url.path.rsplit("/", 1)[1]]
         return httpx.Response(200, text=fixture["parts"][index])
 
@@ -161,11 +187,19 @@ async def test_three_chapter_navigation_cancels_previous_images(tmp_path: Path) 
         screen = ReaderScreen(provider, account, Book("reader", "1", "书"), chapters[0], chapters)
         await app.push_screen(screen)
         await asyncio.wait_for(pending.wait(), timeout=2)
+        old_graphic = app.screen
+        assert isinstance(old_graphic, GraphicsScreen)
+        await pilot.press("t")
+        assert not app.screen.query("#toc-chapters")
         await pilot.press("]")
-        await asyncio.wait_for(cancelled.wait(), timeout=2)
-        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=5)
+        await asyncio.wait_for(cancelled.wait(), timeout=3)
+        await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=15)
         assert screen.document is not None and screen.document.chapter.uid == "3"
-        assert not list(screen.query(ImageWidget))
+        graphic = app.screen
+        assert isinstance(graphic, GraphicsScreen) and graphic.picture.image is not None
+        assert old_graphic.picture.image is None and not old_graphic.session.directory.exists()
         await pilot.press("]")
-        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=5)
+        await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=15)
         assert screen.document is not None and screen.document.chapter.uid == "4"
