@@ -36,10 +36,9 @@ async def test_minimal_bookshelf_filters_and_aligns_titles(debug: bool) -> None:
         assert titles[0].region.x == titles[1].region.x
         assert app.screen.query_one('#library-status', Static).display == debug
         assert not app.screen.query_one('#library-state', Static).display
-        assert not app.screen.query("Toast")
         await pilot.press('?')
         await pilot.pause()
-        assert app.screen.query('Toast')
+        assert any("j/k" in str(widget.content) for widget in app.screen.query("MessageHost Static").results(Static))
 
 
 async def test_sync_notifications_deduplicate_only_background_failures() -> None:
@@ -50,20 +49,20 @@ async def test_sync_notifications_deduplicate_only_background_failures() -> None
     transport = httpx.MockTransport(lambda request: httpx.Response(200, json={}))
     app = WereadApp(AccountService(credentials, transport))
     async with app.run_test(notifications=True) as pilot:
-        await pilot.pause()
-        # 关闭测试中无凭据触发的登录窗口，结果消息仍由应用统一处理。
+        await pilot.pause(3.1)
+        # 应用级结果消息通过统一浮层显示。
         app.post_message(SyncNotice('reader', '1', '同步成功', 'information', False))
         await pilot.pause()
-        assert not app.screen.query('Toast')
+        assert not app.screen.query("MessageHost Static")
         app.post_message(SyncNotice('reader', '1', '模拟同步失败', 'error', False))
         await pilot.pause()
-        assert len(app.screen.query('Toast')) == 1
+        assert len(app.screen.query("MessageHost Static")) == 1
         app.post_message(SyncNotice('reader', '1', '模拟同步失败', 'error', False))
         await pilot.pause()
-        assert len(app.screen.query('Toast')) == 1
+        assert len(app.screen.query("MessageHost Static")) == 1
         app.post_message(SyncNotice('reader', '1', '同步成功', 'information', True))
         await pilot.pause()
-        assert len(app.screen.query('Toast')) == 2
+        assert len(app.screen.query("MessageHost Static")) == 2
         app.post_message(SyncNotice("reader", "1", "模拟同步失败", "error", False))
         await pilot.pause()
-        assert len(app.screen.query("Toast")) == 3
+        assert len(app.screen.query("MessageHost Static")) == 3

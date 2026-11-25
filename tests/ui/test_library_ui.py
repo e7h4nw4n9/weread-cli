@@ -116,4 +116,5 @@ async def test_selecting_another_book_cancels_previous_catalogue() -> None:
         await asyncio.wait_for(first_cancelled.wait(), timeout=2)
         await pilot.pause()
         assert isinstance(app.screen, ReaderScreen)
-        assert "第二本的章节" in str(app.screen.query_one("#reading-status", Static).content)
+        assert app.screen.chapter.title == "第二本的章节"
+        assert not str(app.screen.query_one("#reading-status", Static).content)

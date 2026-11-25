@@ -1,6 +1,7 @@
 """阅读中的层级目录弹窗，取消不修改任何阅读位置。"""
 
 from textual.app import ComposeResult
+from weread_tui.ui.task_messages import MessageHost, TaskNotice
 from textual.binding import Binding
 from textual.containers import Vertical
 from textual.screen import ModalScreen
@@ -29,6 +30,7 @@ class CatalogueScreen(ModalScreen[Chapter | None]):
 
     def compose(self) -> ComposeResult:
         """目录只展示章节，Enter 选章，Esc/q 取消。"""
+        yield MessageHost()
         index = next((index for index, chapter in enumerate(self.chapters) if chapter.uid == self.current_uid), 0)
         with Vertical(id="catalogue-dialog"):
             yield Static("目录")

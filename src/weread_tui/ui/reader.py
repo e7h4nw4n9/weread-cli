@@ -1,10 +1,13 @@
 """图形阅读的加载与续读控制；不再渲染独立文字阅读界面。"""
 
 import asyncio
+from uuid import uuid4
 from time import monotonic
 from functools import partial
 
 from textual.app import ComposeResult
+from weread_tui.ui.task_messages import report
+from weread_tui.ui.task_messages import MessageHost, TaskNotice
 from weread_tui.ui.sync_notice import SyncNotice
 from textual.timer import Timer
 from textual.screen import Screen
@@ -40,7 +43,7 @@ class ReaderScreen(Screen[None]):
 
     def __init__(self, provider: WereadProvider, account: AccountService, book: Book,
                  chapter: Chapter, chapters: list[Chapter] | None = None,
-                 progress: ProgressStore | None = None, resume_plan: ResumePlan | None = None) -> None:
+                 progress: ProgressStore | None = None, resume_plan: ResumePlan | None = None, *, load_notice: tuple[str, int] | None = None) -> None:
         """provider/account 提供账号，book/chapter/chapters 指定内容，progress/resume_plan 控制续读。"""
         super().__init__()
         self.provider, self.account, self.book = provider, account, book
@@ -49,12 +52,14 @@ class ReaderScreen(Screen[None]):
         self.progress = progress
         self.resume_plan = resume_plan
         self.document: ChapterDocument | None = None
+        self.load_notice = load_notice
         self.load_version = 0
         self.closing = False
         self.loading = False
         self.sync = PositionSync(provider, progress, book) if progress is not None else None
         self.sync_timer: Timer | None = None
         self.syncing = False
+        self.sync_notice_version = 0
         self.manual_notice_requested = False
         self.last_reading_event = 0.0
         self.record_start = resume_plan is None
@@ -62,7 +67,8 @@ class ReaderScreen(Screen[None]):
 
     def compose(self) -> ComposeResult:
         """只显示加载状态，不提供文字正文或 g 模式切换。"""
-        yield Static("正在加载图形阅读…", id="reading-status", markup=False)
+        yield MessageHost()
+        yield Static("", id="reading-status", markup=False)
 
     def on_mount(self) -> None:
         """进入后加载当前章节。"""
@@ -74,8 +80,11 @@ class ReaderScreen(Screen[None]):
     def action_reload(self) -> None:
         """重试当前章节，取消旧请求并使旧结果失效。"""
         self.load_version += 1
+        if self.load_version > 1 or self.load_notice is None:
+            from time import monotonic_ns
+            self.load_notice = (self.load_notice[0] if self.load_notice else f"chapter-{uuid4().hex}", monotonic_ns())
         self.loading = True
-        self.query_one("#reading-status", Static).update(f"正在读取《{self.book.title}》· {self.chapter.title}…")
+        report(self, "chapter", self.load_version, f"正在读取《{self.book.title}》· {self.chapter.title}…")
         self.run_worker(self.load_chapter(self.load_version), group="chapter", exclusive=True)
 
     async def load_chapter(self, version: int) -> None:
@@ -97,8 +106,9 @@ class ReaderScreen(Screen[None]):
             capabilities = terminal_capabilities()
             if not capabilities.graphics:
                 raise ContentError("图像协议不可用，请退出后运行 weread doctor 检查终端；不提供文字回退。")
+            report(self, "chapter", version, "正在准备书页…")
             self.graphic_screen = GraphicsScreen(self.provider, document, capabilities, progress=self.progress,
-                resume=point, from_start=point is None, chapters=self.chapters, sync=self.sync, record_start=self.record_start,
+                resume=point, from_start=point is None, chapters=self.chapters, sync=self.sync, record_start=self.record_start, load_notice=self.load_notice,
                 reading_changed=self.reading_changed, retry_sync=partial(self.retry_sync, manual=True))
             self.record_start = False
             self.app.push_screen(self.graphic_screen, self.graphics_closed)
@@ -106,7 +116,7 @@ class ReaderScreen(Screen[None]):
             if version == self.load_version and not self.closing:
                 if isinstance(error, WebSessionExpired):
                     self.account.web_status = "已失效"
-                self.query_one("#reading-status", Static).update(f"《{self.book.title}》· {self.chapter.title}\n图形阅读未完成：{error}。")
+                report(self, "chapter", version, str(error), finished=True, level="error")
         finally:
             if version == self.load_version:
                 self.loading = False
@@ -128,7 +138,7 @@ class ReaderScreen(Screen[None]):
             self.action_reload()
         else:
             self.resume_plan = None
-            self.query_one("#reading-status", Static).update(reason + " 未自动恢复云端位置。")
+            report(self, "chapter", self.load_version, reason, finished=True, level="error")
 
     def action_catalogue(self) -> None:
         """错误期间可选其他章节；加载未结束时不叠加会被异步结果覆盖的弹窗。"""
@@ -177,7 +187,7 @@ class ReaderScreen(Screen[None]):
         """停稳或定期重连后安排一次同步；manual 表示明确的 s 重试。"""
         if manual and self.syncing:
             self.manual_notice_requested = True
-            self.notify("正在同步…")
+            report(self, "sync", self.sync_notice_version, "正在同步…")
             return
         if self.sync is not None and not self.closing and not self.syncing:
             if not manual and monotonic() - self.last_reading_event < 5:
@@ -189,10 +199,18 @@ class ReaderScreen(Screen[None]):
         if self.sync is None or self.syncing:
             return
         self.syncing = True
+        self.sync_notice_version += 1
+        if manual:
+            report(self, "sync", self.sync_notice_version, "正在同步…")
         started = self.progress.pending_position(self.book.account_id, self.book.book_id) if self.progress else None
         try:
             await self.sync.sync(manual=manual)
-            self.app.post_message(SyncNotice(self.book.account_id, self.book.book_id, self.sync.status, self.sync.notice_level, manual or self.manual_notice_requested))
+            if manual or self.manual_notice_requested:
+                report(self, "sync", self.sync_notice_version, self.sync.status, finished=True, level=self.sync.notice_level)
+                if self.sync.notice_level == "information":
+                    self.app.post_message(SyncNotice(self.book.account_id, self.book.book_id, self.sync.status, self.sync.notice_level, False))
+            else:
+                self.app.post_message(SyncNotice(self.book.account_id, self.book.book_id, self.sync.status, self.sync.notice_level, False))
             self.manual_notice_requested = False
             if self.sync.authentication_expired:
                 self.account.web_status = "已失效"
@@ -244,4 +262,6 @@ class ReaderScreen(Screen[None]):
     def on_unmount(self) -> None:
         """使取消后仍返回的旧任务无法打开新页面。"""
         self.closing = True
+        report(self, "chapter", self.load_version, "", cancelled=True)
+        report(self, "sync", self.sync_notice_version, "", cancelled=True)
         self.load_version += 1

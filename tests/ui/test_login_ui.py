@@ -121,7 +121,7 @@ async def test_expired_qr_can_be_replaced_in_place() -> None:
         await pilot.pause()
         await asyncio.wait_for(expired.wait(), timeout=2)
         await pilot.pause()
-        assert "过期" in str(app.screen.query_one("#login-message", Static).content)
+        assert any("过期" in str(widget.content) for widget in app.screen.query("MessageHost Static").results(Static))
         await pilot.click(app.screen.query_one("#retry", Button))
         await pilot.pause()
         assert attempts == 2

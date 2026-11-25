@@ -7,6 +7,8 @@ import sqlite3
 
 from textual import events
 from textual.app import ComposeResult
+from weread_tui.ui.task_messages import report
+from weread_tui.ui.task_messages import MessageHost, TaskNotice
 from textual.screen import Screen
 from textual.widgets import Static
 from textual.worker import WorkType
@@ -48,9 +50,11 @@ class GraphicsScreen(Screen[Chapter | str | None]):
     def __init__(self, provider: WereadProvider, document: ChapterDocument, capabilities: TerminalCapabilities,
                  progress: ProgressStore | None = None, resume: ResumePoint | None = None, *, from_start: bool = False,
                  chapters: list[Chapter] | None = None, sync: PositionSync | None = None, record_start: bool = False,
-                 reading_changed: Callable[[], None] | None = None, retry_sync: Callable[[], None] | None = None) -> None:
+                 reading_changed: Callable[[], None] | None = None, retry_sync: Callable[[], None] | None = None, load_notice: tuple[str, int] | None = None) -> None:
         """provider/document 提供正文，capabilities 描述终端，progress/resume 控制保存及续读，from_start 指定章首跳转，chapters 提供目录导航；sync/record_start 控制实际阅读入队，两个回调交由阅读控制器处理。"""
         super().__init__()
+        self.load_notice = load_notice
+        self.render_notice_scope: tuple[str, int] | None = None
         self.provider = provider
         self.document = document
         self.chapters = chapters if chapters is not None else [document.chapter]
@@ -60,6 +64,7 @@ class GraphicsScreen(Screen[Chapter | str | None]):
         self.prepared = prepare_document(document.source, document.format)
         self.resources: ImageResources | None = None
         self.stylesheet: str | None = None
+        self.stylesheet_failed = False
         self.font_size = 20
         self.line_height = 1.6
         self.rendered_settings = (20, 1.6)
@@ -102,7 +107,8 @@ class GraphicsScreen(Screen[Chapter | str | None]):
 
     def compose(self) -> ComposeResult:
         """生成页图像区域及加载状态。"""
-        yield Static("正在进行图形排版…", id="graphics-status", markup=False)
+        yield MessageHost()
+        yield Static(self.document.chapter.title, id="graphics-status", markup=False)
         error = Static("", id="graphics-error", markup=False)
         error.display = False
         yield error
@@ -142,8 +148,10 @@ class GraphicsScreen(Screen[Chapter | str | None]):
             if lines:
                 self.pending_scroll_anchor = self.reading_anchor = lines[0].anchor
         self.render_version += 1
+        self.render_notice_scope = self.load_notice if not self.has_displayed_content else None
         self.pages.request_layout(self.render_version)
         self.rendering = True
+        report(self, "render", self.render_version, "正在排版…")
         work: WorkType[None] = partial(self.render_chapter, self.reading_anchor, self.render_version)
         self.run_worker(work, group="graphics", exclusive=True)
 
@@ -161,13 +169,14 @@ class GraphicsScreen(Screen[Chapter | str | None]):
             if self.resources is None:
                 self.resources = await self.provider.get_images(self.document)
                 if self.resources.missing:
-                    self.notify(f"{len(self.resources.missing)} 张图片不可用，图形页使用可用资源。")
+                    report(self, "render", version, f"{len(self.resources.missing)} 张图片不可用，继续排版…", level="warning")
             if self.stylesheet is None:
                 try:
                     self.stylesheet = await self.provider.get_stylesheet(self.document)
                 except ContentError:
                     self.stylesheet = ""
-                    self.notify("原书样式暂不可用，采用默认排版。")
+                    self.stylesheet_failed = True
+                    report(self, "render", version, "原书样式暂不可用，采用默认排版…", level="warning")
             await pending.paginate(
                 self.prepared, stylesheet=self.stylesheet, images=self.resources.paths,
                 width=area.width * self.capabilities.cell_width,
@@ -204,15 +213,14 @@ class GraphicsScreen(Screen[Chapter | str | None]):
                 self.rendered_settings = font_size, line_height
                 self.query_one("#graphics-error", Static).display = False
                 self.update_status()
+                warning = bool(self.resources.missing) or self.stylesheet_failed
+                result = "书页已显示；部分图片或原书样式不可用。" if warning else "书页已显示"
+                report(self, "render", version, result, finished=True, level="warning" if warning else "information")
         except (ContentError, ProviderError, RenderError, PositionError) as error:
             if version != self.render_version or self.closing:
                 return
             self.font_size, self.line_height = self.rendered_settings
-            self.notify(f"图形排版未完成：{error}", severity="error")
-            if not self.pages.images:
-                content = self.query_one("#graphics-error", Static)
-                content.update(f"图形排版未完成：{error}")
-                content.display = True
+            report(self, "render", version, str(error), finished=True, level="error")
         finally:
             if previous is not None:
                 await previous.close()
@@ -227,7 +235,7 @@ class GraphicsScreen(Screen[Chapter | str | None]):
     def update_status(self) -> None:
         """只显示当前章节和章内布局页码。"""
         count = self.session.page_count
-        text = f"{self.document.chapter.title} · 第 {self.current_page + 1}/{count} 页" if count else f"{self.document.chapter.title} · 正在排版…"
+        text = f"{self.document.chapter.title} · 第 {self.current_page + 1}/{count} 页" if count else self.document.chapter.title
         self.query_one("#graphics-status", Static).update(text)
 
     def save_position(self, *, updated_at: float | None = None, reading_event: bool = True) -> None:
@@ -252,9 +260,6 @@ class GraphicsScreen(Screen[Chapter | str | None]):
         if anchor is None:
             self.notify("当前页没有可定位的正文，无法保留位置。")
             return
-        self.query_one("#graphics-status", Static).update(
-            f"{self.document.chapter.title} · 正在重排…"
-        )
         self.start_render()
 
     def action_font(self, offset: int) -> None:
@@ -455,6 +460,7 @@ class GraphicsScreen(Screen[Chapter | str | None]):
     async def on_unmount(self) -> None:
         """清理终端图像、原生子进程及当前会话的临时文件。"""
         self.closing = True
+        report(self, "render", self.render_version, "", cancelled=True)
         self.render_version += 1
         self.workers.cancel_group(self, "graphics")
         self.pages.close()

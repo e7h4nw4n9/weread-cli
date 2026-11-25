@@ -335,4 +335,4 @@ async def test_book_with_empty_catalogue_stays_on_shelf_with_reason() -> None:
         await pilot.press("enter")
         await pilot.pause()
         assert isinstance(app.screen, LibraryScreen)
-        assert "暂无可读章节" in str(app.screen.query_one("#library-state", Static).content)
+        assert any("暂无可读章节" in str(widget.content) for widget in app.screen.query("MessageHost Static").results(Static))

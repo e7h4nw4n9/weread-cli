@@ -1,6 +1,9 @@
 """书架首页：选书后直接进入阅读，目录数据交给阅读页。"""
 
+from uuid import uuid4
 from textual.app import ComposeResult
+from weread_tui.ui.task_messages import report
+from weread_tui.ui.task_messages import MessageHost, TaskNotice
 from weread_tui.ui.sync_notice import SyncNotice
 from textual.binding import Binding
 from textual.message import Message
@@ -59,11 +62,13 @@ class LibraryScreen(Screen[None]):
         self.source_books: list[Book] = []
         self.chapters: list[Chapter] = []
         self.selected_book: Book | None = None
+        self.notice_version = 0
 
     def compose(self) -> ComposeResult:
         """生成单栏书籍列表，不在首页显示目录。"""
+        yield MessageHost()
         yield Static("", id="library-status", markup=False)
-        yield Static("正在读取书架…", id="library-state", markup=False)
+        yield Static("", id="library-state", markup=False)
         yield NavigationList(id="books")
 
     def on_mount(self) -> None:
@@ -76,6 +81,7 @@ class LibraryScreen(Screen[None]):
 
     def action_refresh(self) -> None:
         """刷新前取消旧目录请求，避免已清空的书籍被旧响应填回。"""
+        self.notice_version += 1
         self.workers.cancel_group(self, "catalogue")
         self.run_worker(self.load_books(), group="shelf", exclusive=True)
 
@@ -85,10 +91,12 @@ class LibraryScreen(Screen[None]):
         await shelf.clear()
         self.books = []
         self.chapters = []
-        self.show_status("正在读取书架…", content=True)
+        version = self.notice_version
+        report(self, "shelf", version, "正在读取书架…")
         try:
             self.source_books = await self.provider.get_bookshelf()
             await self.render_books()
+            report(self, "shelf", version, "书架已加载", finished=True)
             self.retry_pending_books()
         except ProviderError as error:
             self.show_error(error)
@@ -127,6 +135,7 @@ class LibraryScreen(Screen[None]):
     def on_list_view_selected(self, event: ListView.Selected) -> None:
         """event 指定当前选中的书架行。"""
         if event.list_view.id == "books":
+            self.notice_version += 1
             self.workers.cancel_group(self, "pending-sync")
             self.run_worker(self.load_chapters(self.books[event.index]), group="catalogue", exclusive=True)
 
@@ -134,12 +143,13 @@ class LibraryScreen(Screen[None]):
         """获取 book 目录后直接阅读；后一次选书取消前次请求，不在首页渲染章节。"""
         self.chapters = []
         self.selected_book = None
+        self.load_notice = (f"book-{uuid4().hex}", self.notice_version)
         self.show_status(f"正在读取《{book.title}》目录…", content=True)
         try:
             self.chapters = await self.provider.get_chapters(book)
             self.selected_book = book
             if not self.chapters:
-                self.show_status(f"《{book.title}》暂无可读章节。", content=True)
+                report(self, "open", self.notice_version, f"《{book.title}》暂无可读章节。", finished=True, level="warning")
                 return
             if self.progress is not None:
                 try:
@@ -162,12 +172,17 @@ class LibraryScreen(Screen[None]):
                         self.notify("保存的章节已不在目录中；旧记录保留，从首章开始。")
                     else:
                         self.app.push_screen(ReaderScreen(self.provider, self.account, book, saved_chapter, self.chapters,
-                                                         progress=self.progress, resume_plan=plan))
+                                                         progress=self.progress, resume_plan=plan, load_notice=self.load_notice))
                         return
             self.app.push_screen(ReaderScreen(self.provider, self.account, book, self.chapters[0], self.chapters,
-                                             progress=self.progress))
+                                             progress=self.progress, load_notice=self.load_notice))
         except ProviderError as error:
-            self.show_error(error)
+            self.show_error(error, task="open")
+
+    def on_unmount(self) -> None:
+        """离开书架时移除未完成任务，完成结果仍按原计时消失。"""
+        report(self, "shelf", self.notice_version, "", cancelled=True)
+        report(self, "open", self.notice_version, "", cancelled=True)
 
     def on_screen_suspend(self) -> None:
         """进入阅读或登录界面时取消书架补传，未确认请求由持久日志接管。"""
@@ -203,10 +218,8 @@ class LibraryScreen(Screen[None]):
     def show_status(self, message: str, *, content: bool = False) -> None:
         """message 为诊断信息，content 为真时同时更新必要的内容提示。"""
         if content:
-            state = self.query_one("#library-state", Static)
-            state.update(message)
-            state.display = True
-        message = f"网页会话：{self.account.web_status} · 官方 API Key：{self.account.key_status}\n" + message
+            report(self, "open", self.notice_version, message)
+        message = f"网页会话：{self.account.web_status} · 官方 API Key：{self.account.key_status}"
         if "待验证" in (self.account.web_status, self.account.key_status):
             message += " 离线或服务暂不可用，保留本地缓存入口。"
         if self.account.store.warning:
@@ -220,18 +233,14 @@ class LibraryScreen(Screen[None]):
         if self.debug_mode:
             status.update(message)
 
-    def show_error(self, error: ProviderError) -> None:
+    def show_error(self, error: ProviderError, *, task: str = "shelf") -> None:
         """显示 error；仅在明确鉴权失败时更新密钥状态。"""
         if isinstance(error, AuthenticationExpired):
             self.account.key_status = "已失效" if self.account.credentials.api_key else "未提供"
             if self.home:
                 self.post_message(self.KeyRequired())
         self.show_status(str(error))
-        self.notify(str(error), severity="error")
-        if not self.books:
-            state = self.query_one("#library-state", Static)
-            state.update(str(error))
-            state.display = True
+        report(self, task, self.notice_version, str(error), finished=True, level="error")
 
     def action_back(self) -> None:
         """书架为首页时退出；嵌入其他页面时返回，后台请求随界面移除取消。"""

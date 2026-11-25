@@ -1,6 +1,10 @@
 """自动恢复登录、扫码及书架首页的启动流程。"""
 
 from textual import events
+from weread_tui.ui.task_messages import report
+from uuid import uuid4
+from textual.notifications import SeverityLevel
+from weread_tui.ui.task_messages import TaskNotice, MessageHost, MessageEntry
 from weread_tui.ui.sync_notice import SyncNotice
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -35,7 +39,53 @@ class WereadApp(App[None]):
         self.progress = progress
         self.account_warning = ""
         self.debug_mode = debug_mode
+        self.account_notice_version = 0
+        self.task_closed: set[tuple[str, int]] = set()
+        self.task_entries: dict[str, MessageEntry] = {}
+        self.task_tokens: dict[str, int] = {}
+        self.task_expiry: dict[str, int] = {}
         self.sync_failures: dict[tuple[str, str], tuple[str, str]] = {}
+
+    async def on_task_notice(self, event: TaskNotice) -> None:
+        """拒绝旧代次更新，并为终态启动独立的三秒计时。"""
+        if (event.key, event.token) in self.task_closed or event.token < self.task_tokens.get(event.key, -1):
+            return
+        entry = self.task_entries.get(event.key)
+        if event.cancelled and entry is not None and entry.token == event.token and entry.finished:
+            return
+        self.task_tokens[event.key] = event.token
+        expiry = self.task_expiry.get(event.key, 0) + 1
+        self.task_expiry[event.key] = expiry
+        if event.cancelled:
+            self.task_closed.add((event.key, event.token))
+            self.task_entries.pop(event.key, None)
+        else:
+            self.task_entries[event.key] = MessageEntry(event.token, event.text, event.level, event.finished)
+        await self.refresh_task_messages()
+        if event.finished and not event.cancelled:
+            async def expire() -> None:
+                """只移除仍属于本次终态的消息。"""
+                if self.task_expiry.get(event.key) == expiry:
+                    self.task_closed.add((event.key, event.token))
+                    self.task_entries.pop(event.key, None)
+                    await self.refresh_task_messages()
+            self.set_timer(event.timeout, expire)
+
+    async def refresh_task_messages(self) -> None:
+        """同步所有已挂载屏幕的浮层，当前屏幕负责显示。"""
+        for screen in self.screen_stack:
+            for host in screen.query(MessageHost):
+                await host.show_entries(self.task_entries)
+
+    async def on_message_host_ready(self) -> None:
+        """新页面挂载时继承尚未到期的消息。"""
+        await self.refresh_task_messages()
+
+    def notify(self, message: str, *, title: str = "", severity: SeverityLevel = "information",
+               timeout: float | None = None, markup: bool = True) -> None:
+        """普通提示也经统一浮层显示，不使用第二套底部通知。"""
+        self.post_message(TaskNotice(uuid4().hex, 0, f"{title}：{message}" if title else message,
+                                    finished=True, level=severity, timeout=timeout if timeout is not None else 3))
 
     def on_sync_notice(self, message: SyncNotice) -> None:
         """按书籍去重后台故障；主动同步始终反馈，成功重置故障记录。"""
@@ -51,7 +101,8 @@ class WereadApp(App[None]):
 
     def compose(self) -> ComposeResult:
         """启动期间仅显示恢复状态；没有欢迎页或打开书架按钮。"""
-        yield Static("正在恢复登录…", id="account-status", markup=False)
+        yield MessageHost()
+        yield Static("", id="account-status", markup=False)
         yield Button("重新扫码", id="login")
         yield Button("补充 API Key", id="set-api-key")
 
@@ -65,7 +116,10 @@ class WereadApp(App[None]):
 
     async def restore_account(self) -> None:
         """恢复后分别处理网页凭据、官方密钥及无法验证的离线状态。"""
+        report(self, "account", 0, "正在恢复登录…")
         await self.account.restore()
+        ready = self.account.web_status not in ("未提供", "已失效") and self.account.key_status not in ("未提供", "已失效")
+        report(self, "account", 0, "登录状态已恢复" if ready else "等待登录授权", finished=ready)
         self.route_account(scan_if_missing=True)
 
     def update_account(self) -> None:
@@ -122,23 +176,31 @@ class WereadApp(App[None]):
             self.exit()
             return
         self.set_account_busy(True)
-        self.query_one("#account-status", Static).update("已授权，正在验证并保存凭据…")
+        report(self, "account", 1, "正在验证并保存凭据…")
         self.run_worker(self.finish_login(credentials), group="account", exclusive=True)
 
     async def finish_login(self, credentials: Credentials) -> None:
         """保存 credentials 后直接进入书架或引导补充密钥，不重复扫码。"""
         await self.account.accept_login(credentials)
+        report(self, "account", 1, "登录完成", finished=True)
         self.route_account()
 
     def key_submitted(self, value: str | None) -> None:
         """取消 value 保留手动补充入口；已提交值只经后台验证，不回显。"""
-        if value is not None:
+        if value is None:
+            report(self, "account", self.account_notice_version, "", cancelled=True)
+        else:
             self.set_account_busy(True)
             self.run_worker(self.save_key(value), group="account", exclusive=True)
 
     async def save_key(self, value: str) -> None:
         """保存 value 后仅在密钥可用或待验证时进入书架，拒绝时保留重试入口。"""
+        self.account_notice_version += 1
+        report(self, "account", self.account_notice_version, "正在验证密钥…")
         await self.account.set_api_key(value)
+        status = self.account.key_status
+        report(self, "account", self.account_notice_version, f"密钥：{status}", finished=True,
+               level="information" if status == "可用" else "warning" if status == "待验证" else "error")
         self.update_account()
         if self.account.key_status in ("可用", "待验证") and self.account.web_status in ("可用", "待验证"):
             self.push_screen(LibraryScreen(self.account, self.progress, home=True, debug_mode=self.debug_mode))
