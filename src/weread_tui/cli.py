@@ -24,8 +24,8 @@ def check_startup() -> TerminalProbe:
 
 
 @app.callback()
-def launch(context: typer.Context) -> None:
-    """context 无子命令时先检测，再启动微信读书终端阅读器。"""
+def launch(context: typer.Context, debug: bool = typer.Option(False, "--debug", help="显示首页诊断信息")) -> None:
+    """context 无子命令时先检测再启动，debug 开启首页诊断。"""
     if context.invoked_subcommand is not None:
         return
     terminal = check_startup()
@@ -37,7 +37,7 @@ def launch(context: typer.Context) -> None:
     from weread_tui.storage.progress import ProgressStore
 
     progress = ProgressStore(Path.home() / ".local/share/weread-tui/progress.sqlite3")
-    WereadApp(progress=progress).run()
+    WereadApp(progress=progress, debug_mode=debug).run()
 
 
 @app.command()

@@ -29,7 +29,7 @@ async def test_saved_account_opens_bookshelf_without_welcome_or_button() -> None
     async with app.run_test(size=(100, 40)) as pilot:
         await pilot.pause()
         assert isinstance(app.screen, LibraryScreen)
-        assert [str(label.content) for label in app.screen.query("#books Label").results(Label)] == ["首页测试书 — "]
+        assert [str(label.content) for label in app.screen.query("#books Label").results(Label)] == ["首页测试书"]
         assert not app.query("#welcome") and not app.query("#bookshelf")
         assert not app.screen.query("#chapters")
         await pilot.press("q")
@@ -70,8 +70,8 @@ async def test_pinned_books_use_latest_real_reading_time_and_account_isolation(t
     async with app.run_test(size=(100, 40)) as pilot:
         await pilot.pause()
         labels = [str(label.content) for label in app.screen.query("#books Label").results(Label)]
-        assert labels == ["📌 新置顶 — ", "📌 旧置顶 — ", "本地最近 — ",
-                          "云端最近 — ", "同时间 — ", "缺时间 — "]
+        assert labels == ["新置顶", "旧置顶", "本地最近",
+                          "云端最近", "同时间", "缺时间"]
 
 
 @pytest.mark.parametrize("account_id", ["reader", "other"])
@@ -94,14 +94,14 @@ async def test_offline_restore_keeps_only_own_cached_shelf(
 
     store = CredentialStore()
     store.save(Credentials(vid=account_id, skey="session", api_key="wrk-offline"))
-    app = WereadApp(AccountService(store, httpx.MockTransport(disconnected)), ProgressStore(tmp_path / "progress.sqlite3"))
+    app = WereadApp(AccountService(store, httpx.MockTransport(disconnected)), ProgressStore(tmp_path / "progress.sqlite3"), debug_mode=True)
     async with app.run_test(size=(100, 40)) as pilot:
         await pilot.pause()
         assert isinstance(app.screen, LibraryScreen)
         status = str(app.screen.query_one("#library-status", Static).content)
         assert "离线" in status and "待验证" in status and "已失效" not in status
         labels = [str(label.content) for label in app.screen.query("#books Label").results(Label)]
-        assert labels == (["本账号缓存书 — "] if account_id == "reader" else [])
+        assert labels == (["本账号缓存书"] if account_id == "reader" else [])
         assert store.load().skey == "session"
 
 
@@ -171,7 +171,7 @@ async def test_return_from_reading_updates_sort_and_keeps_selected_book(
         await pilot.pause()
         shelf = app.screen.query_one("#books", ListView)
         labels = [str(label.content) for label in shelf.query(Label)]
-        assert labels == ["刚读的书 — ", "原先最近 — "]
+        assert labels == ["刚读的书", "原先最近"]
         assert shelf.index == 0
         from textual.widgets import Static
         assert "正在读取" not in str(app.screen.query_one("#library-status", Static).content)
@@ -229,11 +229,11 @@ async def test_expired_key_prompts_once_without_restarting_scan() -> None:
         await pilot.pause()
         assert len(app.screen_stack) == 1
         assert app.query_one("#set-api-key").display
-        assert "官方 API Key：已失效" in str(app.query_one("#account-status", Static).content)
+        assert "需要补充官方 API Key" in str(app.query_one("#account-status", Static).content)
 
 
-async def test_audio_uses_cloud_pin_and_listening_time_and_marks_unsupported() -> None:
-    """有声书使用 albumInfoExtra 的置顶和收听时间，文章入口明确标记不支持。"""
+async def test_bookshelf_hides_audio_and_articles() -> None:
+    """仅电子书可见，有声书和文章收藏不参与列表导航。"""
     def respond(request: httpx.Request) -> httpx.Response:
         """request 的字段由固定版本官方 shelf 文档定义。"""
         if request.url.path == "/api/userInfo":
@@ -250,7 +250,7 @@ async def test_audio_uses_cloud_pin_and_listening_time_and_marks_unsupported() -
     async with app.run_test(size=(100, 40)) as pilot:
         await pilot.pause()
         labels = [str(label.content) for label in app.screen.query("#books Label").results(Label)]
-        assert labels == ["📌 有声书 — （暂不支持阅读）", "电子书 — ", "文章收藏 — （暂不支持阅读）"]
+        assert labels == ["电子书"]
 
 
 async def test_account_actions_are_disabled_until_scan_is_saved() -> None:
@@ -335,4 +335,4 @@ async def test_book_with_empty_catalogue_stays_on_shelf_with_reason() -> None:
         await pilot.press("enter")
         await pilot.pause()
         assert isinstance(app.screen, LibraryScreen)
-        assert "暂无可读章节" in str(app.screen.query_one("#library-status", Static).content)
+        assert "暂无可读章节" in str(app.screen.query_one("#library-state", Static).content)

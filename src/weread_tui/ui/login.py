@@ -54,7 +54,6 @@ class LoginScreen(ModalScreen[Credentials | None]):
         yield Static("正在获取二维码…", id="login-message", markup=False)
         yield Input(placeholder="手机上的四位验证码", id="otp", max_length=4)
         yield Button("重新扫码", id="retry")
-        yield Static("Esc：取消；二维码显示不全时请扩大终端窗口。")
 
     def on_mount(self) -> None:
         """进入界面后开始一次扫码尝试。"""
@@ -135,7 +134,7 @@ class ApiKeyScreen(ModalScreen[str | None]):
 
     def compose(self) -> ComposeResult:
         """生成隐藏输入框，不回显已保存的密钥。"""
-        yield Static("网页会话与官方 API Key 分别验证。\n请在微信读书 App 设置中开通微信读书 Skill，获取 API Key 后在此补充。\n输入官方 API Key，Enter 保存，Esc 取消；取消不会再次扫码。")
+        yield Static("网页会话与官方 API Key 分别验证。\n请在微信读书 App 设置中开通微信读书 Skill，获取 API Key 后在此补充。\n请填写官方 API Key。")
         yield Input(placeholder="wrk-…", password=True, id="api-key")
         yield Static("", id="key-message")
 

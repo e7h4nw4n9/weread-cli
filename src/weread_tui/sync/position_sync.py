@@ -1,6 +1,7 @@
 """当前书籍的位置同步；写入意图先落盘，未知结果只读回，不重放旧报文。"""
 
 import asyncio
+from typing import Literal
 from dataclasses import asdict
 import json
 from time import time
@@ -43,8 +44,10 @@ class PositionSync:
         self.provider, self.store, self.book = provider, store, book
         self.documents: dict[str, ChapterDocument] = {}
         self.lock = asyncio.Lock()
+        self.notice_level: Literal["information", "warning", "error"] = "information"
         self.status = "待同步" if store.pending_position(book.account_id, book.book_id) else "本地已保存"
         if store.pending_position(book.account_id, book.book_id, attempt=True) is not None:
+            self.notice_level = "warning"
             self.status = "待确认：上次写入需要读回核实"
         self.remote: CloudProgress | None = None
         self.authentication_expired = False
@@ -61,6 +64,7 @@ class PositionSync:
         self.attach(document)
         offset = prepare_document(document.source, document.format).source_offset(anchor)
         saved = self.store.save(document, anchor, updated_at=updated_at, sync_offset=utf16_length(document.source[:offset]))
+        self.notice_level = "information"
         self.status = "本地已保存 · 待同步"
         return saved
 
@@ -75,18 +79,23 @@ class PositionSync:
                     await self._sync(manual=manual)
             except AuthenticationExpired:
                 self.key_expired = True
+                self.notice_level = "error"
                 self.status = "同步失败：官方 API Key 已失效，请返回首页补充；本地记录保留"
             except WebSessionExpired:
                 self.authentication_expired = True
+                self.notice_level = "error"
                 self.status = "同步失败：登录已失效，请返回首页重新登录；本地记录保留"
             except httpx.HTTPStatusError as error:
                 self.authentication_expired = error.response.status_code in (401, 403)
+                self.notice_level = "error"
                 self.status = ("同步失败：登录已失效，请返回首页重新登录；本地记录保留" if self.authentication_expired
                                else "同步失败：服务暂不可用；本地记录保留")
             except (ContentError, PositionError, ValueError) as error:
+                self.notice_level = "error"
                 self.status = f"同步失败：{error}；本地记录保留"
             except (TimeoutError, httpx.RequestError, ProviderError):
                 attempt = self.store.pending_position(self.book.account_id, self.book.book_id, attempt=True)
+                self.notice_level = "warning" if attempt else "error"
                 self.status = "待确认：稍后读回核实，未重发" if attempt else "同步失败：本地已保存，等待重试"
 
     async def _sync(self, *, manual: bool) -> None:
@@ -94,9 +103,12 @@ class PositionSync:
         account, book = self.book.account_id, self.book.book_id
         event = self.store.pending_position(account, book)
         if event is None:
+            self.status = "暂无待同步进度"
+            self.notice_level = "information"
             return
         if self.store.sync_blocked(event) and not manual:
-            self.status = "同步失败：服务拒绝，按 s 重试；本地记录保留"
+            self.notice_level = "error"
+            self.status = "同步失败：服务拒绝，等待手动重试；本地记录保留"
             return
         cloud = await self.provider.get_cloud_progress(self.book)
         attempt = self.store.pending_position(account, book, attempt=True)
@@ -104,6 +116,7 @@ class PositionSync:
             if matches_position(attempt, cloud):
                 assert cloud is not None
                 self.store.finish_attempt(attempt, cloud_fingerprint(cloud))
+                self.notice_level = "information"
                 self.status = "同步成功"
                 event = self.store.pending_position(account, book)
                 if event is None:
@@ -112,6 +125,7 @@ class PositionSync:
                 if cloud is not None and choose_progress(event.position, cloud, now=time(), receipt=self.store.sync_receipt(account, book)) == "cloud":
                     await self.adopt_remote(event, cloud)
                 else:
+                    self.notice_level = "warning"
                     self.status = "待确认：上次写入尚未核实，未重发"
                 return
         if cloud is not None and choose_progress(event.position, cloud, now=time(), receipt=self.store.sync_receipt(account, book)) == "cloud":
@@ -157,14 +171,17 @@ class PositionSync:
                     self.store.block_sync(event)
                 if result.http_status in (401, 403) or result.data.get("errCode", result.data.get("errcode")) in (-2010, -2012, -2013):
                     raise WebSessionExpired("网页会话已失效。")
-                self.status = "同步失败：确定未发送，稍后重试" if result.status == "not_sent" else "同步失败：服务拒绝，按 s 重试"
+                self.notice_level = "error"
+                self.status = "同步失败：确定未发送，稍后重试" if result.status == "not_sent" else "同步失败：服务拒绝，等待手动重试"
                 return
         returned = await self.provider.get_cloud_progress(self.book)
         if matches_position(event, returned):
             assert returned is not None
             self.store.finish_attempt(event, cloud_fingerprint(returned))
+            self.notice_level = "information"
             self.status = "同步成功" if self.store.pending_position(account, book) is None else "本地已保存 · 待同步"
         else:
+            self.notice_level = "warning"
             self.status = "待确认：云端尚未匹配，未重发"
 
     async def adopt_remote(self, event: PendingPosition, cloud: CloudProgress) -> None:
@@ -181,4 +198,5 @@ class PositionSync:
         anchor = cloud_anchor(document, cloud)
         if self.store.adopt_cloud(event, document, anchor, cloud.updated_at):
             self.remote = cloud
+            self.notice_level = "information"
             self.status = "已采用较新云端位置"

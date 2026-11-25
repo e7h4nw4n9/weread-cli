@@ -31,7 +31,7 @@ class CatalogueScreen(ModalScreen[Chapter | None]):
         """目录只展示章节，Enter 选章，Esc/q 取消。"""
         index = next((index for index, chapter in enumerate(self.chapters) if chapter.uid == self.current_uid), 0)
         with Vertical(id="catalogue-dialog"):
-            yield Static("目录 · j/k 或方向键移动 · Enter 从章首阅读 · Esc 取消")
+            yield Static("目录")
             yield NavigationList(*(ListItem(Label("  " * max(0, chapter.level - 1) + chapter.title, markup=False))
                                    for chapter in self.chapters), initial_index=index, id="toc-chapters")
 

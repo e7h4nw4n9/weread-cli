@@ -30,7 +30,7 @@ async def test_cancel_stops_pending_login_request() -> None:
         raise AssertionError("长轮询应被取消")
 
     account = AccountService(CredentialStore(), transport=httpx.MockTransport(respond))
-    app = WereadApp(account=account)
+    app = WereadApp(account=account, debug_mode=True)
     async with app.run_test(size=(80, 40)) as pilot:
         await pilot.pause()
         await asyncio.wait_for(polling.wait(), timeout=2)
@@ -51,7 +51,7 @@ async def test_user_can_supply_api_key_without_exposing_it() -> None:
     store = CredentialStore()
     store.save(Credentials(vid="reader", skey="session"))
     account = AccountService(store, transport=httpx.MockTransport(respond))
-    app = WereadApp(account=account)
+    app = WereadApp(account=account, debug_mode=True)
     async with app.run_test(size=(80, 40)) as pilot:
         await pilot.pause()
         field = app.screen.query_one("#api-key", Input)
@@ -82,7 +82,7 @@ async def test_successful_scan_updates_homepage_and_preserves_web_session() -> N
         return httpx.Response(200, json={"name": "读者"})
 
     account = AccountService(CredentialStore(), transport=httpx.MockTransport(respond))
-    app = WereadApp(account=account)
+    app = WereadApp(account=account, debug_mode=True)
     async with app.run_test(size=(80, 40)) as pilot:
         await pilot.pause()
         await pilot.pause()
@@ -116,7 +116,7 @@ async def test_expired_qr_can_be_replaced_in_place() -> None:
         return httpx.Response(200, json={"logicCode": "LOGIN_TIMEOUT"})
 
     account = AccountService(CredentialStore(), transport=httpx.MockTransport(respond))
-    app = WereadApp(account=account)
+    app = WereadApp(account=account, debug_mode=True)
     async with app.run_test(size=(80, 40)) as pilot:
         await pilot.pause()
         await asyncio.wait_for(expired.wait(), timeout=2)

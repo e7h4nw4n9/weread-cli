@@ -1,10 +1,12 @@
 """书架首页：选书后直接进入阅读，目录数据交给阅读页。"""
 
 from textual.app import ComposeResult
+from weread_tui.ui.sync_notice import SyncNotice
 from textual.binding import Binding
 from textual.message import Message
+from textual.containers import Horizontal
 from textual.screen import Screen
-from textual.widgets import Footer, Header, Label, ListItem, ListView, Static
+from textual.widgets import Label, ListItem, ListView, Static
 
 from weread_tui.account.account import AccountService
 from weread_tui.weread.provider import AuthenticationExpired
@@ -33,21 +35,24 @@ class LibraryScreen(Screen[None]):
     DEFAULT_CSS = """
     LibraryScreen #library-status { height: auto; padding: 1; }
     LibraryScreen #books {
-        height: 1fr; width: 100%; border: solid $accent;
+        height: 1fr; width: 100%; border: none;
         background: transparent; background-tint: transparent;
     }
     LibraryScreen #books > ListItem {
         background: transparent; color: $foreground; text-style: none;
     }
     LibraryScreen #books > ListItem.-highlight { text-style: bold underline; }
-    LibraryScreen Label { padding: 0 1; }
+    LibraryScreen .book-row { height: auto; }
+    LibraryScreen .book-pin { width: 3; height: 1; }
+    LibraryScreen .book-title { width: 1fr; padding: 0; }
     """
 
-    def __init__(self, account: AccountService, progress: ProgressStore | None = None, *, home: bool = False) -> None:
-        """account 提供账号边界，progress 为隔离的位置存储，home 表示书架是首页。"""
+    def __init__(self, account: AccountService, progress: ProgressStore | None = None, *, home: bool = False, debug_mode: bool = False) -> None:
+        """account 提供账号边界，progress 为隔离的位置存储，home 表示书架是首页，debug_mode 控制诊断信息。"""
         super().__init__()
         self.account = account
         self.home = home
+        self.debug_mode = debug_mode
         self.progress = progress
         self.provider = WereadProvider(account.credentials, account.transport, cache_reads=progress is not None)
         self.books: list[Book] = []
@@ -57,13 +62,14 @@ class LibraryScreen(Screen[None]):
 
     def compose(self) -> ComposeResult:
         """生成单栏书籍列表，不在首页显示目录。"""
-        yield Header()
-        yield Static("正在读取书架…", id="library-status", markup=False)
+        yield Static("", id="library-status", markup=False)
+        yield Static("正在读取书架…", id="library-state", markup=False)
         yield NavigationList(id="books")
-        yield Footer()
 
     def on_mount(self) -> None:
         """启动当前账号的书架读取。"""
+        if "待验证" in (self.account.web_status, self.account.key_status):
+            self.notify("网络或服务暂不可用，保留已有账号与缓存入口。", severity="warning")
         self.action_refresh()
         self.query_one("#books", ListView).focus()
         self.set_interval(30, self.retry_pending_books)
@@ -74,12 +80,12 @@ class LibraryScreen(Screen[None]):
         self.run_worker(self.load_books(), group="shelf", exclusive=True)
 
     async def load_books(self) -> None:
-        """读取并展示书架，包括明确标记为暂不支持的非电子书条目。"""
+        """读取完整书架，仅在展示时过滤不支持的条目。"""
         shelf = self.query_one("#books", ListView)
         await shelf.clear()
         self.books = []
         self.chapters = []
-        self.show_status("正在读取书架…")
+        self.show_status("正在读取书架…", content=True)
         try:
             self.source_books = await self.provider.get_bookshelf()
             await self.render_books()
@@ -94,17 +100,20 @@ class LibraryScreen(Screen[None]):
         shelf = self.query_one("#books", ListView)
         selected = self.books[shelf.index] if shelf.index is not None and shelf.index < len(self.books) else None
         times = self.progress.reading_times(self.provider.account_id) if self.progress is not None else {}
-        self.books = sorted(self.source_books, key=lambda book: (
+        self.books = sorted((book for book in self.source_books if book.kind == "book"), key=lambda book: (
             not book.pinned, -max(book.read_updated_at, times.get(book.book_id, 0))
         ))
         await shelf.clear()
         for book in self.books:
-            pinned = "📌 " if book.pinned else ""
-            suffix = "" if book.kind == "book" else "（暂不支持阅读）"
-            await shelf.append(ListItem(Label(f"{pinned}{book.title} — {book.author}{suffix}", markup=False)))
+            await shelf.append(ListItem(Horizontal(
+                Static("📌" if book.pinned else "", classes="book-pin"),
+                Label(book.title, classes="book-title", markup=False), classes="book-row")))
         if self.books:
-            shelf.index = next((index for index, book in enumerate(self.books) if book == selected), 0)
-        self.show_status(f"书架共 {len(self.books)} 个条目；Enter 直接阅读，r 刷新书架。")
+            shelf.index = next((index for index, book in enumerate(self.books) if selected is not None and book.book_id == selected.book_id), 0)
+        state = self.query_one("#library-state", Static)
+        state.update("暂无支持阅读的电子书。" if not self.books else "")
+        state.display = not self.books
+        self.show_status(f"书架共 {len(self.books)} 本电子书。")
 
     def on_screen_resume(self) -> None:
         """阅读页关闭后重新排序，保留当前高亮书籍和目录；初次进入仍由加载任务负责。"""
@@ -125,12 +134,12 @@ class LibraryScreen(Screen[None]):
         """获取 book 目录后直接阅读；后一次选书取消前次请求，不在首页渲染章节。"""
         self.chapters = []
         self.selected_book = None
-        self.show_status(f"正在读取《{book.title}》目录…")
+        self.show_status(f"正在读取《{book.title}》目录…", content=True)
         try:
             self.chapters = await self.provider.get_chapters(book)
             self.selected_book = book
             if not self.chapters:
-                self.show_status(f"《{book.title}》暂无可读章节。")
+                self.show_status(f"《{book.title}》暂无可读章节。", content=True)
                 return
             if self.progress is not None:
                 try:
@@ -188,10 +197,15 @@ class LibraryScreen(Screen[None]):
             if sync.authentication_expired or sync.key_expired:
                 self.post_message(self.KeyRequired())
                 return
+            self.app.post_message(SyncNotice(book.account_id, book.book_id, sync.status, sync.notice_level, False))
             self.show_status(sync.status)
 
-    def show_status(self, message: str) -> None:
-        """显示 message，升级提示不阻断当前业务数据。"""
+    def show_status(self, message: str, *, content: bool = False) -> None:
+        """message 为诊断信息，content 为真时同时更新必要的内容提示。"""
+        if content:
+            state = self.query_one("#library-state", Static)
+            state.update(message)
+            state.display = True
         message = f"网页会话：{self.account.web_status} · 官方 API Key：{self.account.key_status}\n" + message
         if "待验证" in (self.account.web_status, self.account.key_status):
             message += " 离线或服务暂不可用，保留本地缓存入口。"
@@ -201,7 +215,10 @@ class LibraryScreen(Screen[None]):
             message += " 官方接口有版本更新提示，当前数据仍可使用。"
         if self.provider.using_cache:
             message += " 部分阅读数据来自本地缓存。"
-        self.query_one("#library-status", Static).update(message)
+        status = self.query_one("#library-status", Static)
+        status.display = self.debug_mode
+        if self.debug_mode:
+            status.update(message)
 
     def show_error(self, error: ProviderError) -> None:
         """显示 error；仅在明确鉴权失败时更新密钥状态。"""
@@ -210,6 +227,11 @@ class LibraryScreen(Screen[None]):
             if self.home:
                 self.post_message(self.KeyRequired())
         self.show_status(str(error))
+        self.notify(str(error), severity="error")
+        if not self.books:
+            state = self.query_one("#library-state", Static)
+            state.update(str(error))
+            state.display = True
 
     def action_back(self) -> None:
         """书架为首页时退出；嵌入其他页面时返回，后台请求随界面移除取消。"""

@@ -8,7 +8,7 @@ import sqlite3
 from textual import events
 from textual.app import ComposeResult
 from textual.screen import Screen
-from textual.widgets import Footer, Header, Static
+from textual.widgets import Static
 from textual.worker import WorkType
 from textual_image.widget import AutoImage, Image, SixelImage
 
@@ -41,6 +41,7 @@ class GraphicsScreen(Screen[Chapter | str | None]):
     BINDINGS = [*GRAPHICS_BINDINGS]
     DEFAULT_CSS = """
     GraphicsScreen #graphics-status { height: auto; padding: 0 1; }
+    GraphicsScreen #graphics-error { height: auto; }
 
     """
 
@@ -101,10 +102,11 @@ class GraphicsScreen(Screen[Chapter | str | None]):
 
     def compose(self) -> ComposeResult:
         """生成页图像区域及加载状态。"""
-        yield Header()
         yield Static("正在进行图形排版…", id="graphics-status", markup=False)
+        error = Static("", id="graphics-error", markup=False)
+        error.display = False
+        yield error
         yield self.pages
-        yield Footer()
 
     def on_mount(self) -> None:
         """等待首次布局完成，再测量可用阅读区域。"""
@@ -200,12 +202,17 @@ class GraphicsScreen(Screen[Chapter | str | None]):
             await self.pages.install(pending, area.height, self.capabilities.cell_height, version, row, paths)
             if version == self.render_version and not self.closing:
                 self.rendered_settings = font_size, line_height
+                self.query_one("#graphics-error", Static).display = False
                 self.update_status()
         except (ContentError, ProviderError, RenderError, PositionError) as error:
             if version != self.render_version or self.closing:
                 return
             self.font_size, self.line_height = self.rendered_settings
-            self.query_one("#graphics-status", Static).update(f"图形排版未完成：{error}")
+            self.notify(f"图形排版未完成：{error}", severity="error")
+            if not self.pages.images:
+                content = self.query_one("#graphics-error", Static)
+                content.update(f"图形排版未完成：{error}")
+                content.display = True
         finally:
             if previous is not None:
                 await previous.close()
@@ -218,15 +225,10 @@ class GraphicsScreen(Screen[Chapter | str | None]):
                 self.pages.activate()
 
     def update_status(self) -> None:
-        """显示实际书页及本次排版参数。"""
-        font_size, line_height = self.rendered_settings
-        self.query_one("#graphics-status", Static).update(
-            f"{self.document.chapter.title} · 第 {self.current_page + 1}/{self.session.page_count} 页"
-            f" · 字号 {font_size} · 行距 {line_height:.1f}"
-            f" {self.position_notice}"
-            + (f" · {self.sync.status}" if self.sync is not None else "")
-            + (" 部分数据来自本地缓存。" if self.provider.using_cache else "")
-        )
+        """只显示当前章节和章内布局页码。"""
+        count = self.session.page_count
+        text = f"{self.document.chapter.title} · 第 {self.current_page + 1}/{count} 页" if count else f"{self.document.chapter.title} · 正在排版…"
+        self.query_one("#graphics-status", Static).update(text)
 
     def save_position(self, *, updated_at: float | None = None, reading_event: bool = True) -> None:
         """提交实际翻页位置；updated_at 保留云端原时间，reading_event 区分实际阅读与自动恢复。"""
@@ -251,7 +253,7 @@ class GraphicsScreen(Screen[Chapter | str | None]):
             self.notify("当前页没有可定位的正文，无法保留位置。")
             return
         self.query_one("#graphics-status", Static).update(
-            f"正在重排 · 目标字号 {self.font_size} · 行距 {self.line_height:.1f}"
+            f"{self.document.chapter.title} · 正在重排…"
         )
         self.start_render()
 
@@ -410,7 +412,7 @@ class GraphicsScreen(Screen[Chapter | str | None]):
     def action_catalogue(self) -> None:
         """目录初始定位当前章；首次排版未完成时不叠加弹窗，避免云端定位失败与弹窗冲突。"""
         if self.rendering and not self.session.page_count:
-            self.notify("正在完成首次排版；请稍候，或用 [ / ] 切章，Esc 返回。")
+            self.notify("正在完成首次排版，请稍候。")
             return
         self.app.push_screen(CatalogueScreen(self.chapters, self.document.chapter.uid), self.chapter_selected)
 

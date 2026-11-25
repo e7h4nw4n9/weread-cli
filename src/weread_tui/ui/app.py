@@ -1,9 +1,10 @@
 """自动恢复登录、扫码及书架首页的启动流程。"""
 
 from textual import events
+from weread_tui.ui.sync_notice import SyncNotice
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.widgets import Button, Footer, Header, Static
+from textual.widgets import Button, Static
 
 from weread_tui.account.account import AccountService
 from weread_tui.account.credentials import Credentials
@@ -26,20 +27,33 @@ class WereadApp(App[None]):
     #login, #set-api-key { display: none; }
     """
 
-    def __init__(self, account: AccountService | None = None, progress: ProgressStore | None = None) -> None:
-        """account 提供账号边界；progress 按账号保存本地位置，正式入口提供实际数据库。"""
+    def __init__(self, account: AccountService | None = None, progress: ProgressStore | None = None, *, debug_mode: bool = False) -> None:
+        """account 提供账号边界；progress 按账号保存本地位置，正式入口提供实际数据库，debug_mode 仅控制诊断展示。"""
         super().__init__()
         self.theme = "textual-ansi"
         self.account = account if account is not None else AccountService(CredentialStore.system())
         self.progress = progress
+        self.account_warning = ""
+        self.debug_mode = debug_mode
+        self.sync_failures: dict[tuple[str, str], tuple[str, str]] = {}
+
+    def on_sync_notice(self, message: SyncNotice) -> None:
+        """按书籍去重后台故障；主动同步始终反馈，成功重置故障记录。"""
+        key = message.account, message.book
+        fingerprint = message.level, message.text
+        previous = self.sync_failures.get(key)
+        if message.level == "information":
+            self.sync_failures.pop(key, None)
+        else:
+            self.sync_failures[key] = fingerprint
+        if message.manual or (message.level != "information" and previous != fingerprint):
+            self.notify(message.text, severity=message.level)
 
     def compose(self) -> ComposeResult:
         """启动期间仅显示恢复状态；没有欢迎页或打开书架按钮。"""
-        yield Header()
         yield Static("正在恢复登录…", id="account-status", markup=False)
         yield Button("重新扫码", id="login")
         yield Button("补充 API Key", id="set-api-key")
-        yield Footer()
 
     def on_mount(self) -> None:
         """在后台读取凭据并选择启动页面。"""
@@ -57,10 +71,14 @@ class WereadApp(App[None]):
     def update_account(self) -> None:
         """仅显示两项独立状态和存储提示，不显示凭据。"""
         account = self.account
+        if account.store.warning and account.store.warning != self.account_warning:
+            self.account_warning = account.store.warning
+            self.notify(account.store.warning, severity="warning")
         offline = "网络或服务暂不可用，保留已有凭据。\n" if "待验证" in (account.web_status, account.key_status) else ""
-        self.query_one("#account-status", Static).update(
-            f"{offline}网页会话：{account.web_status}\n官方 API Key：{account.key_status}\n{account.store.warning}"
-        )
+        detail = f"{offline}网页会话：{account.web_status}\n官方 API Key：{account.key_status}\n{account.store.warning}"
+        required = "需要扫码登录。" if account.web_status in ("未提供", "已失效") else "需要补充官方 API Key。"
+        self.query_one("#account-status", Static).update(detail if self.debug_mode else required)
+
 
         self.set_account_busy(False)
         web_missing = account.web_status in ("未提供", "已失效")
@@ -83,7 +101,7 @@ class WereadApp(App[None]):
         if self.account.key_status in ("未提供", "已失效"):
             self.push_screen(ApiKeyScreen(), self.key_submitted)
         else:
-            self.push_screen(LibraryScreen(self.account, self.progress, home=True))
+            self.push_screen(LibraryScreen(self.account, self.progress, home=True, debug_mode=self.debug_mode))
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         """event 指定用户主动重试扫码或补充密钥。"""
@@ -123,4 +141,4 @@ class WereadApp(App[None]):
         await self.account.set_api_key(value)
         self.update_account()
         if self.account.key_status in ("可用", "待验证") and self.account.web_status in ("可用", "待验证"):
-            self.push_screen(LibraryScreen(self.account, self.progress, home=True))
+            self.push_screen(LibraryScreen(self.account, self.progress, home=True, debug_mode=self.debug_mode))

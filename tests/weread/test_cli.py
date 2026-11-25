@@ -17,6 +17,7 @@ def test_installed_command_shows_help_without_starting_ui() -> None:
     assert result.returncode == 0, result.stderr
     assert "微信读书" in result.stdout
     assert "--help" in result.stdout
+    assert "--debug" in result.stdout
 
 
 @pytest.mark.parametrize("arguments", [[], ["doctor"]])

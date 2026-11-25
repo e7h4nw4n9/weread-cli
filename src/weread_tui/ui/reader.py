@@ -5,9 +5,10 @@ from time import monotonic
 from functools import partial
 
 from textual.app import ComposeResult
+from weread_tui.ui.sync_notice import SyncNotice
 from textual.timer import Timer
 from textual.screen import Screen
-from textual.widgets import Footer, Header, Static
+from textual.widgets import Static
 
 from weread_tui.account.account import AccountService
 from weread_tui.weread.chapter_protocol import ContentError
@@ -54,15 +55,14 @@ class ReaderScreen(Screen[None]):
         self.sync = PositionSync(provider, progress, book) if progress is not None else None
         self.sync_timer: Timer | None = None
         self.syncing = False
+        self.manual_notice_requested = False
         self.last_reading_event = 0.0
         self.record_start = resume_plan is None
         self.graphic_screen: GraphicsScreen | None = None
 
     def compose(self) -> ComposeResult:
         """只显示加载状态，不提供文字正文或 g 模式切换。"""
-        yield Header()
         yield Static("正在加载图形阅读…", id="reading-status", markup=False)
-        yield Footer()
 
     def on_mount(self) -> None:
         """进入后加载当前章节。"""
@@ -89,6 +89,8 @@ class ReaderScreen(Screen[None]):
                 document = await self.provider.get_chapter(self.book, self.chapter)
             if version != self.load_version or self.closing:
                 return
+            if document.from_cache:
+                self.notify("正在使用本地缓存阅读。", severity="warning")
             self.document = document
             self.chapter = document.chapter
             self.resume_plan = plan
@@ -104,7 +106,7 @@ class ReaderScreen(Screen[None]):
             if version == self.load_version and not self.closing:
                 if isinstance(error, WebSessionExpired):
                     self.account.web_status = "已失效"
-                self.query_one("#reading-status", Static).update(f"《{self.book.title}》· {self.chapter.title}\n图形阅读未完成：{error}；r 重试，Esc 返回书架。")
+                self.query_one("#reading-status", Static).update(f"《{self.book.title}》· {self.chapter.title}\n图形阅读未完成：{error}。")
         finally:
             if version == self.load_version:
                 self.loading = False
@@ -126,12 +128,12 @@ class ReaderScreen(Screen[None]):
             self.action_reload()
         else:
             self.resume_plan = None
-            self.query_one("#reading-status", Static).update(reason + " 未自动恢复云端位置；r 从章首重试，Esc 返回书架。")
+            self.query_one("#reading-status", Static).update(reason + " 未自动恢复云端位置。")
 
     def action_catalogue(self) -> None:
         """错误期间可选其他章节；加载未结束时不叠加会被异步结果覆盖的弹窗。"""
         if self.loading:
-            self.notify("正在读取章节；请稍候，或用 [ / ] 切章，Esc 返回。")
+            self.notify("正在读取章节，请稍候。")
             return
         self.app.push_screen(CatalogueScreen(self.chapters, self.chapter.uid), self.chapter_selected)
 
@@ -173,6 +175,10 @@ class ReaderScreen(Screen[None]):
 
     def retry_sync(self, *, manual: bool = False) -> None:
         """停稳或定期重连后安排一次同步；manual 表示明确的 s 重试。"""
+        if manual and self.syncing:
+            self.manual_notice_requested = True
+            self.notify("正在同步…")
+            return
         if self.sync is not None and not self.closing and not self.syncing:
             if not manual and monotonic() - self.last_reading_event < 5:
                 return
@@ -186,6 +192,8 @@ class ReaderScreen(Screen[None]):
         started = self.progress.pending_position(self.book.account_id, self.book.book_id) if self.progress else None
         try:
             await self.sync.sync(manual=manual)
+            self.app.post_message(SyncNotice(self.book.account_id, self.book.book_id, self.sync.status, self.sync.notice_level, manual or self.manual_notice_requested))
+            self.manual_notice_requested = False
             if self.sync.authentication_expired:
                 self.account.web_status = "已失效"
             if self.sync.key_expired:
@@ -217,7 +225,11 @@ class ReaderScreen(Screen[None]):
                 async with asyncio.timeout(3):
                     await self.sync.sync()
             except TimeoutError:
-                pass
+                attempt = self.progress.pending_position(self.book.account_id, self.book.book_id, attempt=True) if self.progress else None
+                text = "同步结果待确认，本地进度已保存。" if attempt else "同步未完成，本地进度已保存。"
+                self.app.post_message(SyncNotice(self.book.account_id, self.book.book_id, text, "warning" if attempt else "error", False))
+            else:
+                self.app.post_message(SyncNotice(self.book.account_id, self.book.book_id, self.sync.status, self.sync.notice_level, False))
         if self.sync is not None:
             if self.sync.authentication_expired:
                 self.account.web_status = "已失效"

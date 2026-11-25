@@ -110,6 +110,10 @@ async def test_idle_sync_and_reflow_do_not_create_additional_reading_events(tmp_
     server = CloudServer()
     async with sync_app(tmp_path, monkeypatch, server) as (app, pilot, store):
         screen = await open_page(app, pilot)
+        from textual.widgets import Static, Header, Footer
+        text = str(screen.query_one("#graphics-status", Static).content)
+        assert "第 " in text and not any(word in text for word in ("字号", "行距", "同步"))
+        assert not screen.query(Header) and not screen.query(Footer)
         assert not server.writes and store.pending_position("reader", "1") is None
         await pilot.press("l")
         saved = store.load("reader", "1")
