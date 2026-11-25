@@ -1,0 +1,48 @@
+"""阅读中的层级目录弹窗，取消不修改任何阅读位置。"""
+
+from textual.app import ComposeResult
+from textual.binding import Binding
+from textual.containers import Vertical
+from textual.screen import ModalScreen
+from textual.widgets import Label, ListItem, ListView, Static
+
+from weread_tui.core.models import Chapter
+from weread_tui.ui.navigation import NavigationList
+
+
+class CatalogueScreen(ModalScreen[Chapter | None]):
+    """仅返回明确选中的章节；下层阅读操作由模态屏隔离。"""
+
+    BINDINGS = [Binding("escape,q", "cancel", "取消目录", priority=True)]
+    DEFAULT_CSS = """
+    CatalogueScreen { align: center middle; }
+    CatalogueScreen #catalogue-dialog { width: 80%; height: 80%; border: solid $accent; background: $surface; }
+    CatalogueScreen #toc-chapters { height: 1fr; }
+    CatalogueScreen Static { height: auto; padding: 0 1; }
+    """
+
+    def __init__(self, chapters: list[Chapter], current_uid: str) -> None:
+        """chapters 保持原目录顺序和层级，current_uid 决定初始高亮章节。"""
+        super().__init__()
+        self.chapters = chapters
+        self.current_uid = current_uid
+
+    def compose(self) -> ComposeResult:
+        """目录只展示章节，Enter 选章，Esc/q 取消。"""
+        index = next((index for index, chapter in enumerate(self.chapters) if chapter.uid == self.current_uid), 0)
+        with Vertical(id="catalogue-dialog"):
+            yield Static("目录 · j/k 或方向键移动 · Enter 从章首阅读 · Esc 取消")
+            yield NavigationList(*(ListItem(Label("  " * max(0, chapter.level - 1) + chapter.title, markup=False))
+                                   for chapter in self.chapters), initial_index=index, id="toc-chapters")
+
+    def on_mount(self) -> None:
+        """将键盘焦点交给目录列表。"""
+        self.query_one("#toc-chapters", ListView).focus()
+
+    def on_list_view_selected(self, event: ListView.Selected) -> None:
+        """event 指定用户明确选择的章节，包括当前章重新从起点阅读。"""
+        self.dismiss(self.chapters[event.index])
+
+    def action_cancel(self) -> None:
+        """返回原图形页，不触发切章或保存。"""
+        self.dismiss(None)

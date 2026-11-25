@@ -9,10 +9,11 @@ from uuid import uuid4
 import httpx
 
 from cloud_probe import ROOT, choose_book, choose_passage, gateway, my_thoughts, outcome, renew_for_probe, save_report
-from weread_tui.account import create_web_client
-from weread_tui.credentials import CredentialStore
-from weread_tui.write_client import WriteClient, matching_account
-from weread_tui.write_protocol import WriteContext
+from weread_tui.weread.client import create_web_client
+from weread_tui.account.credentials import CredentialStore
+from weread_tui.weread.write_client import WriteClient
+from weread_tui.weread.write_client import matching_account
+from weread_tui.weread.write_protocol import WriteContext
 
 JOURNAL = "annotation-probe-session.json"
 REPORT = "annotation-probe-report.json"

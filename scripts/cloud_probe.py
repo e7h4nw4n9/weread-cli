@@ -8,15 +8,22 @@ from time import time
 
 import httpx
 
-from weread_tui.account import GATEWAY, SKILL_VERSION, create_web_client
-from weread_tui.chapter_protocol import encode_id
-from weread_tui.credentials import Credentials, CredentialStore
-from weread_tui.models import ChapterDocument
-from weread_tui.provider import WereadProvider
-from weread_tui.source_positions import prepare_document
-from weread_tui.web_reader import check_response, reader_state
-from weread_tui.write_protocol import WriteContext, annotation_range
-from weread_tui.write_client import WriteResult, matching_account, renew_session
+from weread_tui.weread.constants import GATEWAY
+from weread_tui.weread.constants import SKILL_VERSION
+from weread_tui.weread.client import create_web_client
+from weread_tui.weread.chapter_protocol import encode_id
+from weread_tui.account.credentials import Credentials
+from weread_tui.account.credentials import CredentialStore
+from weread_tui.core.models import ChapterDocument
+from weread_tui.weread.provider import WereadProvider
+from weread_tui.reading.source_positions import prepare_document
+from weread_tui.weread.web_reader import check_response
+from weread_tui.weread.web_reader import reader_state
+from weread_tui.weread.write_protocol import WriteContext
+from weread_tui.weread.write_protocol import annotation_range
+from weread_tui.weread.write_client import WriteResult
+from weread_tui.weread.write_client import matching_account
+from weread_tui.weread.write_client import renew_session
 
 ROOT = Path(__file__).resolve().parents[1] / ".scratch/weread-tui-interaction"
 
@@ -93,35 +100,13 @@ def field_shape(value: object) -> dict[str, str | bool]:
 async def load_write_context(client: httpx.AsyncClient, book_id: str, chapter_uid: str,
                              require_timing_token: bool, diagnostic: dict[str, Any]) -> WriteContext:
     """用 client 读取 book_id/chapter_uid 的实际上下文；require_timing_token 控制计时检查，diagnostic 仅存结构。"""
-    path = f"/web/reader/{encode_id(book_id)}k{encode_id(chapter_uid)}"
-    response = await client.get(path)
-    check_response(response)
-    state = reader_state(response.text, book_id, chapter_uid)
-    ps, pc = state.get("psvts"), state.get("pclts")
-    token = state.get("token")
-    diagnostic.update(stage="reader_context", psvts=field_shape(ps), pclts=field_shape(pc), page_token=field_shape(token))
-    save_report("context-preflight-report.json", diagnostic)
-    if require_timing_token and not token:
-        config = await client.get("/web/getConfig", headers={"Referer": "https://weread.qq.com" + path})
-        diagnostic["config_http_status"] = config.status_code
+    from weread_tui.weread.write_context import position_context
+    def report(values: dict[str, Any]) -> None:
+        """将共享构建器的脱敏 values 保存到诊断。"""
+        diagnostic.update(values)
         save_report("context-preflight-report.json", diagnostic)
-        check_response(config)
-        data = config.json()
-        diagnostic["config_fields"] = sorted(data) if isinstance(data, dict) else []
-        token = data.get("token") if isinstance(data, dict) else None
-        diagnostic["config_token"] = field_shape(token)
-        save_report("context-preflight-report.json", diagnostic)
-    version, chapter_idx = state["bookInfo"].get("version"), state["currentChapter"].get("chapterIdx")
-    if not isinstance(version, int) or not isinstance(chapter_idx, int):
-        raise ValueError("阅读页未提供数值书籍版本或章节序号，不猜测其值。")
-    if require_timing_token and not (isinstance(token, str) and token):
-        raise ValueError("官网未返回非空计时 token；字段结构已保存到 context-preflight-report.json，未开始写入。")
-    # 官网客户端 created 会覆盖 SSR 的 pclts 初值，以本次打开阅读页的 Unix 秒数编码。
-    client_timestamp = encode_id(str(int(time())))
-    diagnostic["client_clock_initialized"] = True
-    save_report("context-preflight-report.json", diagnostic)
-    return WriteContext(book_id, chapter_uid, chapter_idx, version, state["psvts"],
-                        client_timestamp, token if isinstance(token, str) else "")
+    return await position_context(client, book_id, chapter_uid,
+        require_timing_token=require_timing_token, diagnostic=report)
 
 
 async def choose_book(*, require_timing_token: bool = False,

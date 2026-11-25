@@ -11,9 +11,10 @@ from uuid import uuid4
 import httpx
 
 from cloud_probe import ROOT, ProbeBook, choose_book, choose_passage, gateway, load_write_context, outcome, save_report
-from weread_tui.source_positions import prepare_document
-from weread_tui.write_client import WriteClient
-from weread_tui.write_protocol import enter_payload, reading_payload
+from weread_tui.reading.source_positions import prepare_document
+from weread_tui.weread.write_client import WriteClient
+from weread_tui.weread.write_protocol import enter_payload
+from weread_tui.weread.write_protocol import reading_payload
 
 JOURNAL = "reading-probe-session.json"
 REPORT = "reading-probe-report.json"

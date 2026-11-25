@@ -79,3 +79,9 @@ uv build
 
 领域术语见 [GLOSSARY.md](GLOSSARY.md)，关键取舍见 [架构决策](docs/adr/)。
 
+
+## 代码职责与待办
+
+源码按职责分包：`core` 共用模型，`account` 账号凭据，`reading` 正文与续读，`sync` 同步模型和规则，`weread` HTTP 协议，`storage` 本地存储，`rendering` 原生排版，`terminal` 环境能力，`ui` 界面编排。包初始化不加载原生依赖；启动和脚本命令保持不变，内部导入路径统一更新。
+
+测试按职责放在 `tests` 子目录，样本集中于 `tests/fixtures`。默认 `uv run mypy` 同时检查源码、测试和脚本。当前执行顺序与延期功能见 [待办索引](todo/README.md)。

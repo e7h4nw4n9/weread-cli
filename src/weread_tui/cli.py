@@ -2,14 +2,14 @@
 
 import typer
 
-from weread_tui.startup import TerminalProbe
+from weread_tui.terminal.startup import TerminalProbe
 
 app = typer.Typer(invoke_without_command=True, help="微信读书终端阅读器")
 
 
 def check_startup() -> TerminalProbe:
     """启动与 doctor 共用诊断；必要能力缺失时集中显示修复办法并退出。"""
-    from weread_tui.startup import check_environment
+    from weread_tui.terminal.startup import check_environment
 
     report = check_environment()
     if report.issues:
@@ -29,12 +29,12 @@ def launch(context: typer.Context) -> None:
     if context.invoked_subcommand is not None:
         return
     terminal = check_startup()
-    from weread_tui.startup import initialize_graphics
+    from weread_tui.terminal.startup import initialize_graphics
 
     initialize_graphics(terminal)
     from pathlib import Path
-    from weread_tui.app import WereadApp
-    from weread_tui.progress import ProgressStore
+    from weread_tui.ui.app import WereadApp
+    from weread_tui.storage.progress import ProgressStore
 
     progress = ProgressStore(Path.home() / ".local/share/weread-tui/progress.sqlite3")
     WereadApp(progress=progress).run()
