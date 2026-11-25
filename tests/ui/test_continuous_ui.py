@@ -48,19 +48,19 @@ async def test_scrolling_uses_visible_lines_and_keeps_only_nearby_page_images(
     viewport = screen.query_one("#graphics-page")
     assert viewport.virtual_size.height > viewport.content_size.height
     before = store.load("reader", "1")
-    await pilot.press(*(["j"] * 8))
+    screen.pages.move(8)
     await asyncio.wait_for(app.workers.wait_for_complete(), 15)
     assert viewport.scroll_offset.y == 8
     changed = store.load("reader", "1")
     assert changed is not None and before is not None and changed.anchor != before.anchor
     assert screen.visible_lines and screen.visible_characters > 0
     assert changed.anchor in [line.anchor for line in screen.visible_lines]
-    await pilot.press("L", "L", "L")
+    await pilot.press("l", "l", "l")
     await asyncio.wait_for(app.workers.wait_for_complete(), 15)
     assert screen.current_page == 3
     assert len(list(screen.query(".book-page"))) <= 4
     assert len(list(screen.session.directory.glob("page-*.png"))) <= 4
-    await pilot.press("H")
+    await pilot.press("h")
     await asyncio.wait_for(app.workers.wait_for_complete(), 15)
     assert screen.current_page == 2
 
@@ -70,7 +70,7 @@ async def test_scrolled_anchor_survives_reflow_without_changing_read_time(
 ) -> None:
     """实际滚动后重排，原字符仍在视口中，SQLite 保存时间不被重排刷新。"""
     app, pilot, screen, store = continuous_view
-    await pilot.press(*(["j"] * 8))
+    screen.pages.move(8)
     await asyncio.wait_for(app.workers.wait_for_complete(), 15)
     saved = store.load("reader", "1")
     assert saved is not None
@@ -86,24 +86,18 @@ async def test_scrolled_anchor_survives_reflow_without_changing_read_time(
     assert screen.session.page_map.line_for(saved.anchor) in screen.visible_lines
 
 
-async def test_font_and_spacing_bounds_accept_fast_input_and_stop_at_limits(
+async def test_font_and_spacing_are_not_limited_to_old_ranges(
     continuous_view: tuple[App[None], Pilot[None], GraphicsScreen, ProgressStore],
 ) -> None:
-    """快速输入达到 8–40 / 0.2–4.0 边界；额外按键不再排版，也不修改阅读时间。"""
+    """字号与行距可以越过旧上限，重排不改变阅读时间。"""
     app, pilot, screen, store = continuous_view
     saved = store.load("reader", "1")
-    for key, count, expected in [("plus", 14, (40, 1.6)), ("minus", 20, (8, 1.6)),
-                                 ("shift+up", 15, (8, 4.0)), ("shift+down", 25, (8, 0.2))]:
-        for _ in range(count):
-            app.simulate_key(key)
-        await pilot.pause()
-        await asyncio.wait_for(app.workers.wait_for_complete(), 20)
-        assert screen.rendered_settings == expected
-        previous = screen.session
-        await pilot.press(key)
-        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
-        assert screen.session is previous
-        assert store.load("reader", "1") == saved
+    screen.action_font(2.0)
+    screen.action_spacing(3.0)
+    await pilot.pause()
+    await asyncio.wait_for(app.workers.wait_for_complete(), 20)
+    assert screen.rendered_settings == (3.0, 4.6)
+    assert store.load("reader", "1") == saved
 
 
 async def test_page_jump_followed_immediately_by_reflow_keeps_the_requested_content(
@@ -114,7 +108,7 @@ async def test_page_jump_followed_immediately_by_reflow_keeps_the_requested_cont
     assert screen.session.page_map is not None
     expected = screen.session.page_map.first_anchor(1)
     assert expected is not None
-    app.simulate_key("L")
+    app.simulate_key("l")
     app.simulate_key("plus")
     await pilot.pause()
     await asyncio.wait_for(app.workers.wait_for_complete(), 20)
@@ -139,7 +133,7 @@ async def test_failed_far_page_returns_to_last_displayed_content(
         return await spawn(sys.executable, "-c", "import sys; sys.stdin.read(); raise SystemExit(1)", **options)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fail)
     for _ in range(5):
-        app.simulate_key("L")
+        app.simulate_key("l")
     await pilot.pause()
     await asyncio.wait_for(app.workers.wait_for_complete(), 10)
     assert screen.pages.scroll_offset.y == before
@@ -147,51 +141,22 @@ async def test_failed_far_page_returns_to_last_displayed_content(
     assert store.load("reader", "1") == saved
 
 
-async def test_lowercase_moves_visible_character_cursor_and_uppercase_turns_pages(
+async def test_reading_keys_turn_pages_without_cursor(
     continuous_view: tuple[App[None], Pilot[None], GraphicsScreen, ProgressStore],
 ) -> None:
-    """h/l 逐字移动且不重排 PDF；H/L 跳布局页，光标覆盖层实际可见。"""
+    """普通阅读只翻页，移除的按键不移动或刷新阅读位置。"""
     app, pilot, screen, store = continuous_view
-    before = screen.session
-    pdf_time = (before.directory / "chapter.pdf").stat().st_mtime_ns
-    assert screen.cursor_anchor is not None and screen.cursor_anchor.text_offset == 0
-    await pilot.press("l")
-    await asyncio.wait_for(app.workers.wait_for_complete(), 10)
-    assert screen.cursor_anchor is not None and screen.cursor_anchor.text_offset == 1
-    assert screen.reading_anchor == screen.cursor_anchor
-    marker = screen.query_one("#reading-cursor", Image)
-    assert marker.display and marker.image is not None
+    assert screen.session.page_map is not None
+    assert screen.session.page_map.characters[0].width == pytest.approx(1.8 * screen.capabilities.cell_width, abs=0.01)
     saved = store.load("reader", "1")
-    assert saved is not None and saved.anchor == screen.cursor_anchor
-    await pilot.press("h")
-    await asyncio.wait_for(app.workers.wait_for_complete(), 10)
-    assert screen.cursor_anchor is not None and screen.cursor_anchor.text_offset == 0
-    assert screen.session is before and (before.directory / "chapter.pdf").stat().st_mtime_ns == pdf_time
-    await pilot.press("L")
-    await asyncio.wait_for(app.workers.wait_for_complete(), 10)
-    assert screen.current_page == 1
-    await pilot.press("H")
-    await asyncio.wait_for(app.workers.wait_for_complete(), 10)
-    assert screen.current_page == 0
-
-
-async def test_character_cursor_crosses_page_boundary_without_repagination(
-    continuous_view: tuple[App[None], Pilot[None], GraphicsScreen, ProgressStore],
-) -> None:
-    """从下一页首字向左移动应显示上一页尾字，并保存实际字符。"""
-    app, pilot, screen, store = continuous_view
-    session = screen.session
-    await pilot.press("L")
-    await asyncio.wait_for(app.workers.wait_for_complete(), 10)
-    mapping = session.page_map
-    assert mapping is not None and screen.cursor_anchor is not None
-    expected = mapping.adjacent_character(screen.cursor_anchor, -1)
-    assert expected is not None and expected.page == 0
-    await pilot.press("h")
-    await asyncio.wait_for(app.workers.wait_for_complete(), 10)
-    assert screen.cursor_anchor == expected.anchor
-    assert screen.pages.character_visible(expected)
-    assert screen.pages.cursor.widget.display
-    assert screen.session is session
-    saved = store.load("reader", "1")
-    assert saved is not None and saved.anchor == expected.anchor
+    await pilot.press("j", "k", "up", "down", "H", "L", "pageup", "pagedown")
+    assert screen.current_page == 0 and store.load("reader", "1") == saved
+    assert not screen.pages.cursor.widget.display
+    for forward, backward in [("l", "h"), ("right", "left"), ("space", "h")]:
+        await pilot.press(forward)
+        await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+        assert screen.current_page == 1
+        await pilot.press(backward)
+        await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+        assert screen.current_page == 0
+    assert not screen.pages.cursor.widget.display

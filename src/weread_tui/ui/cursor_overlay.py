@@ -24,7 +24,7 @@ class CursorOverlay:
         if self.key != key:
             self.clear()
             with PillowImage.open(path) as page:
-                bitmap = page.convert("RGB")
+                bitmap = page.convert("RGBA")
             x, top = round(cell.x), round(cell.top)
             ImageDraw.Draw(bitmap).line((x, top, x, round(cell.top + cell.height)), fill=foreground, width=2)
             self.bitmap, self.key = bitmap, key

@@ -58,7 +58,7 @@ async def test_restart_restores_character_with_new_layout_without_changing_read_
     store = ProgressStore(path)
     document = sample_document()
     async with graphic_view(tmp_path, document, store) as (app, pilot, screen):
-        await pilot.press("L", "L")
+        await pilot.press("l", "l")
         await asyncio.wait_for(app.workers.wait_for_complete(), 15)
         saved = store.load("reader", "1")
         assert saved is not None
@@ -80,7 +80,7 @@ async def test_changed_content_keeps_old_record_until_user_reads_new_version(tmp
     store = ProgressStore(tmp_path / "progress.sqlite3")
     old_document = sample_document()
     async with graphic_view(tmp_path, old_document, store) as (app, pilot, _):
-        await pilot.press("L")
+        await pilot.press("l")
         await asyncio.wait_for(app.workers.wait_for_complete(), 15)
     old = store.load("reader", "1")
     assert old is not None
@@ -93,7 +93,7 @@ async def test_changed_content_keeps_old_record_until_user_reads_new_version(tmp
         await pilot.press("plus")
         await asyncio.wait_for(app.workers.wait_for_complete(), 15)
         assert store.load("reader", "1") == old
-        await pilot.press("L")
+        await pilot.press("l")
         await asyncio.wait_for(app.workers.wait_for_complete(), 15)
         latest = store.load("reader", "1")
         assert latest is not None and latest.anchor.revision == changed.revision
@@ -104,7 +104,7 @@ async def test_graphic_progress_is_isolated_between_accounts(tmp_path: Path) -> 
     """tmp_path 共用数据库；同一本书的不同账号互不恢复或覆盖位置。"""
     store = ProgressStore(tmp_path / "progress.sqlite3")
     async with graphic_view(tmp_path, sample_document("alice"), store) as (app, pilot, _):
-        await pilot.press("L", "L")
+        await pilot.press("l", "l")
         await asyncio.wait_for(app.workers.wait_for_complete(), 15)
     alice = store.load("alice", "1")
     assert alice is not None and alice.anchor.text_offset > 0
@@ -134,7 +134,7 @@ async def test_progress_is_committed_before_neighbour_render_finishes(
             return child
 
         monkeypatch.setattr(asyncio, "create_subprocess_exec", slow_neighbour)
-        app.simulate_key("L")
+        app.simulate_key("l")
         await asyncio.wait_for(started.wait(), 1)
         assert screen.current_page == 1
         saved = ProgressStore(path).load("reader", "1")

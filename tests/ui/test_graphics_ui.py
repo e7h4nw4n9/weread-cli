@@ -46,7 +46,7 @@ async def test_graphics_pages_can_turn_and_close(tmp_path: Path) -> None:
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=15)
         assert screen.session.page_count == 2
         assert screen.picture.image is not None
-        await pilot.press("L")
+        await pilot.press("l")
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=10)
         assert screen.current_page == 1
         directory = screen.session.directory
@@ -120,7 +120,7 @@ async def test_font_and_spacing_keep_current_character(tmp_path: Path, monkeypat
         await app.push_screen(screen)
         await pilot.pause()
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=15)
-        await pilot.press("L", "L")
+        await pilot.press("l", "l")
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=15)
         assert screen.current_page == 2
         assert screen.session.page_map is not None
@@ -129,12 +129,12 @@ async def test_font_and_spacing_keep_current_character(tmp_path: Path, monkeypat
         # 单独等待缩小完成，避免后续放大取消了缩小任务而漏测。
         await pilot.press("minus")
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=15)
-        assert screen.rendered_settings == (18, 1.6)
+        assert screen.rendered_settings == (0.9, 1.6)
         assert screen.session.page_map is not None
         assert screen.session.page_map.locate(anchor) == screen.current_page
         await pilot.press("plus")
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=15)
-        assert screen.rendered_settings == (20, 1.6)
+        assert screen.rendered_settings == (1.0, 1.6)
         assert screen.session.page_map is not None
         assert screen.session.page_map.locate(anchor) == screen.current_page
         old_directory = screen.session.directory
@@ -144,8 +144,8 @@ async def test_font_and_spacing_keep_current_character(tmp_path: Path, monkeypat
                 for event in parser.feed(sequence) if isinstance(event, events.Key)]
         await pilot.press(*keys)
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=15)
-        assert screen.font_size == 24
-        assert screen.rendered_settings == (24, 1.6)
+        assert screen.font_scale == 1.2
+        assert screen.rendered_settings == (1.2, 1.6)
         assert screen.session.page_map is not None
         assert screen.session.page_map.locate(anchor) == screen.current_page
         assert not old_directory.exists()
@@ -160,12 +160,12 @@ async def test_font_and_spacing_keep_current_character(tmp_path: Path, monkeypat
         keys = [event.key for event in parser.feed("\x1b[1;2B") if isinstance(event, events.Key)]
         await pilot.press(*keys)
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=15)
-        assert screen.rendered_settings == (24, 1.6)
+        assert screen.rendered_settings == (1.2, 1.6)
         assert screen.session.page_map is not None
         assert screen.session.page_map.locate(anchor) == screen.current_page
         await pilot.press("shift+equals_sign")
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=15)
-        assert screen.rendered_settings == (26, 1.6)
+        assert screen.rendered_settings == (1.3, 1.6)
         previous = screen.session
         previous_page = screen.current_page
         spawn = asyncio.create_subprocess_exec
@@ -180,7 +180,7 @@ async def test_font_and_spacing_keep_current_character(tmp_path: Path, monkeypat
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=15)
         assert screen.session is previous
         assert screen.current_page == previous_page
-        assert screen.font_size == 26
+        assert screen.font_scale == 1.3
         assert screen.picture.image is not None
         assert screen.pending is None
         await pilot.press("escape")

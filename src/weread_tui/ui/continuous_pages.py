@@ -4,6 +4,9 @@ import asyncio
 from functools import partial
 from pathlib import Path
 
+from textual_image._terminal import get_cell_size
+from weread_tui.terminal.terminal import terminal_capabilities
+from weread_tui.rendering.terminal_image import prepare_sixel
 from textual import events
 from textual.app import ComposeResult
 from textual.containers import Vertical, VerticalScroll
@@ -106,6 +109,9 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
         mounted: list[AutoImage | SixelImage] = []
         for index in resident:
             path = paths.get(index, self.session.directory / f"page-{index}.png")
+            if Image is SixelImage and path.is_file():
+                cell = get_cell_size()
+                path = prepare_sixel(path, (self.content_size.width * cell.width, self.page_rows * cell.height), terminal_capabilities().background)
             if index not in self.images:
                 image = Image(path if path.is_file() else None, classes="book-page")
                 image.styles.height = self.page_rows

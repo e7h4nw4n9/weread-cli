@@ -23,9 +23,9 @@ async def test_page_uses_terminal_colors_and_keeps_images_unchanged(
     try:
         await session.paginate(prepare_document('<p style="color:red;background:yellow">中文甲乙</p><img src="red.png">'),
                                stylesheet="", images={"red.png": picture}, width=320, height=400,
-                               foreground=foreground, background=background)
+                               foreground=foreground)
         with Image.open(await session.page(0)) as page:
-            assert page.convert("RGB").getpixel((0, 0)) == paper
+            assert page.getchannel("A").getextrema()[0] == 0
             data = page.convert("RGB").tobytes()
             colors = set(zip(data[0::3], data[1::3], data[2::3]))
             assert ink in colors and (255, 0, 0) in colors
@@ -86,7 +86,7 @@ async def test_inline_svg_keeps_its_original_current_color(tmp_path: Path) -> No
     session = RenderSession(tmp_path)
     try:
         await session.paginate('<svg width="32" height="32" style="color:red"><rect width="32" height="32" fill="currentColor"/></svg>',
-                               stylesheet="", images={}, width=320, height=400, foreground="#c0caf5", background="#24283b")
+                               stylesheet="", images={}, width=320, height=400, foreground="#c0caf5")
         with Image.open(await session.page(0)) as page:
             assert page.convert("RGB").getpixel((50, 50)) == (255, 0, 0)
     finally:
@@ -131,5 +131,20 @@ async def test_native_cursor_rectangles_contain_the_actual_pdf_characters(tmp_pa
             finally:
                 text.close()
                 page.close()
+    finally:
+        await session.close()
+
+
+@pytest.mark.parametrize("cell_width", [8, 12, 20])
+@pytest.mark.parametrize("zoom", [1.0, 1.1])
+async def test_cjk_size_matches_terminal_grid(tmp_path: Path, cell_width: int, zoom: float) -> None:
+    """cell_width/zoom 确定字号，真实字素宽度应与终端列数对应。"""
+    session = RenderSession(tmp_path)
+    try:
+        await session.paginate(prepare_document('<p>甲乙丙丁</p>'), stylesheet="", images={},
+                               width=600, height=400, font_size=1.8 * cell_width * zoom)
+        assert session.page_map is not None
+        for cell in session.page_map.characters:
+            assert cell.width == pytest.approx(1.8 * cell_width * zoom, abs=0.01)
     finally:
         await session.close()

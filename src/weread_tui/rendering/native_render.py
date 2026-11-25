@@ -45,10 +45,10 @@ def paginate(job: dict[str, Any]) -> tuple[int, list[dict[str, Any]]]:
     fetcher = CachedResources(job["images"])
     font_size = job.get("font_size", 20)
     line_height = job.get("line_height", 1.6)
-    foreground, background = job["foreground"], job["background"]
+    foreground = job["foreground"]
     css = f"""
     @page {{ size: {width}px {height}px !important; margin: 24px 32px !important;
-             background: {background} !important; }}
+             background: transparent !important; }}
     body {{ font-family: 'Songti SC', serif !important; font-size: {font_size}px !important;
             line-height: {line_height} !important; }}
     html, body, *, *::before, *::after {{ color: {foreground} !important; background: transparent !important; }}

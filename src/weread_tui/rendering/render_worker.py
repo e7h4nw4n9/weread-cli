@@ -13,7 +13,7 @@ def rasterize(directory: Path, index: int) -> None:
 
     with pdfium.PdfDocument(directory / "chapter.pdf") as document:
         page = document[index]
-        bitmap = page.render(scale=4 / 3)
+        bitmap = page.render(scale=4 / 3, fill_color=(0, 0, 0, 0))
         image = bitmap.to_pil()
         try:
             path = directory / f"page-{index}.png"

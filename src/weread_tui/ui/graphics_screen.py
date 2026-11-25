@@ -65,9 +65,9 @@ class GraphicsScreen(Screen[Chapter | str | None]):
         self.resources: ImageResources | None = None
         self.stylesheet: str | None = None
         self.stylesheet_failed = False
-        self.font_size = 20
+        self.font_scale = 1.0
         self.line_height = 1.6
-        self.rendered_settings = (20, 1.6)
+        self.rendered_settings = (1.0, 1.6)
         self.pages = ContinuousPages()
         self._blank_picture = Image()
         self.visible_lines: list[VisibleLine] = []
@@ -161,7 +161,8 @@ class GraphicsScreen(Screen[Chapter | str | None]):
         if version != self.render_version or self.closing:
             return
         area = self.query_one("#graphics-page").content_size
-        font_size, line_height = self.font_size, self.line_height
+        font_scale, line_height = self.font_scale, self.line_height
+        font_size = self.font_size
         pending = RenderSession(self.provider.cache_root.parent / "render")
         self.pending = pending
         previous: RenderSession | None = None
@@ -182,7 +183,7 @@ class GraphicsScreen(Screen[Chapter | str | None]):
                 width=area.width * self.capabilities.cell_width,
                 height=area.height * self.capabilities.cell_height,
                 font_size=font_size, line_height=line_height,
-                foreground=self.capabilities.foreground, background=self.capabilities.background,
+                foreground=self.capabilities.foreground,
             )
             if version != self.render_version or self.closing:
                 return
@@ -210,7 +211,7 @@ class GraphicsScreen(Screen[Chapter | str | None]):
             self.reading_anchor = anchor if anchor is not None else pending.page_map.first_anchor(index)
             await self.pages.install(pending, area.height, self.capabilities.cell_height, version, row, paths)
             if version == self.render_version and not self.closing:
-                self.rendered_settings = font_size, line_height
+                self.rendered_settings = font_scale, line_height
                 self.query_one("#graphics-error", Static).display = False
                 self.update_status()
                 warning = bool(self.resources.missing) or self.stylesheet_failed
@@ -219,7 +220,7 @@ class GraphicsScreen(Screen[Chapter | str | None]):
         except (ContentError, ProviderError, RenderError, PositionError) as error:
             if version != self.render_version or self.closing:
                 return
-            self.font_size, self.line_height = self.rendered_settings
+            self.font_scale, self.line_height = self.rendered_settings
             report(self, "render", version, str(error), finished=True, level="error")
         finally:
             if previous is not None:
@@ -262,26 +263,31 @@ class GraphicsScreen(Screen[Chapter | str | None]):
             return
         self.start_render()
 
-    def action_font(self, offset: int) -> None:
-        """按 offset 调整字号，范围为 8 至 40 像素。"""
+    @property
+    def font_size(self) -> float:
+        """按终端网格及本机视觉验收确认的0.9校准系数计算像素字号。"""
+        return 1.8 * self.capabilities.cell_width * self.font_scale
+
+    def action_font(self, offset: float) -> None:
+        """按 offset 调整相对于终端网格的字号倍率。"""
         if self.session.page_map is None:
             self.notify("正在完成首次排版，请稍候。")
             return
-        target = min(40, max(8, self.font_size + offset))
-        if target == self.font_size:
-            self.notify("字号范围为 8–40，已达到边界。")
+        target = round(self.font_scale + offset, 1)
+        if target <= 0:
+            self.notify("字号倍率必须大于零。")
             return
-        self.font_size = target
+        self.font_scale = target
         self.reflow()
 
     def action_spacing(self, offset: float) -> None:
-        """按 offset 调整行高倍数，范围为 0.2 至 4.0。"""
+        """按 offset 调整正数行高倍数。"""
         if self.session.page_map is None:
             self.notify("正在完成首次排版，请稍候。")
             return
-        target = round(min(4.0, max(0.2, self.line_height + offset)), 1)
-        if target == self.line_height:
-            self.notify("行距范围为 0.2–4.0，已达到边界。")
+        target = round(self.line_height + offset, 1)
+        if target <= 0:
+            self.notify("行距必须大于零。")
             return
         self.line_height = target
         self.reflow()
@@ -327,7 +333,7 @@ class GraphicsScreen(Screen[Chapter | str | None]):
                     self.save_position()
                 self.pages.user_scroll_pending = False
                 self.pending_scroll_anchor = None
-            self.refresh_cursor()
+            self.pages.cursor.clear()
             if (self.pending_cursor_anchor is not None and self.cursor_anchor == self.pending_cursor_anchor
                     and self.pages.cursor.widget.display):
                 self.save_position()

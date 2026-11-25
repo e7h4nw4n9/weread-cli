@@ -46,7 +46,7 @@ async def test_resize_updates_real_page_and_keeps_character(
 ) -> None:
     """reading_view 提供正在阅读的界面，缩放后图像大小与新视口一致。"""
     app, pilot, screen = reading_view
-    await pilot.press("L")
+    await pilot.press("l")
     await asyncio.wait_for(app.workers.wait_for_complete(), 15)
     anchor = screen.reading_anchor
     assert anchor is not None
@@ -122,7 +122,7 @@ async def test_rapid_settings_only_launch_final_render(
         app.simulate_key(key)
     await pilot.pause()
     await asyncio.wait_for(app.workers.wait_for_complete(), 15)
-    assert screen.rendered_settings == (24, 1.6)
+    assert screen.rendered_settings == (1.2, 1.6)
     assert actions.count("paginate") == 1
     assert all(child.returncode == 0 for child in children)
     assert children[0].returncode == 0
@@ -154,11 +154,11 @@ async def test_native_crash_keeps_current_page_and_next_attempt_recovers(
     await asyncio.wait_for(app.workers.wait_for_complete(), 15)
     assert screen.session is previous
     assert screen.picture.image is not None
-    assert screen.rendered_settings == (20, 1.6)
+    assert screen.rendered_settings == (1.0, 1.6)
     assert not screen.rendering
     await pilot.press("plus")
     await asyncio.wait_for(app.workers.wait_for_complete(), 15)
-    assert screen.rendered_settings == (22, 1.6)
+    assert screen.rendered_settings == (1.1, 1.6)
     assert screen.session is not previous
     assert not previous.directory.exists()
     assert all(child.returncode is not None for child in children)
@@ -207,14 +207,14 @@ async def test_late_result_cannot_replace_new_settings(
         await asyncio.wait_for(latest_ready.wait(), 10)
         # 原生排版响应不代表可见页已挂载，等待实际界面完成再放行旧响应。
         async with asyncio.timeout(15):
-            while screen.rendered_settings != (24, 1.6):
+            while screen.rendered_settings != (1.2, 1.6):
                 await pilot.pause()
-        assert screen.rendered_settings == (24, 1.6)
+        assert screen.rendered_settings == (1.2, 1.6)
         latest = screen.session
         release_old.set()
         await asyncio.wait_for(app.workers.wait_for_complete(), 15)
-        assert screen.rendered_settings == (24, 1.6)
-        assert screen.font_size == 24
+        assert screen.rendered_settings == (1.2, 1.6)
+        assert screen.font_scale == 1.2
         assert screen.session is latest
         assert screen.pending is None
         assert list((screen.provider.cache_root.parent / "render").iterdir()) == [latest.directory]
@@ -275,18 +275,18 @@ async def test_late_neighbour_page_cannot_delete_current_image(
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", delay_first_output)
     try:
-        await pilot.press("L")
+        await pilot.press("l")
         await asyncio.wait_for(old_ready.wait(), 10)
         await pilot.press("plus")
 
         async def wait_for_reflow() -> None:
             """新排版使用独立会话，不等待旧邻页的延迟响应。"""
-            while screen.rendered_settings != (22, 1.6):
+            while screen.rendered_settings != (1.1, 1.6):
                 await asyncio.sleep(0.01)
 
         await asyncio.wait_for(wait_for_reflow(), 10)
         target = screen.current_page + 3
-        await pilot.press("L", "L", "L")
+        await pilot.press("l", "l", "l")
 
         async def wait_for_page() -> None:
             """等最新翻页完成，不等待仍被延迟的旧邻页任务。"""

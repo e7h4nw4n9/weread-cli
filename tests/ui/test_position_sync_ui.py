@@ -1,5 +1,7 @@
 """真实 Pilot、SQLite 和原生书页下的停稳同步与有界离书。"""
 
+import base64
+from hashlib import md5
 import asyncio
 from contextlib import asynccontextmanager
 from collections.abc import AsyncIterator
@@ -29,6 +31,28 @@ class CloudServer:
     def __init__(self) -> None:
         """初始化独立正文样本、早于本地阅读的云端位置和故障开关。"""
         self.fixture = json.loads((Path(__file__).parents[1] / "fixtures/chapter.json").read_text())
+        # 多页真实协议样本：翻页后才产生需要同步的新阅读位置。
+        source = self.fixture["source"].replace("</body>", "<p>" + "阅读同步样本。" * 800 + "</p></body>")
+        characters = list(base64.b64encode(source.encode()).decode().rstrip("="))
+        length = len(characters)
+        tail_size = min(4, (length + 9) // 10)
+        digits = "".join(str(int(f"{ord(character):b}", 4)) for character in reversed(characters[-tail_size:]))
+        modulus = length - tail_size - 2
+        width = len(str(modulus))
+        positions = []
+        for start in range(0, len(digits) - width, width):
+            positions.extend([int(digits[start:start + width]) % modulus,
+                              int(digits[start + 1:start + width + 1]) % modulus])
+            if len(positions) == 10:
+                break
+        for index in range(0, len(positions), 2):
+            left, right = positions[index:index + 2]
+            for offset in (0, 1):
+                characters[left + offset], characters[right + offset] = characters[right + offset], characters[left + offset]
+        payload = "!" + "".join(characters)
+        fragments = [payload[:len(payload)//3], payload[len(payload)//3:2*len(payload)//3], payload[2*len(payload)//3:]]
+        self.fixture["source"] = source
+        self.fixture["parts"] = [md5(part.encode()).hexdigest() + part for part in fragments]
         self.cloud = {"chapterUid": 2, "chapterOffset": self.fixture["source"].index("你好"),
                       "updateTime": time() - 100, "progress": 17}
         self.writes: list[dict[str, str | int]] = []
