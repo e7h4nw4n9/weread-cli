@@ -100,7 +100,7 @@ async def test_lock_wait_uses_three_second_total_budget_and_retains_time(
         assert reader.closing
 
 
-@pytest.mark.parametrize("phase,status", [("prepare", "local"), ("post", "unknown"), ("readback", "accepted")])
+@pytest.mark.parametrize("phase,status", [("prepare", "local"), ("post", "unknown"), ("readback", "accepted"), ("reject", "local")])
 async def test_http_phases_share_deadline_without_replaying_time(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str, status: str,
 ) -> None:
@@ -133,6 +133,8 @@ async def test_http_phases_share_deadline_without_replaying_time(
         assert path == "/web/book/read"
         assert json.loads(request.content)["rt"] == 60
         writes += 1
+        if phase == "reject":
+            return httpx.Response(200, json={"succ": 0})
         if phase == "post":
             await asyncio.Future[None]()
         cloud.update(chapterOffset=3, updateTime=time())
@@ -150,12 +152,25 @@ async def test_http_phases_share_deadline_without_replaying_time(
     reader.time_anchor = json.dumps(asdict(anchor))
     reader.reading_clock.total = 60
     interval_id = reader.time_interval
+    from textual.message import Message
+    from weread_tui.ui.sync_notice import SyncNotice
+    notices: list[SyncNotice] = []
+    def capture(message: Message) -> None:
+        """记录正式消息边界，结算失败不能在切换期间静默丢弃。"""
+        if isinstance(message, SyncNotice):
+            notices.append(message)
     app: App[None] = App()
-    async with app.run_test() as pilot:
+    async with app.run_test(message_hook=capture) as pilot:
         await app.push_screen(reader)
         started = monotonic()
         await reader.close_reader()
-        assert 2.8 <= monotonic() - started < 3.8
+        elapsed = monotonic() - started
+        if phase == "reject":
+            assert elapsed < 2
+            await pilot.pause()
+            assert any(notice.level != "information" for notice in notices)
+        else:
+            assert 2.8 <= elapsed < 3.8
         assert reader.sync_task is None and not reader.syncing
         assert next(item for item in store.time_intervals("reader", "1")
                     if item.interval_id == interval_id).status == status

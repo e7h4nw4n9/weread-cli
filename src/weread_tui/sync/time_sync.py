@@ -5,6 +5,7 @@ from collections.abc import Callable
 
 import httpx
 
+from weread_tui.core.diagnostics import failure
 from weread_tui.core.positions import PositionError
 from weread_tui.sync.position_sync import PositionSync
 from weread_tui.weread.chapter_protocol import ContentError
@@ -30,15 +31,18 @@ async def settle_online(sync: PositionSync, interval_id: str, current: Callable[
             sync.status = "时长未上传：当前区间已本地保留"
             async with asyncio.timeout(8):
                 await sync._sync(manual=False, interval=interval, current=current)
-    except AuthenticationExpired:
+    except AuthenticationExpired as error:
+        failure("sync.reading_time.authentication", error)
         sync.key_expired = True
         sync.notice_level = "error"
         sync.status = "时长上传失败：官方 API Key 已失效；本地记录保留"
-    except WebSessionExpired:
+    except WebSessionExpired as error:
+        failure("sync.reading_time.session", error)
         sync.authentication_expired = True
         sync.notice_level = "error"
         sync.status = "时长上传失败：登录已失效；本地记录保留"
-    except (TimeoutError, httpx.HTTPError, ProviderError, ContentError, PositionError, ValueError):
+    except (TimeoutError, httpx.HTTPError, ProviderError, ContentError, PositionError, ValueError) as error:
+        failure("sync.reading_time", error)
         sync.notice_level = "warning"
         sync.status = "时长上传失败：本地记录保留"
     finally:

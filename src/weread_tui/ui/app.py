@@ -296,6 +296,10 @@ class WereadApp(App[None]):
             await self.push_screen(reader)
         except (ProviderError, ContentError) as error:
             self.notify(str(error), severity="error")
+        except sqlite3.Error as error:
+            from weread_tui.core.diagnostics import failure
+            failure("reading.resume.storage", error)
+            self.notify("本地阅读记录暂不可用，请稍后重试恢复。", severity="error")
 
     def on_reading_ready(self, event: ReadingReady) -> None:
         """实际显示恢复后的书页后结束本次恢复过程。"""

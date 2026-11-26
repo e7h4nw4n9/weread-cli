@@ -293,6 +293,9 @@ class ReaderScreen(Screen[None]):
                                     lambda: version == self.load_version and not self.closing)
             if self.closing or self.transitioning:
                 self.sync.remote = None
+                if self.sync.notice_level != "information":
+                    self.app.post_message(SyncNotice(self.book.account_id, self.book.book_id,
+                                                    self.sync.status, self.sync.notice_level, False))
                 return
             if manual or self.manual_notice_requested:
                 report(self, "sync", self.sync_notice_version, self.sync.status, finished=True, level=self.sync.notice_level)
