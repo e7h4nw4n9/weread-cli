@@ -84,6 +84,15 @@ class RenderSession:
             try:
                 with phase("render.worker"):
                     output, _ = await process.communicate(json.dumps({"directory": str(self.directory), **job}).encode())
+                # worker 的受控异常会返回错误 JSON 并以非零状态退出。
+                try:
+                    envelope = json.loads(output) if output else None
+                except ValueError:
+                    envelope = None
+                if isinstance(envelope, dict) and "error" in envelope:
+                    error = RenderError("图形排版失败，请检查本地诊断日志后重试。")
+                    failure("render.worker_error", error, returncode=process.returncode)
+                    raise error
                 if process.returncode:
                     error = RenderError("图形渲染进程异常退出，请重新打开章节。")
                     failure("render.signal" if process.returncode < 0 else "render.exit", error,
@@ -97,10 +106,6 @@ class RenderSession:
                     result = json.loads(output)
                     if not isinstance(result, dict):
                         raise ValueError("result")
-                    if "error" in result:
-                        error = RenderError("图形排版失败，请检查本地诊断日志后重试。")
-                        failure("render.worker_error", error)
-                        raise error
                     if job["action"] == "paginate":
                         if type(result.get("page_count")) is not int or result["page_count"] < 1:
                             raise ValueError("page_count")

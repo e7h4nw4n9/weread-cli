@@ -12,6 +12,7 @@ from weread_tui.rendering import graphics_render
 @pytest.mark.parametrize(("output", "code", "stage"), [
     (b"", 0, "render.empty"), (b"[]", 0, "render.result"),
     (b"not-json", 0, "render.result"), (b'{"error":"secret"}', 0, "render.worker_error"),
+    (b'{"error":"secret"}', 1, "render.worker_error"),
     (b"", 1, "render.exit"), (b"", -9, "render.signal"),
     (b'{"page_count": "bad", "spans": []}', 0, "render.result"),
 ])

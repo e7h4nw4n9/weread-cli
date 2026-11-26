@@ -129,6 +129,8 @@ class ReaderScreen(Screen[None]):
             self.app.push_screen(self.graphic_screen, self.graphics_closed)
         except (ContentError, ProviderError, PositionError) as error:
             if version == self.load_version and not self.closing:
+                from weread_tui.core.diagnostics import failure
+                failure("chapter.load", error)
                 if isinstance(error, WebSessionExpired):
                     self.session_expired()
                 report(self, "chapter", version, str(error), finished=True, level="error")
