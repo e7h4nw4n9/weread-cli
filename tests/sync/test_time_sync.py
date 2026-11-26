@@ -89,6 +89,8 @@ async def test_current_interval_single_http_attempt(tmp_path: Path, outcome: str
     if writes:
         assert records[0].seconds == 60
         assert records[1].status == "local"
+    if outcome == "readback_failure":
+        assert "已接收" in sync.status and "上传失败" not in sync.status
     if outcome == "late":
         pending = store.pending_position("reader", "1")
         assert pending is not None and pending.offset == 0
