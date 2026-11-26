@@ -38,6 +38,7 @@ from weread_tui.reading.reading_resume import load_resume
 from weread_tui.terminal.terminal import terminal_capabilities
 from weread_tui.storage.progress import ProgressStore
 from weread_tui.sync.position_sync import PositionSync
+from weread_tui.sync.time_sync import settle_online
 from weread_tui.weread.web_reader import WebSessionExpired
 
 
@@ -245,7 +246,7 @@ class ReaderScreen(Screen[None]):
                 return
             self.run_worker(self.synchronize(manual=manual), group="sync")
 
-    async def synchronize(self, *, manual: bool = False) -> None:
+    async def synchronize(self, *, manual: bool = False, time_interval: str | None = None) -> None:
         """同步状态传回图形页，manual 允许明确重试；较新云端沿用既有恢复流程。"""
         if self.sync is None or self.syncing:
             return
@@ -256,7 +257,11 @@ class ReaderScreen(Screen[None]):
             report(self, "sync", self.sync_notice_version, "正在同步…")
         started = self.progress.pending_position(self.book.account_id, self.book.book_id) if self.progress else None
         try:
-            await self.sync.sync(manual=manual)
+            if time_interval is None:
+                await self.sync.sync(manual=manual)
+            else:
+                await settle_online(self.sync, time_interval,
+                                    lambda: version == self.load_version and not self.closing)
             if self.closing:
                 self.sync.remote = None
                 return
@@ -365,6 +370,9 @@ class ReaderScreen(Screen[None]):
         self.reading_clock.advance()
         if self.reading_clock.last - self.time_saved_at >= 5:
             self.flush_reading_time()
+        if (self.reading_clock.total - self.time_baseline >= 60 and self.sync is not None
+                and not self.syncing and not self.closing):
+            self.run_worker(self.settle_current_time(), group="time-sync")
         if self.graphic_screen is not None and self.graphic_screen.is_attached and not self.graphic_screen.closing:
             self.graphic_screen.update_status()
 
@@ -385,3 +393,10 @@ class ReaderScreen(Screen[None]):
         self.time_baseline = self.reading_clock.total
         self.time_anchor = ""
         return previous
+
+    async def settle_current_time(self) -> None:
+        """轮换并单次结算当前在线区间；供定时上传和生命周期统一预算调用。"""
+        if self.sync is None or self.syncing:
+            return
+        interval_id = self.close_time_interval(local_only=False)
+        await self.synchronize(time_interval=interval_id)
