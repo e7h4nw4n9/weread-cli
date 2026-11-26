@@ -12,6 +12,7 @@ from urllib.parse import urlencode
 import httpx
 
 from weread_tui.account.credentials import Credentials
+from weread_tui.account.web_session import cookie_record
 
 
 
@@ -73,6 +74,8 @@ class LoginAttempt:
                 vid=str(data["webLoginVid"]), skey=str(data["accessToken"]),
                 user_agent=self.client.headers.get("User-Agent", ""),
                 refresh_token=str(data.get("refreshToken", "")),
+                cookies=[cookie_record(cookie) for cookie in self.client.cookies.jar
+                         if cookie.name in {"wr_vid", "wr_skey", "wr_rt", "wr_ql"}],
             ))
         code = data.get("logicCode", "")
         if code in ("NEED_OTP", "OTP_NOT_MATCH"):

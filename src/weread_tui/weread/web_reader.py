@@ -17,7 +17,12 @@ from weread_tui.weread.chapter_protocol import verify_fragment
 
 
 class WebSessionExpired(ContentError):
-    """服务端明确拒绝网页会话，需要重新扫码。"""
+    """认证被拒绝，由账号会话协调器判断续期或重新扫码。"""
+
+    def __init__(self, message: str, *, code: int | None = None, target: str = "") -> None:
+        """code/target 仅供续期协调，不携带响应正文或凭据。"""
+        super().__init__(message)
+        self.code, self.target = code, target
 
 
 class ChapterUnavailable(ContentError):
@@ -27,17 +32,17 @@ class ChapterUnavailable(ContentError):
 def check_response(response: httpx.Response) -> None:
     """区分 response 的登录失效和访问拒绝，其他 HTTP 错误由上层显示。"""
     if response.status_code == 401:
-        raise WebSessionExpired("网页会话已失效，请重新扫码登录。")
+        raise WebSessionExpired("网页会话已失效，请重新扫码登录。", code=401, target=response.request.url.path)
     if response.status_code == 403:
         raise ContentError("该章节被拒绝访问，请在官方网页端确认阅读权限。")
     response.raise_for_status()
 
 
-def check_service_error(data: dict[str, Any]) -> None:
+def check_service_error(data: dict[str, Any], *, target: str = "") -> None:
     """识别正文端点在 HTTP 成功响应 data 中返回的错误。"""
     code = data.get("errCode", data.get("errcode", 0))
     if code in (-2010, -2012):
-        raise WebSessionExpired("网页会话已失效，请重新扫码登录。")
+        raise WebSessionExpired("网页会话已失效，请重新扫码登录。", code=code, target=target)
     if code:
         raise ContentError(f"正文服务拒绝请求（{code}），请检查官方网页端的访问权限。")
 
@@ -78,7 +83,7 @@ async def chapter_part(client: httpx.AsyncClient, endpoint: str, book_id: str, c
     text = response.text
     if text.lstrip().startswith("{"):
         data: dict[str, Any] = response.json()
-        check_service_error(data)
+        check_service_error(data, target=f"/web/book/chapter/{endpoint}")
         return data
     return verify_fragment(text)
 

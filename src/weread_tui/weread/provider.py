@@ -4,16 +4,22 @@ from dataclasses import asdict, replace
 from hashlib import sha256
 from math import isfinite
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
+from collections.abc import Awaitable, Callable
 
 import httpx
+import json
+import logging
 
 from weread_tui.weread.constants import GATEWAY
 from weread_tui.weread.constants import SKILL_VERSION
 from weread_tui.weread.client import create_web_client
 from weread_tui.weread.chapter_protocol import ContentError
 from weread_tui.account.credentials import Credentials
-from weread_tui.weread.web_reader import ChapterUnavailable
+from weread_tui.weread.web_reader import ChapterUnavailable, WebSessionExpired
+from weread_tui.weread.write_client import renew_session
+from weread_tui.core.diagnostics import failure
+from weread_tui.reading.document import parse_content, ImageReference
 from weread_tui.weread.web_reader import fetch_chapter
 from weread_tui.weread.web_reader import fetch_stylesheet
 from weread_tui.core.models import Book as Book
@@ -24,6 +30,8 @@ from weread_tui.weread.resources import load_images
 from weread_tui.sync.models import CloudProgress
 from weread_tui.storage.read_cache import ReadCache
 
+
+ReadValue = TypeVar("ReadValue")
 
 def reading_timestamp(value: object) -> float:
     """value 只接受有效的实际阅读 Unix 时间；缺失或异常时不猜测替代时间。"""
@@ -59,6 +67,56 @@ class WereadProvider:
         self.upgrade_available = False
         self.read_cache = ReadCache(self.cache_root.parent / "reading", self.account_id) if cache_reads else None
         self.using_cache = False
+
+    async def _read_web(self, operation: Callable[[httpx.AsyncClient], Awaitable[ReadValue]], target_path: str) -> ReadValue:
+        """只读 operation 认证失败后至多续期并重读一次，写操作不使用此入口。"""
+        session = self.credentials.session
+        generation = session.generation
+        try:
+            async with create_web_client(self.credentials, self.transport) as client:
+                return await operation(client)
+        except WebSessionExpired as error:
+            target_path = error.target or target_path
+            logging.getLogger("weread_tui").warning(json.dumps({"stage": "web_session.authentication", "code": error.code, "generation": session.generation}))
+        if not session.active:
+            raise ChapterUnavailable("账号会话已变化，请重新打开书籍。")
+        try:
+            async with session.lock:
+                if generation == session.generation:
+                    async with create_web_client(self.credentials, self.transport) as client:
+                        try:
+                            result = await renew_session(client, target_path)
+                            renewed = result.get("succ") == 1 and not result.get("errCode", result.get("errcode", 0))
+                        except httpx.HTTPStatusError as error:
+                            if error.response.status_code != 401:
+                                raise
+                            renewed = False
+                        if renewed and generation == session.generation:
+                            session.generation += 1
+                        logging.getLogger("weread_tui").debug(json.dumps({"stage": "web_session.renewal", "confirmed": renewed, "generation": session.generation}))
+                else:
+                    renewed = True
+            if renewed:
+                try:
+                    async with create_web_client(self.credentials, self.transport) as client:
+                        return await operation(client)
+                except WebSessionExpired:
+                    pass
+            # 独立核验网页登录，资源端拒绝不直接等同整个账号会话失效。
+            async with create_web_client(self.credentials, self.transport) as client:
+                response = await client.get("/api/skills/apikeyGet", params={"only_show": "1"})
+                if response.status_code == 401:
+                    raise WebSessionExpired("网页会话已失效，请重新扫码登录。")
+                response.raise_for_status()
+                data = response.json()
+                if data.get("errCode", data.get("errcode", 0)) in (-2010, -2012):
+                    raise WebSessionExpired("网页会话已失效，请重新扫码登录。")
+            raise ChapterUnavailable("网页登录未确认失效，但当前阅读资源仍不可用，请稍后重试。")
+        except (WebSessionExpired, ChapterUnavailable):
+            raise
+        except (httpx.HTTPError, ValueError) as error:
+            failure("web_session.renewal", error)
+            raise ChapterUnavailable("网页续期暂不可用，登录凭据已保留，请稍后重试。") from None
 
     async def _request(self, api_name: str, **parameters: str) -> dict[str, Any]:
         """调用 api_name，只读业务 parameters 与版本字段保持平铺。"""
@@ -147,8 +205,8 @@ class WereadProvider:
             raise ContentError("缺少网页会话，请先扫码登录。")
         key = ("chapter", book.book_id, chapter.uid)
         try:
-            async with create_web_client(self.credentials, self.transport) as client:
-                source, format_name = await fetch_chapter(client, book.book_id, chapter.uid)
+            source, format_name = await self._read_web(
+                lambda client: fetch_chapter(client, book.book_id, chapter.uid), "/web/reader/")
         except ChapterUnavailable:
             cached = self.read_cache.load(key) if self.read_cache else None
             if cached is None:
@@ -184,8 +242,12 @@ class WereadProvider:
         """获取 document 的图片，按当前账号及内容版本复用缓存。"""
         if document.book.account_id != self.account_id:
             raise ProviderError("账号已变化，请重新打开书架。")
-        async with create_web_client(self.credentials, self.transport) as client:
-            return await load_images(client, document, self.cache_root, self.transport)
+        try:
+            return await self._read_web(lambda client: load_images(client, document, self.cache_root, self.transport),
+                                        "/web/book/chapterInfos")
+        except ChapterUnavailable as error:
+            references = list(dict.fromkeys(block.src for block in parse_content(document) if isinstance(block, ImageReference)))
+            return ImageResources(missing=references, warning=str(error))
 
     async def get_stylesheet(self, document: ChapterDocument) -> str:
         """获取 document 的原书排版样式，TXT 不请求 EPUB 样式。"""
@@ -195,8 +257,8 @@ class WereadProvider:
             return ""
         key = ("stylesheet", document.book.book_id, document.chapter.uid, document.revision)
         try:
-            async with create_web_client(self.credentials, self.transport) as client:
-                stylesheet = await fetch_stylesheet(client, document.book.book_id, document.chapter.uid)
+            stylesheet = await self._read_web(
+                lambda client: fetch_stylesheet(client, document.book.book_id, document.chapter.uid), "/web/book/chapter/e_2")
         except ChapterUnavailable:
             cached = self.read_cache.load(key) if self.read_cache else None
             if cached is None:

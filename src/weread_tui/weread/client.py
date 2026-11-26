@@ -2,6 +2,7 @@
 
 from weread_tui.account.browser_identity import FALLBACK_USER_AGENT
 from urllib.parse import quote
+from http.cookiejar import Cookie
 import httpx
 from weread_tui.account.credentials import Credentials
 from weread_tui.weread.constants import SKILLS_PAGE, WEB_ORIGIN, USER_AGENT
@@ -18,8 +19,19 @@ def create_web_client(credentials: Credentials | None = None, transport: httpx.A
             "wr_rt": quote(credentials.refresh_token, safe=""), "wr_ql": "0",
         }.items():
             cookies.set(name, value, domain=".weread.qq.com")
-    return httpx.AsyncClient(
+    if credentials is not None:
+        for name in {str(item["name"]) for item in credentials.session.cookies}:
+            cookies.delete(name)
+        for item in credentials.session.cookies:
+            cookies.jar.set_cookie(Cookie(0, str(item["name"]), str(item["value"]), None, False,
+                str(item["domain"]), bool(item["domain_specified"]), str(item["domain"]).startswith("."),
+                str(item["path"]), True, bool(item["secure"]), item["expires"], item["expires"] is None, None, None, {}))
+        current = next((item["value"] for item in credentials.session.cookies if item["name"] == "wr_skey"), credentials.skey)
+        headers["X-Skey"] = str(current)
+    client = httpx.AsyncClient(
         base_url=WEB_ORIGIN, headers=headers, cookies=cookies, timeout=15,
         follow_redirects=True, transport=transport,
+        event_hooks={"response": [credentials.session.capture], "request": [credentials.session.prepare]} if credentials is not None else None,
     )
 
+    return client

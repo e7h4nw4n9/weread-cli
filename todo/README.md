@@ -4,6 +4,8 @@
 
 ## 本轮优先执行
 
+- [网页会话续期与图片重登修复：待本机验收](current/web-session-recovery.md)
+
 - [基础阅读稳定性与时长同步：七张票据](current/reading-stability.md)
 
 原07当前在线部分由新05–07承接，O01由新02承接；其他旧待办保持暂缓，本轮以新索引为准。

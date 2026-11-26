@@ -49,7 +49,17 @@ class AccountService:
     async def restore(self) -> None:
         """读取已保存的凭据并分别验证当前有效性。"""
         self.credentials = await asyncio.to_thread(self.store.load)
+        self.bind_session()
         self.web_status, self.key_status = await self.validate(self.credentials)
+
+    def bind_session(self) -> None:
+        """会话 Cookie 更新后仅持久化仍属于当前账号的状态。"""
+        credentials = self.credentials
+        async def save() -> None:
+            """旧账号响应不得覆盖新的登录凭据。"""
+            if self.credentials is credentials and credentials.session.active:
+                await asyncio.to_thread(self.store.save, credentials)
+        credentials.session.save = save
 
     async def validate(self, credentials: Credentials) -> tuple[str, str]:
         """分别验证 credentials，返回两项状态而不提前修改当前账号。"""
@@ -88,8 +98,11 @@ class AccountService:
         except (httpx.HTTPError, ValueError):
             pass
         web_status, key_status = await self.validate(credentials)
+        self.credentials.session.active = False
+        self.credentials.session.save = None
         await asyncio.to_thread(self.store.save, credentials)
         self.credentials = credentials
+        self.bind_session()
         self.web_status, self.key_status = web_status, key_status
 
     async def set_api_key(self, api_key: str) -> None:

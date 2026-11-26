@@ -40,8 +40,12 @@ class RecoveryServer(CloudServer):
                 return httpx.Response(200, json={})
             self.expired = self.repeat
             return httpx.Response(200, json={'webLoginVid': self.account, 'accessToken': 'fresh-session'})
+        if path.endswith('renew'):
+            return httpx.Response(200, json={'errCode': -2012}) if self.expired else httpx.Response(200, json={})
         if path.endswith('apikeyGet'):
-            return httpx.Response(503) if self.account == 'reader' else httpx.Response(200, json={'apikey': 'other-key'})
+            if self.expired:
+                return httpx.Response(200, json={'errCode': -2012})
+            return httpx.Response(200, json={'validKey': True, 'apikey': 'key' if self.account == 'reader' else 'other-key'})
         if self.expired and ((path.endswith('/e_2') and self.fault == 'stylesheet') or (path.endswith('/e_0') and self.fault == 'body')):
             return httpx.Response(200, json={'errCode': -2012})
         return await super().respond(request)
@@ -107,3 +111,40 @@ async def test_first_load_expiry_restores_original_target(tmp_path: Path, monkey
         assert app.screen.resources is not None and not app.screen.resources.missing
         assert app.account.credentials.skey == 'fresh-session'
         assert not server.writes
+
+
+async def test_normal_sync_cookie_rotation_does_not_reopen_qr(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """正常同步轮换认证后，再取未缓存图片继续使用新Cookie，不依赖再次续期。"""
+    class RotatingServer(RecoveryServer):
+        """只在 HTTP 边界模拟正常 Set-Cookie 轮换。"""
+        renewals = 0
+        rotated = False
+        async def respond(self, request: httpx.Request) -> httpx.Response:
+            """核对后续图片请求确实携带新认证，而非依赖重新扫码。"""
+            if request.url.path == '/web/login/renewal':
+                self.renewals += 1
+                self.rotated = True
+                return httpx.Response(200, json={'succ': 1}, headers={'Set-Cookie': 'wr_skey=rotated; Domain=.weread.qq.com; Path=/; Secure'})
+            if request.url.path == '/web/book/chapterInfos' and self.rotated:
+                assert 'wr_skey=rotated' in request.headers.get('cookie', '')
+                assert request.headers['X-Skey'] == 'rotated'
+            return await super().respond(request)
+    server = RotatingServer()
+    async with sync_app(tmp_path, monkeypatch, server) as (app, pilot, store):
+        screen = await open_page(app, pilot)
+        await pilot.press('l', 's')
+        async with asyncio.timeout(15):
+            while not server.writes or any(getattr(node, 'syncing', False) for node in app.screen_stack):
+                await pilot.pause(.02)
+        assert screen.resources is not None
+        for path in screen.resources.paths.values():
+            path.unlink()
+        screen.resources = None
+        screen.start_render()
+        async with asyncio.timeout(15):
+            while screen.rendering:
+                await pilot.pause(.02)
+        assert server.scans == 0 and server.renewals == 1
+        assert screen.resources is not None and not screen.resources.missing
+        saved = app.account.store.load().session.cookies
+        assert any(cookie['name'] == 'wr_skey' and cookie['value'] == 'rotated' for cookie in saved)

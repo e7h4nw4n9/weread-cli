@@ -1,0 +1,120 @@
+"""当前账号的认证 Cookie 状态与单次续期协调。"""
+
+import asyncio
+import logging
+from http.cookiejar import Cookie
+from http.cookies import SimpleCookie
+from email.utils import parsedate_to_datetime
+from time import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx
+
+
+logger = logging.getLogger(__name__)
+
+
+def cookie_record(cookie: Cookie) -> dict[str, Any]:
+    """提取Cookie的实际作用域与有效期，令牌值仅用于Keychain和请求。"""
+    return {"name": cookie.name, "value": cookie.value, "domain": cookie.domain,
+            "path": cookie.path, "expires": cookie.expires, "secure": cookie.secure,
+            "domain_specified": cookie.domain_specified}
+
+
+def cookie_identity(cookie: dict[str, Any]) -> tuple[str, str, str]:
+    """按名称、规范域及路径标识Cookie，保留服务器实际作用域。"""
+    return cookie["name"], cookie["domain"].lstrip("."), cookie["path"]
+
+
+@dataclass
+class WebSessionState:
+    """持有实际响应的 Cookie 元数据；保存回调仅属于当前登录账号。"""
+
+    cookies: list[dict[str, Any]] = field(default_factory=list, repr=False)
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+    save: Callable[[], Awaitable[None]] | None = field(default=None, repr=False)
+    generation: int = 0
+    account_id: str = ""
+    active: bool = True
+
+    async def prepare(self, request: httpx.Request) -> None:
+        """发送前使用共享状态，避免存活客户端继续发送旧认证。"""
+        request.extensions["weread_generation"] = self.generation
+        if request.url.host != "weread.qq.com":
+            request.headers.pop("X-Skey", None)
+            request.headers.pop("X-Vid", None)
+            return
+        if not self.cookies:
+            return
+        jar = httpx.Cookies()
+        # CookieJar 根据实际域、路径及安全标志挑选 Cookie。
+        for item in self.cookies:
+            jar.jar.set_cookie(Cookie(
+                0, item["name"], item["value"], None, False,
+                item["domain"], item["domain_specified"], item["domain"].startswith("."),
+                item["path"], True, item["secure"], item["expires"],
+                item["expires"] is None, None, None, {},
+            ))
+        names = {item["name"] for item in self.cookies}
+        existing = request.headers.get("cookie", "")
+        retained = [part for part in existing.split("; ") if part and part.split("=", 1)[0] not in names]
+        request.headers.pop("cookie", None)
+        jar.set_cookie_header(request)
+        current = request.headers.get("cookie", "")
+        request.headers["cookie"] = "; ".join(retained + ([current] if current else []))
+        selected = dict(part.split("=", 1) for part in current.split("; ") if "=" in part)
+        if "wr_skey" in names:
+            request.headers.pop("X-Skey", None)
+            if "wr_skey" in selected:
+                request.headers["X-Skey"] = selected["wr_skey"]
+
+    async def capture(self, response: httpx.Response) -> None:
+        """只合并微信读书认证响应 Cookie，不保存响应正文或完整请求。"""
+        if (not self.active or response.request.url.host != "weread.qq.com"
+                or response.request.extensions.get("weread_generation", self.generation) != self.generation):
+            return
+        response_vids = {cookie.value for cookie in response.cookies.jar if cookie.name == "wr_vid" and cookie.value}
+        if self.account_id and any(vid != self.account_id for vid in response_vids):
+            raise httpx.RequestError("网页响应账号不匹配，已停止本次读取。", request=response.request)
+        incoming = [cookie_record(cookie) for cookie in response.cookies.jar]
+        # CookieJar 不返回删除指令；保留过期墓碑，阻止旧凭据在重启后复活。
+        for header in response.headers.get_list("set-cookie"):
+            parsed: SimpleCookie = SimpleCookie()
+            parsed.load(header)
+            for name, morsel in parsed.items():
+                if name not in {"wr_vid", "wr_skey", "wr_rt", "wr_ql"}:
+                    continue
+                try:
+                    expires = parsedate_to_datetime(morsel["expires"]).timestamp() if morsel["expires"] else None
+                except (ValueError, TypeError):
+                    expires = None
+                try:
+                    age = int(morsel["max-age"]) if morsel["max-age"] else None
+                except ValueError:
+                    age = None
+                # RFC6265：有效Max-Age优先于Expires，无效Max-Age忽略。
+                deleted = age <= 0 if age is not None else expires is not None and expires <= time()
+                if deleted:
+                    request_path = response.request.url.raw_path.split(b"?", 1)[0].decode("ascii")
+                    default_path = request_path.rpartition("/")[0] or "/"
+                    path = morsel["path"] if morsel["path"].startswith("/") else default_path
+                    incoming.append({"name": name, "value": "", "domain": morsel["domain"] or response.request.url.host,
+                                     "path": path, "expires": 0,
+                                     "secure": bool(morsel["secure"]), "domain_specified": bool(morsel["domain"])})
+        changed = False
+        for item in incoming:
+            if item["name"] not in {"wr_vid", "wr_skey", "wr_rt", "wr_ql"}:
+                continue
+            identity = cookie_identity(item)
+            previous = next((existing for existing in self.cookies if cookie_identity(existing) == identity), None)
+            if previous != item:
+                self.cookies[:] = [existing for existing in self.cookies if cookie_identity(existing) != identity]
+                self.cookies.append(item)
+                changed = True
+        if changed:
+            self.generation += 1
+            logger.debug("网页会话 Cookie 更新 generation=%s", self.generation)
+            if self.save is not None:
+                await self.save()
