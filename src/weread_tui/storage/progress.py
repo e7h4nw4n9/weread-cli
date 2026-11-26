@@ -8,6 +8,8 @@ import sqlite3
 import time
 from uuid import uuid4
 
+from weread_tui.storage import reading_time
+from weread_tui.storage.reading_time import TimeInterval
 from weread_tui.sync.models import PendingPosition
 from weread_tui.storage.sync_records import get_record
 from weread_tui.storage.sync_records import put_record
@@ -27,6 +29,7 @@ class ProgressStore:
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as database:
+            reading_time.initialize(database)
             database.execute("""
                 CREATE TABLE IF NOT EXISTS reading_progress (
                     account_id TEXT NOT NULL, book_id TEXT NOT NULL, chapter_uid TEXT NOT NULL,
@@ -155,3 +158,24 @@ class ProgressStore:
         with self._connect() as database:
             rows = database.execute("SELECT book_id FROM position_sync WHERE account_id=? AND kind='pending'", (account,)).fetchall()
         return [str(row[0]) for row in rows]
+
+    def time_checkpoint(self, session_id: str, interval: TimeInterval) -> None:
+        """保存 session_id 本次 interval 的绝对秒数及位置；重复调用不会累计两次。"""
+        with self._connect() as database:
+            reading_time.checkpoint(database, session_id, interval)
+
+    def time_intervals(self, account: str, book: str) -> list[TimeInterval]:
+        """读取 account/book 的全部本地时长区间。"""
+        with self._connect() as database:
+            return reading_time.intervals(database, account, book)
+
+    def recover_reading_time(self, account: str, book: str, session_id: str) -> None:
+        """将 account/book 旧会话的未发送区间改为本地保留，绝不累计停机时间。"""
+        with self._connect() as database:
+            database.execute("UPDATE reading_time SET status='local' WHERE account_id=? AND book_id=? AND session_id<>? AND status='current'",
+                             (account, book, session_id))
+
+    def set_time_status(self, interval_id: str, status: str) -> None:
+        """按 interval_id 更新同步状态，未知回执可标记 unknown 而不重复发送。"""
+        with self._connect() as database:
+            database.execute("UPDATE reading_time SET status=? WHERE interval_id=?", (status, interval_id))

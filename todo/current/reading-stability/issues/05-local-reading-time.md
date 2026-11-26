@@ -4,7 +4,7 @@
 
 **阻塞于：**03：缺图占位与图片映射修复
 
-**状态：** ready-for-agent
+**状态：** implemented-pending-validation
 
 - [ ] 使用单调时钟，仅实际可读、获焦且未空闲时计时；加载、重排、失焦、离书暂停。
 - [ ] 文字空闲阈值 max(60, ceil(可见非空白字符数 / 300 × 60)) 秒，真实纯图片页120秒，缺图占位不具备资格。
@@ -16,3 +16,11 @@
 ## 完成标准
 
 相关回归和类型检查通过，记录验证结论；需要本机验收的项目在通过前不标完成。每张独立提交，仅执行阻塞已完成的票据。
+
+## 实现交接
+
+已加入纯单调 `ReadingClock`、共用 `progress.sqlite3` 的独立时长账本、五秒绝对检查点及每秒 debug 状态。真实帧提供文字/成功图片资格；终端 AppFocus/AppBlur 控制焦点，目录操作沿用正文内容量。跨章保留本次本书累计，旧会话未发送区间恢复为本地保留，未知区间不改写。
+
+账本 `reading_time.checkpoint(database, session_id, interval)` 不自行提交，供06在同一 SQLite 事务中保存位置与时长意图。Reader 的 `flush_reading_time()` 和 `close_time_interval()` 分别用于当前检查点及轮换结算区间；默认将旧区间本地保留，在线上传显式使用 `close_time_interval(local_only=False)`。后续秒数不会加入已关闭区间。
+
+按主代理要求，此工作树未执行测试、类型检查或构建，由 dev 统一验证；新增可控单调时间和临时数据库测试。Ghostty 焦点及真实界面尚待本机验收，清单保持未勾选。

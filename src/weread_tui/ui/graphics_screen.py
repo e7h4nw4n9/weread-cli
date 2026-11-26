@@ -20,6 +20,7 @@ from textual.worker import WorkType
 from textual_image.widget import AutoImage, Image, SixelImage
 
 from weread_tui.weread.chapter_protocol import ContentError
+from weread_tui.reading.reading_clock import ReadingClock
 from weread_tui.rendering.graphics_render import RenderError
 from weread_tui.rendering.graphics_render import RenderSession
 from weread_tui.core.positions import ContentAnchor
@@ -55,7 +56,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
     def __init__(self, provider: WereadProvider, document: ChapterDocument, capabilities: TerminalCapabilities,
                  progress: ProgressStore | None = None, resume: ResumePoint | None = None, *, from_start: bool = False,
                  chapters: list[Chapter] | None = None, sync: PositionSync | None = None, record_start: bool = False,
-                 reading_changed: Callable[[], None] | None = None, retry_sync: Callable[[], None] | None = None, landing: Literal["start", "end"] = "start", session_expired: Callable[[], None] | None = None, load_notice: tuple[str, int] | None = None) -> None:
+                 reading_changed: Callable[[], None] | None = None, reading_clock: ReadingClock | None = None, reading_time_status: Callable[[], str] | None = None, retry_sync: Callable[[], None] | None = None, landing: Literal["start", "end"] = "start", session_expired: Callable[[], None] | None = None, load_notice: tuple[str, int] | None = None) -> None:
         """provider/document 提供正文，capabilities 描述终端，progress/resume 控制保存及续读，from_start 忽略旧进度，landing 指定无锚点时的首尾落点，chapters 提供目录导航；sync/record_start 控制实际阅读入队，两个回调交由阅读控制器处理。"""
         super().__init__()
         self.landing = landing
@@ -91,6 +92,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         self.progress = progress
         self.sync = sync
         self.reading_changed, self.retry_sync = reading_changed, retry_sync
+        self.reading_clock = reading_clock
+        self.reading_time_status = reading_time_status
         self.record_start = record_start
         if sync is not None:
             sync.attach(document)
@@ -159,6 +162,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             if lines:
                 self.pending_scroll_anchor = self.reading_anchor = lines[0].anchor
         self.displayed_frame = None
+        if self.reading_clock is not None:
+            self.reading_clock.pause("重排")
         self.render_version += 1
         self.render_notice_scope = self.load_notice if not self.has_displayed_content else None
         self.pages.request_layout(self.render_version)
@@ -259,6 +264,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         """只显示当前章节和章内布局页码。"""
         count = self.session.page_count
         text = f"{self.document.chapter.title} · 第 {self.current_page + 1}/{count} 页" if count else self.document.chapter.title
+        if getattr(self.app, "debug_mode", False) and self.reading_time_status is not None:
+            text += " · " + self.reading_time_status()
         self.query_one("#graphics-status", Static).update(text)
 
     def save_position(self, *, updated_at: float | None = None, reading_event: bool = True) -> None:
@@ -283,6 +290,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         if anchor is None:
             self.notify("当前页没有可定位的正文，无法保留位置。")
             return
+        if self.reading_clock is not None:
+            self.reading_clock.activity()
         self.start_render()
 
     @property
@@ -331,7 +340,12 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             self.current_page = message.page
             self.visible_lines = message.lines
             self.visible_characters = sum(line.nonblank_characters for line in message.lines)
+            if self.reading_clock is not None:
+                self.reading_clock.frame(self.visible_characters, bool(message.readable_images), activity=message.remember)
             anchor = message.lines[0].anchor if message.lines else None
+            if anchor is None and message.readable_images and self.session.page_map is not None:
+                image = message.readable_images[0]
+                anchor = ContentAnchor(image.run_id, image.start, self.session.page_map.revision)
             if message.remember:
                 # 滚轮与键盘滚动均接管尚未完成的字符定位。
                 self.pending_cursor_anchor = None
@@ -363,7 +377,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                     and self.pages.cursor.widget.display):
                 self.save_position()
                 self.pending_cursor_anchor = None
-            if not self.has_displayed_content and message.lines:
+            if not self.has_displayed_content and (message.lines or message.readable_images):
                 self.has_displayed_content = True
                 if self.reading_anchor is None:
                     self.reading_anchor = anchor
@@ -462,7 +476,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         if self.rendering and not self.session.page_count:
             self.notify("正在完成首次排版，请稍候。")
             return
-        self.app.push_screen(CatalogueScreen(self.chapters, self.document.chapter.uid), self.chapter_selected)
+        self.app.push_screen(CatalogueScreen(self.chapters, self.document.chapter.uid, activity=self.reading_clock.activity if self.reading_clock else None), self.chapter_selected)
 
     def chapter_selected(self, chapter: Chapter | None) -> None:
         """chapter 为明确选择的目标，取消时保持图像、锚点和时间不变。"""
@@ -502,6 +516,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
 
     async def on_unmount(self) -> None:
         """清理终端图像、原生子进程及当前会话的临时文件。"""
+        if self.reading_clock is not None:
+            self.reading_clock.pause("加载")
         self.closing = True
         report(self, "render", self.render_version, "", cancelled=True)
         self.render_version += 1
