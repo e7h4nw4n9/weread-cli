@@ -1,5 +1,8 @@
 """书架首页：选书后直接进入阅读，目录数据交给阅读页。"""
 
+import sqlite3
+
+from weread_tui.core.diagnostics import failure
 from uuid import uuid4
 from textual.app import ComposeResult
 from weread_tui.ui.task_messages import report
@@ -111,7 +114,12 @@ class LibraryScreen(Screen[None]):
             return
         shelf = self.query_one("#books", ListView)
         selected = self.books[shelf.index] if shelf.index is not None and shelf.index < len(self.books) else None
-        times = self.progress.reading_times(self.provider.account_id) if self.progress is not None else {}
+        try:
+            times = self.progress.reading_times(self.provider.account_id) if self.progress is not None else {}
+        except sqlite3.Error as error:
+            failure("library.order", error)
+            self.notify("本地阅读时间暂不可读；暂按云端阅读时间排序，请稍后重试。", severity="warning")
+            times = {}
         self.books = sorted((book for book in self.source_books if book.kind == "book"), key=lambda book: (
             not book.pinned, -max(book.read_updated_at, times.get(book.book_id, 0))
         ))
@@ -185,6 +193,10 @@ class LibraryScreen(Screen[None]):
                         return
             self.app.push_screen(ReaderScreen(self.provider, self.account, book, self.chapters[0], self.chapters,
                                              progress=self.progress, load_notice=self.load_notice))
+        except sqlite3.Error as error:
+            failure("library.open", error)
+            report(self, "open", self.notice_version, "本地阅读记录暂不可读，未打开书籍；请稍后重试。",
+                   finished=True, level="error")
         except ProviderError as error:
             self.show_error(error, task="open")
 
@@ -207,22 +219,26 @@ class LibraryScreen(Screen[None]):
         """按当前账号补传 source_books 中的待同步位置，未知结果只读回核实。"""
         if self.progress is None:
             return
-        books = {book.book_id: book for book in self.source_books}
-        for book_id in self.progress.pending_books(self.provider.account_id):
-            if self.app.screen is not self:
-                return
-            book = books.get(book_id, Book(self.provider.account_id, book_id, "待同步书籍"))
-            sync = PositionSync(self.provider, self.progress, book)
-            await sync.sync()
-            if sync.authentication_expired:
-                self.account.web_status = "已失效"
-            if sync.key_expired:
-                self.account.key_status = "已失效"
-            if sync.authentication_expired or sync.key_expired:
-                self.post_message(self.KeyRequired())
-                return
-            self.app.post_message(SyncNotice(book.account_id, book.book_id, sync.status, sync.notice_level, False))
-            self.show_status(sync.status)
+        try:
+            books = {book.book_id: book for book in self.source_books}
+            for book_id in self.progress.pending_books(self.provider.account_id):
+                if self.app.screen is not self:
+                    return
+                book = books.get(book_id, Book(self.provider.account_id, book_id, "待同步书籍"))
+                sync = PositionSync(self.provider, self.progress, book)
+                await sync.sync()
+                if sync.authentication_expired:
+                    self.account.web_status = "已失效"
+                if sync.key_expired:
+                    self.account.key_status = "已失效"
+                if sync.authentication_expired or sync.key_expired:
+                    self.post_message(self.KeyRequired())
+                    return
+                self.app.post_message(SyncNotice(book.account_id, book.book_id, sync.status, sync.notice_level, False))
+                self.show_status(sync.status)
+        except sqlite3.Error as error:
+            failure("library.sync", error)
+            self.notify("本地同步记录暂不可读或写入失败；本次同步已停止，请稍后重试。", severity="warning")
 
     def show_status(self, message: str, *, content: bool = False) -> None:
         """message 为诊断信息，content 为真时同时更新必要的内容提示。"""
