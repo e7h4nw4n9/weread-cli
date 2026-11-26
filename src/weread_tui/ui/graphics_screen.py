@@ -231,6 +231,8 @@ class GraphicsScreen(Screen[Chapter | str | None]):
                 if self.session_expired is not None:
                     self.session_expired()
         except (ContentError, ProviderError, RenderError, PositionError) as error:
+            from weread_tui.core.diagnostics import failure
+            failure("render", error)
             if version != self.render_version or self.closing:
                 return
             self.font_scale, self.line_height = self.rendered_settings

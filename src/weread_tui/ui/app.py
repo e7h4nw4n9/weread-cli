@@ -60,6 +60,12 @@ class WereadApp(App[None]):
         self.task_expiry: dict[str, int] = {}
         self.sync_failures: dict[tuple[str, str], tuple[str, str]] = {}
 
+    def _handle_exception(self, error: Exception) -> None:
+        """先记录脱敏故障，再保留框架的失败退出行为。"""
+        from weread_tui.core.diagnostics import failure
+        failure("ui", error)
+        super()._handle_exception(error)
+
     async def on_task_notice(self, event: TaskNotice) -> None:
         """拒绝旧代次更新，并为终态启动独立的三秒计时。"""
         if (event.key, event.token) in self.task_closed or event.token < self.task_tokens.get(event.key, -1):

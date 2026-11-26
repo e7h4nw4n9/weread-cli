@@ -55,3 +55,19 @@ async def test_preserved_txt_spaces_remain_addressable(tmp_path: Path) -> None:
         assert session.page_map.locate(anchor) == 0
     finally:
         await session.close()
+
+
+@pytest.mark.parametrize("alternative", ["A", "缺失图片替代文字" * 20])
+async def test_missing_image_alternative_preserves_object_anchor(tmp_path: Path, alternative: str) -> None:
+    """alternative 换行也只映射图片对象，后续正文保持可定位。"""
+    prepared = prepare_document(f'<img src="missing.png" alt="{alternative}"><p>正文</p>')
+    session = RenderSession(tmp_path)
+    try:
+        await session.paginate(prepared, stylesheet="", images={}, width=320, height=400)
+        assert session.page_map is not None
+        images = [span for span in session.page_map.spans if span.run_id.startswith("i")]
+        assert images and all(span.start == 0 and span.end == 1 for span in images)
+        assert all(not span.cells and span.nonblank_characters == 0 for span in images)
+        assert any(span.nonblank_characters for span in session.page_map.spans)
+    finally:
+        await session.close()

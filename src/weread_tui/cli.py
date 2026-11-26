@@ -7,7 +7,7 @@ from weread_tui.terminal.startup import TerminalProbe
 app = typer.Typer(invoke_without_command=True, help="微信读书终端阅读器")
 
 
-def check_startup() -> TerminalProbe:
+def check_startup(*, verbose: bool = False) -> TerminalProbe:
     """启动与 doctor 共用诊断；必要能力缺失时集中显示修复办法并退出。"""
     from weread_tui.terminal.startup import check_environment
 
@@ -18,7 +18,8 @@ def check_startup() -> TerminalProbe:
             typer.echo(f"- {issue}")
         raise typer.Exit(1)
     terminal = report.terminal
-    typer.echo(f"环境检查通过：{terminal.protocol}，单元格 {terminal.cell_width}×{terminal.cell_height}px，"
+    if verbose:
+        typer.echo(f"环境检查通过：{terminal.protocol}，单元格 {terminal.cell_width}×{terminal.cell_height}px，"
                f"前景 {terminal.foreground}，背景 {terminal.background}；中文排版与栅格化正常。")
     return terminal
 
@@ -28,6 +29,9 @@ def launch(context: typer.Context, debug: bool = typer.Option(False, "--debug", 
     """context 无子命令时先检测再启动，debug 开启首页诊断。"""
     if context.invoked_subcommand is not None:
         return
+    from weread_tui.core.diagnostics import configure
+
+    logging_ready = configure(debug)
     terminal = check_startup()
     from weread_tui.terminal.startup import initialize_graphics
 
@@ -37,13 +41,16 @@ def launch(context: typer.Context, debug: bool = typer.Option(False, "--debug", 
     from weread_tui.storage.progress import ProgressStore
 
     progress = ProgressStore(Path.home() / ".local/share/weread-tui/progress.sqlite3")
-    WereadApp(progress=progress, debug_mode=debug).run()
+    application = WereadApp(progress=progress, debug_mode=debug)
+    if not logging_ready:
+        application.call_after_refresh(application.notify, "日志写入失败。", severity="warning")
+    application.run()
 
 
 @app.command()
 def doctor() -> None:
     """检查终端、中文字体与原生图形依赖，不打开阅读器。"""
-    check_startup()
+    check_startup(verbose=True)
 
 
 @app.command()

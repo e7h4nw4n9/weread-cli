@@ -141,6 +141,7 @@ class ReaderScreen(Screen[None]):
 
     def graphics_closed(self, reason: Chapter | str | None) -> None:
         """reason 为选中章节、云端定位失败信息或正常关闭；分别切章、回退或返回书架。"""
+        self.graphic_screen = None
         if isinstance(reason, Chapter):
             self.chapter_selected(reason)
             return
@@ -235,12 +236,10 @@ class ReaderScreen(Screen[None]):
             if self.sync.key_expired:
                 self.account.key_status = "已失效"
             graphic = self.graphic_screen
-            if self.sync.remote is not None and not self.closing and graphic is not None and graphic.is_mounted:
+            if self.sync.remote is not None and not self.closing and graphic is not None and graphic.is_attached and not graphic.closing and self.app.screen is graphic:
                 self.resume_plan = ResumePlan(self.sync.remote, None, "采用较新云端阅读位置。")
                 self.sync.remote = None
                 graphic.dismiss("sync-cloud")
-            elif graphic is not None and graphic.is_mounted:
-                graphic.update_status()
         finally:
             self.syncing = False
             pending = self.progress.pending_position(self.book.account_id, self.book.book_id) if self.progress else None

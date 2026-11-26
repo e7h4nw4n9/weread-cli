@@ -37,7 +37,7 @@ def page_spans(document: Any, runs: dict[str, str]) -> list[dict[str, Any]]:
             line_index = line_ids.setdefault(identity, len(line_ids))
             geometry = {"line": line_index, "top": float(box.position_y),
                         "bottom": float(box.position_y + box.height)}
-            if isinstance(box, ReplacedBox) and run_id.startswith("i") and visible:
+            if run_id.startswith("i") and visible and isinstance(box, (ReplacedBox, TextBox)):
                 spans.append({"run_id": run_id, "start": 0, "end": 1, "page": page_index, **geometry})
             elif isinstance(box, TextBox):
                 text = runs[run_id]
