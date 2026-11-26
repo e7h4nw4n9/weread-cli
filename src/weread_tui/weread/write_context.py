@@ -42,4 +42,5 @@ async def position_context(client: httpx.AsyncClient, book: str, chapter: str, *
     if type(version) is not int or type(chapter_index) is not int:
         raise ValueError("阅读页缺少书籍版本或章节序号，未写入位置。")
     return WriteContext(book, chapter, chapter_index, version, state["psvts"],
-                        encode_id(str(int(time.time()))), token if isinstance(token, str) else "")
+                        encode_id(str(int(time.time()))), token if isinstance(token, str) else "",
+                        user_agent=client.headers["User-Agent"])

@@ -46,6 +46,19 @@ def doctor() -> None:
     check_startup()
 
 
+@app.command()
+def logout() -> None:
+    """清除本应用全部本地登录凭据，保留阅读记录和缓存。"""
+    from weread_tui.account.credentials import CredentialStore
+    from keyring.errors import KeyringError
+    try:
+        CredentialStore.system().clear()
+    except KeyringError:
+        typer.echo("清除登录失败，请检查钥匙串访问权限。", err=True)
+        raise typer.Exit(1) from None
+    typer.echo("已清除登录，下次启动请重新扫码。")
+
+
 def main() -> None:
     """解析帮助或子命令，然后执行相应入口。"""
     app()

@@ -46,6 +46,7 @@ class WriteContext:
     psvts: str = field(repr=False)
     pclts: str | int | None = field(repr=False)
     token: str = field(repr=False)
+    user_agent: str = USER_AGENT
 
 
 def position_fields(context: WriteContext, offset: int, progress: int, timestamp: int,
@@ -55,7 +56,7 @@ def position_fields(context: WriteContext, offset: int, progress: int, timestamp
         raise ValueError("阅读页未提供完整写回上下文，不使用猜测值。")
     if offset < 0 or not 0 <= progress <= 100:
         raise ValueError("进度坐标或百分比无效。")
-    return {"appId": web_app_id(USER_AGENT), "b": encode_id(context.book_id),
+    return {"appId": web_app_id(context.user_agent), "b": encode_id(context.book_id),
             "c": encode_id(context.chapter_uid), "ci": context.chapter_idx, "co": offset,
             "sm": summary, "pr": progress, "ct": timestamp, "ps": context.psvts, "pc": context.pclts}
 

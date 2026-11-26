@@ -1,5 +1,7 @@
 """以整页图像显示 XHTML/CSS 排版结果。"""
 
+from weread_tui.weread.web_reader import WebSessionExpired
+from weread_tui.ui.session_recovery import ReadingReady
 import asyncio
 from collections.abc import Callable
 from functools import partial
@@ -50,9 +52,10 @@ class GraphicsScreen(Screen[Chapter | str | None]):
     def __init__(self, provider: WereadProvider, document: ChapterDocument, capabilities: TerminalCapabilities,
                  progress: ProgressStore | None = None, resume: ResumePoint | None = None, *, from_start: bool = False,
                  chapters: list[Chapter] | None = None, sync: PositionSync | None = None, record_start: bool = False,
-                 reading_changed: Callable[[], None] | None = None, retry_sync: Callable[[], None] | None = None, load_notice: tuple[str, int] | None = None) -> None:
+                 reading_changed: Callable[[], None] | None = None, retry_sync: Callable[[], None] | None = None, session_expired: Callable[[], None] | None = None, load_notice: tuple[str, int] | None = None) -> None:
         """provider/document 提供正文，capabilities 描述终端，progress/resume 控制保存及续读，from_start 指定章首跳转，chapters 提供目录导航；sync/record_start 控制实际阅读入队，两个回调交由阅读控制器处理。"""
         super().__init__()
+        self.session_expired = session_expired
         self.load_notice = load_notice
         self.render_notice_scope: tuple[str, int] | None = None
         self.provider = provider
@@ -89,6 +92,8 @@ class GraphicsScreen(Screen[Chapter | str | None]):
         self.saved_progress = progress.load(document.book.account_id, document.book.book_id, document.chapter.uid) if progress and not from_start else None
         self.position_notice = resume.notice if resume else ""
         if resume is not None and resume.source == "cloud":
+            self.reading_anchor = resume.anchor
+        elif resume is not None and self.saved_progress is None:
             self.reading_anchor = resume.anchor
         elif self.saved_progress is not None:
             anchor = resume.anchor if resume else self.saved_progress.anchor
@@ -174,6 +179,8 @@ class GraphicsScreen(Screen[Chapter | str | None]):
             if self.stylesheet is None:
                 try:
                     self.stylesheet = await self.provider.get_stylesheet(self.document)
+                except WebSessionExpired:
+                    raise
                 except ContentError:
                     self.stylesheet = ""
                     self.stylesheet_failed = True
@@ -211,12 +218,18 @@ class GraphicsScreen(Screen[Chapter | str | None]):
             self.reading_anchor = anchor if anchor is not None else pending.page_map.first_anchor(index)
             await self.pages.install(pending, area.height, self.capabilities.cell_height, version, row, paths)
             if version == self.render_version and not self.closing:
+                self.post_message(ReadingReady(self))
                 self.rendered_settings = font_scale, line_height
                 self.query_one("#graphics-error", Static).display = False
                 self.update_status()
                 warning = bool(self.resources.missing) or self.stylesheet_failed
                 result = "书页已显示；部分图片或原书样式不可用。" if warning else "书页已显示"
                 report(self, "render", version, result, finished=True, level="warning" if warning else "information")
+        except WebSessionExpired as error:
+            if version == self.render_version and not self.closing:
+                report(self, "render", version, str(error), finished=True, level="error")
+                if self.session_expired is not None:
+                    self.session_expired()
         except (ContentError, ProviderError, RenderError, PositionError) as error:
             if version != self.render_version or self.closing:
                 return

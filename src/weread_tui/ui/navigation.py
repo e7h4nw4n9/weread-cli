@@ -34,4 +34,4 @@ GRAPHICS_BINDINGS = [
 
 def key_help(bindings: list[Binding]) -> str:
     """用实际注册的 bindings 生成帮助，避免宣称未交付的功能可用。"""
-    return "\n".join(f"{binding.key_display or binding.key}：{binding.description}" for binding in bindings if binding.show)
+    return "\n".join(f"{binding.key_display or binding.key}：{binding.description}" for binding in bindings if binding.show) + "\nCtrl+p：命令面板（退出登录）"

@@ -154,3 +154,14 @@ async def test_image_redirect_cannot_request_an_unapproved_host(tmp_path: Path) 
         resources = await load_images(client, document, tmp_path, transport)
     assert resources.missing
     assert "允许" in resources.warning
+
+
+@pytest.mark.parametrize('code', [-2012, -2010, 401])
+async def test_session_expiry_is_not_reported_as_missing_images(tmp_path: Path, code: int) -> None:
+    """code 为真实业务错误，失效必须传递到登录恢复边界。"""
+    from weread_tui.weread.web_reader import WebSessionExpired
+    transport = httpx.MockTransport(lambda request: httpx.Response(401 if code == 401 else 200, json={'errCode': code}))
+    document = ChapterDocument(Book('reader', '1', ''), Chapter('2', ''), '<img src="https://res.weread.qq.com/a.png">', 'epub')
+    async with create_web_client(Credentials(vid='reader', skey='test'), transport) as client:
+        with pytest.raises(WebSessionExpired):
+            await load_images(client, document, tmp_path, transport)

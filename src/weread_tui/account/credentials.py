@@ -10,12 +10,13 @@ from keyring.errors import KeyringError
 
 @dataclass(repr=False)
 class Credentials:
-    """账号凭据；vid 为账号标识，其余字段为网页令牌和官方密钥。"""
+    """账号授权；vid 为账号标识，user_agent 为会话浏览器身份，其余为令牌与密钥。"""
 
     vid: str = ""
     skey: str = ""
     refresh_token: str = ""
     api_key: str = ""
+    user_agent: str = ""
 
 
 class CredentialStore:
@@ -59,3 +60,9 @@ class CredentialStore:
             except KeyringError:
                 self.warning = "Keychain 保存失败，凭据仅保留在本次会话。"
                 self.backend = None
+
+    def clear(self) -> None:
+        """删除本应用授权，失败交由调用方报告，不更改阅读数据。"""
+        if self.backend is not None and self.backend.get_password("weread-tui", "credentials") is not None:
+            self.backend.delete_password("weread-tui", "credentials")
+        self._credentials = Credentials()

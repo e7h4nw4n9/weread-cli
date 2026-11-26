@@ -18,6 +18,7 @@ from weread_tui.reading.document import ImageReference
 from weread_tui.reading.document import parse_content
 from weread_tui.storage.image_cache import ImageCache
 from weread_tui.core.models import ChapterDocument
+from weread_tui.weread.web_reader import WebSessionExpired
 from weread_tui.weread.web_reader import check_response
 from weread_tui.weread.web_reader import check_service_error
 
@@ -138,7 +139,7 @@ async def load_images(client: httpx.AsyncClient, document: ChapterDocument, cach
                                 if str(chapter["chapterUid"]) == document.chapter.uid), "")
         allowed_hosts = {urlsplit(tar_url).hostname} if tar_url else set()
         hosts = {host for host in allowed_hosts if host}
-        async with httpx.AsyncClient(transport=transport, timeout=20, cookies=client.cookies) as downloader:
+        async with httpx.AsyncClient(transport=transport, timeout=20, cookies=client.cookies, headers={"User-Agent": client.headers["User-Agent"]}) as downloader:
             packed: dict[str, bytes] = {}
             if tar_url:
                 try:
@@ -161,6 +162,8 @@ async def load_images(client: httpx.AsyncClient, document: ChapterDocument, cach
                         result.warning = f"图片下载被拒绝（HTTP {error.response.status_code}）。"
                     else:
                         result.warning = f"图片获取或解码失败（{type(error).__name__}）。"
+    except WebSessionExpired:
+        raise
     except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError, tarfile.TarError, zipfile.BadZipFile):
         result.warning = "章节资源暂时不可用，未将图片缺失视为完整加载成功。"
     result.missing = [reference for reference in references if reference not in result.paths]

@@ -1,13 +1,15 @@
 """共用网页 HTTP 会话工厂。"""
 
+from weread_tui.account.browser_identity import FALLBACK_USER_AGENT
 from urllib.parse import quote
 import httpx
 from weread_tui.account.credentials import Credentials
-from weread_tui.weread.constants import SKILLS_PAGE, WEB_ORIGIN
+from weread_tui.weread.constants import SKILLS_PAGE, WEB_ORIGIN, USER_AGENT
 
-def create_web_client(credentials: Credentials | None = None, transport: httpx.AsyncBaseTransport | None = None) -> httpx.AsyncClient:
-    """创建网页客户端；credentials 为空时建立独立的匿名扫码会话。"""
-    headers = {"Referer": SKILLS_PAGE, "User-Agent": "Mozilla/5.0"}
+def create_web_client(credentials: Credentials | None = None, transport: httpx.AsyncBaseTransport | None = None, *, user_agent: str | None = None) -> httpx.AsyncClient:
+    """credentials 提供保存的身份，transport 替换HTTP边界，user_agent 指定新扫码身份。"""
+    identity = user_agent or ((credentials.user_agent or USER_AGENT) if credentials is not None else FALLBACK_USER_AGENT)
+    headers = {"Referer": SKILLS_PAGE, "User-Agent": identity}
     cookies = httpx.Cookies()
     if credentials is not None:
         headers.update({"X-Vid": credentials.vid, "X-Skey": credentials.skey})

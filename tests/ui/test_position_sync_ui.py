@@ -28,11 +28,11 @@ from weread_tui.storage.progress import ProgressStore
 class CloudServer:
     """HTTP 服务场景：只替换外部请求，所有账号/阅读/存储流程真实执行。"""
 
-    def __init__(self) -> None:
-        """初始化独立正文样本、早于本地阅读的云端位置和故障开关。"""
+    def __init__(self, image_source: str = "") -> None:
+        """image_source 为可选插图；初始化真实多页样本、云端位置及故障开关。"""
         self.fixture = json.loads((Path(__file__).parents[1] / "fixtures/chapter.json").read_text())
         # 多页真实协议样本：翻页后才产生需要同步的新阅读位置。
-        source = self.fixture["source"].replace("</body>", "<p>" + "阅读同步样本。" * 800 + "</p></body>")
+        source = self.fixture["source"].replace("</body>", "<p>" + "阅读同步样本。" * 800 + "</p>" + image_source + "</body>")
         characters = list(base64.b64encode(source.encode()).decode().rstrip("="))
         length = len(characters)
         tail_size = min(4, (length + 9) // 10)

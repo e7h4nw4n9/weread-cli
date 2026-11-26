@@ -1,5 +1,8 @@
 """图形阅读的加载与续读控制；不再渲染独立文字阅读界面。"""
 
+from weread_tui.reading.source_positions import prepare_document
+from weread_tui.ui.session_recovery import SessionExpired
+from weread_tui.reading.reading_resume import ResumePoint
 import asyncio
 from uuid import uuid4
 from time import monotonic
@@ -51,6 +54,8 @@ class ReaderScreen(Screen[None]):
         self.chapters = chapters if chapters is not None else [chapter]
         self.progress = progress
         self.resume_plan = resume_plan
+        self.recovery_point: ResumePoint | None = None
+        self.recovery_settings = (1.0, 1.6)
         self.document: ChapterDocument | None = None
         self.load_notice = load_notice
         self.load_version = 0
@@ -103,23 +108,36 @@ class ReaderScreen(Screen[None]):
             self.document = document
             self.chapter = document.chapter
             self.resume_plan = plan
+            if self.recovery_point is not None:
+                point = self.recovery_point
+                try:
+                    prepare_document(document.source, document.format).source_offset(point.anchor)
+                except PositionError:
+                    self.notify("正文已变化，旧位置已保留，从目标章节开头显示。", severity="warning")
+                    point = None
             capabilities = terminal_capabilities()
             if not capabilities.graphics:
                 raise ContentError("图像协议不可用，请退出后运行 weread doctor 检查终端；不提供文字回退。")
             report(self, "chapter", version, "正在准备书页…")
             self.graphic_screen = GraphicsScreen(self.provider, document, capabilities, progress=self.progress,
                 resume=point, from_start=point is None, chapters=self.chapters, sync=self.sync, record_start=self.record_start, load_notice=self.load_notice,
-                reading_changed=self.reading_changed, retry_sync=partial(self.retry_sync, manual=True))
+                reading_changed=self.reading_changed, retry_sync=partial(self.retry_sync, manual=True), session_expired=self.session_expired)
+            self.graphic_screen.font_scale, self.graphic_screen.line_height = self.recovery_settings
             self.record_start = False
             self.app.push_screen(self.graphic_screen, self.graphics_closed)
         except (ContentError, ProviderError, PositionError) as error:
             if version == self.load_version and not self.closing:
                 if isinstance(error, WebSessionExpired):
-                    self.account.web_status = "已失效"
+                    self.session_expired()
                 report(self, "chapter", version, str(error), finished=True, level="error")
         finally:
             if version == self.load_version:
                 self.loading = False
+
+    def session_expired(self) -> None:
+        """当前阅读任务请求应用收口旧会话并重新扫码。"""
+        if not self.closing:
+            self.post_message(SessionExpired(self))
 
     def graphics_closed(self, reason: Chapter | str | None) -> None:
         """reason 为选中章节、云端定位失败信息或正常关闭；分别切章、回退或返回书架。"""

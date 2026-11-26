@@ -71,6 +71,7 @@ class LoginAttempt:
         if data.get("webLoginVid") and data.get("accessToken"):
             return LoginResult(credentials=Credentials(
                 vid=str(data["webLoginVid"]), skey=str(data["accessToken"]),
+                user_agent=self.client.headers.get("User-Agent", ""),
                 refresh_token=str(data.get("refreshToken", "")),
             ))
         code = data.get("logicCode", "")

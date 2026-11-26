@@ -42,9 +42,9 @@ class AccountService:
         self.web_status = "未提供"
         self.key_status = "未提供"
 
-    def web_client(self, credentials: Credentials | None = None) -> httpx.AsyncClient:
-        """创建独立网页会话；credentials 为空时用于匿名扫码握手。"""
-        return create_web_client(credentials, self.transport)
+    def web_client(self, credentials: Credentials | None = None, *, user_agent: str | None = None) -> httpx.AsyncClient:
+        """credentials 为空时匿名扫码；user_agent 指定本次扫码的浏览器身份。"""
+        return create_web_client(credentials, self.transport, user_agent=user_agent)
 
     async def restore(self) -> None:
         """读取已保存的凭据并分别验证当前有效性。"""
@@ -78,11 +78,13 @@ class AccountService:
 
     async def accept_login(self, credentials: Credentials) -> None:
         """保存扫码 credentials，并尝试读取该账号的官方密钥。"""
+        if credentials.vid == self.credentials.vid and not credentials.api_key:
+            credentials.api_key = self.credentials.api_key
         try:
             async with self.web_client(credentials) as client:
                 response = await client.get("/api/skills/apikeyGet", params={"only_show": "1"})
                 response.raise_for_status()
-                credentials.api_key = str(response.json().get("apikey") or "")
+                credentials.api_key = str(response.json().get("apikey") or credentials.api_key)
         except (httpx.HTTPError, ValueError):
             pass
         web_status, key_status = await self.validate(credentials)

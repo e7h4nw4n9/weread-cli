@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 from time import time
 from typing import Literal
 
+from weread_tui.weread.web_reader import WebSessionExpired
 from weread_tui.weread.chapter_protocol import ContentError
 from weread_tui.sync.models import CloudProgress
 from weread_tui.sync.policy import choose_progress, matches_position, cloud_fingerprint
@@ -89,6 +90,8 @@ async def load_resume(provider: WereadProvider, book: Book, chapters: list[Chapt
         else:
             point = ResumePoint(position.anchor, position.updated_at, "local", plan.notice)
         return document, point, plan
+    except WebSessionExpired:
+        raise
     except (ContentError, ProviderError, PositionError) as error:
         fallback = plan.local_fallback(f"云端位置无法恢复：{error}")
         if fallback is None:

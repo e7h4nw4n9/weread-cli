@@ -1,5 +1,16 @@
 """自动恢复登录、扫码及书架首页的启动流程。"""
 
+from weread_tui.ui.session_recovery import SessionExpired, ReadingReady, ReadingRecovery
+from weread_tui.ui.reader import ReaderScreen
+from weread_tui.reading.reading_resume import ResumePoint
+from weread_tui.weread.provider import WereadProvider, ProviderError
+from weread_tui.weread.chapter_protocol import ContentError
+import asyncio
+from collections.abc import Iterable
+from textual.app import SystemCommand
+from textual.screen import Screen
+from keyring.errors import KeyringError
+from weread_tui.ui.graphics_screen import GraphicsScreen
 from textual import events
 from weread_tui.ui.task_messages import report
 from uuid import uuid4
@@ -37,6 +48,9 @@ class WereadApp(App[None]):
         self.theme = "textual-ansi"
         self.account = account if account is not None else AccountService(CredentialStore.system())
         self.progress = progress
+        self.recovery: ReadingRecovery | None = None
+        self.stay_on_login_cancel = False
+        self.recovery_loading = False
         self.account_warning = ""
         self.debug_mode = debug_mode
         self.account_notice_version = 0
@@ -156,6 +170,8 @@ class WereadApp(App[None]):
             self.push_screen(ApiKeyScreen(), self.key_submitted)
         else:
             self.push_screen(LibraryScreen(self.account, self.progress, home=True, debug_mode=self.debug_mode))
+            if self.recovery is not None:
+                self.run_worker(self.resume_reading(), group="recovery", exclusive=True)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         """event 指定用户主动重试扫码或补充密钥。"""
@@ -166,6 +182,8 @@ class WereadApp(App[None]):
 
     async def on_library_screen_key_required(self) -> None:
         """书架明确拒绝密钥时返回凭据修复流程，无需退出或再次扫码。"""
+        if self.recovery_loading:
+            return
         if isinstance(self.screen, LibraryScreen):
             await self.pop_screen()
             self.route_account()
@@ -173,6 +191,9 @@ class WereadApp(App[None]):
     def login_finished(self, credentials: Credentials | None) -> None:
         """新账号取消即退出；授权 credentials 在独立任务中验证并保存。"""
         if credentials is None:
+            if self.recovery is not None or self.stay_on_login_cancel:
+                self.update_account()
+                return
             self.exit()
             return
         self.set_account_busy(True)
@@ -203,4 +224,105 @@ class WereadApp(App[None]):
                level="information" if status == "可用" else "warning" if status == "待验证" else "error")
         self.update_account()
         if self.account.key_status in ("可用", "待验证") and self.account.web_status in ("可用", "待验证"):
-            self.push_screen(LibraryScreen(self.account, self.progress, home=True, debug_mode=self.debug_mode))
+            self.route_account()
+
+    async def on_session_expired(self, event: SessionExpired) -> None:
+        """只处理仍挂载的阅读任务，同一恢复过程不重复自动扫码。"""
+        reader = event.reader
+        if reader.closing or reader not in self.screen_stack or self.recovery_loading:
+            return
+        automatic = self.recovery is None
+        graphic = reader.graphic_screen
+        point = reader.recovery_point
+        settings = reader.recovery_settings
+        if graphic is not None:
+            settings = (graphic.font_scale, graphic.line_height)
+            point = graphic.resume_position
+            anchor = graphic.reading_anchor
+            if graphic.has_displayed_content and graphic.pages.session is not None:
+                lines = graphic.pages.lines_at(graphic.pages.displayed_row)
+                if lines:
+                    anchor = lines[0].anchor
+            if anchor is not None:
+                stamp = graphic.saved_progress.updated_at if graphic.saved_progress else None
+                point = ResumePoint(anchor, stamp, "local", "恢复重新登录前的位置。")
+        self.recovery = ReadingRecovery(reader, point, *settings)
+        self.account.web_status = "已失效"
+        self.recovery_loading = True
+        reader.closing = True
+        for screen in self.screen_stack[1:]:
+            self.workers.cancel_node(screen)
+        while len(self.screen_stack) > 1:
+            await self.pop_screen()
+        self.update_account()
+        self.notify("网页会话已失效，请重新扫码；原书位置已保留。", severity="error")
+        if automatic:
+            self.push_screen(LoginScreen(self.account), self.login_finished)
+        self.call_after_refresh(self.finish_recovery_transition)
+
+    def finish_recovery_transition(self) -> None:
+        """旧屏幕事件清理后恢复正常登录入口。"""
+        self.recovery_loading = False
+
+    async def resume_reading(self) -> None:
+        """同账号用新服务恢复原书，换账号只进入其书架。"""
+        recovery = self.recovery
+        if recovery is None:
+            return
+        old = recovery.reader
+        if old.book.account_id != self.account.credentials.vid:
+            self.recovery = None
+            return
+        provider = WereadProvider(self.account.credentials, self.account.transport, cache_reads=self.progress is not None)
+        try:
+            chapters = await provider.get_chapters(old.book)
+            chapter = next((item for item in chapters if item.uid == old.chapter.uid), None)
+            if chapter is None:
+                raise ContentError("原章节已不在目录中，旧位置已保留。")
+            reader = ReaderScreen(provider, self.account, old.book, chapter, chapters, self.progress,
+                                  old.resume_plan if recovery.point is None else None)
+            reader.recovery_point = recovery.point
+            reader.recovery_settings = (recovery.font_scale, recovery.line_height)
+            reader.record_start = False
+            recovery.reader = reader
+            await self.push_screen(reader)
+        except (ProviderError, ContentError) as error:
+            self.notify(str(error), severity="error")
+
+    def on_reading_ready(self, event: ReadingReady) -> None:
+        """实际显示恢复后的书页后结束本次恢复过程。"""
+        if (self.recovery is not None and not self.recovery.reader.closing
+                and self.recovery.reader.graphic_screen is event.screen):
+            self.recovery = None
+
+    def get_system_commands(self, screen: Screen[object]) -> Iterable[SystemCommand]:
+        """在书架和阅读页提供明确的退出登录操作。"""
+        yield from super().get_system_commands(screen)
+        if isinstance(screen, (LibraryScreen, ReaderScreen, GraphicsScreen)):
+            yield SystemCommand("退出登录", "清除全部本地授权并重新扫码，保留阅读记录", self.logout)
+
+    async def logout(self) -> None:
+        """停止旧任务、清除授权并开始新的扫码，不执行离书补传。"""
+        self.recovery_loading = True
+        self.recovery = None
+        self.stay_on_login_cancel = True
+        for screen in self.screen_stack[1:]:
+            if isinstance(screen, ReaderScreen):
+                screen.closing = True
+            self.workers.cancel_node(screen)
+        while len(self.screen_stack) > 1:
+            await self.pop_screen()
+        try:
+            await asyncio.to_thread(self.account.store.clear)
+        except KeyringError:
+            self.notify("清除登录失败，请检查钥匙串权限后重试。", severity="error")
+            self.recovery_loading = False
+            self.route_account()
+            return
+        self.account.credentials = Credentials()
+        self.account.web_status = self.account.key_status = "未提供"
+        self.sync_failures.clear()
+        self.account_notice_version += 1
+        self.notify("已退出登录，阅读记录和缓存已保留。")
+        self.route_account(scan_if_missing=True)
+        self.call_after_refresh(self.finish_recovery_transition)

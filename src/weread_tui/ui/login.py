@@ -1,5 +1,6 @@
 """扫码及官方密钥输入界面。"""
 
+from weread_tui.account.browser_identity import detect_browser_identity
 import asyncio
 
 import httpx
@@ -78,7 +79,10 @@ class LoginScreen(ModalScreen[Credentials | None]):
         otp_input.display = False
         report(self, "login", version, "正在获取二维码…")
         try:
-            async with self.account.web_client() as client:
+            identity = await asyncio.to_thread(detect_browser_identity)
+            if identity.warning:
+                self.notify(identity.warning, severity="warning")
+            async with self.account.web_client(user_agent=identity.user_agent) as client:
                 attempt = LoginAttempt(client)
                 qr.update(qr_text(await attempt.start()))
                 report(self, "login", version, "等待扫码确认")

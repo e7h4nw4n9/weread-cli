@@ -96,6 +96,8 @@ class LibraryScreen(Screen[None]):
         try:
             self.source_books = await self.provider.get_bookshelf()
             await self.render_books()
+            if not self.is_attached or not self.app.is_running:
+                return
             report(self, "shelf", version, "书架已加载", finished=True)
             self.retry_pending_books()
         except ProviderError as error:
@@ -105,6 +107,8 @@ class LibraryScreen(Screen[None]):
 
     async def render_books(self) -> None:
         """置顶优先，组内取当前账号本地/云端较新阅读时间；稳定排序并保留高亮书籍。"""
+        if not self.is_attached or not self.app.is_running:
+            return
         shelf = self.query_one("#books", ListView)
         selected = self.books[shelf.index] if shelf.index is not None and shelf.index < len(self.books) else None
         times = self.progress.reading_times(self.provider.account_id) if self.progress is not None else {}
@@ -112,10 +116,15 @@ class LibraryScreen(Screen[None]):
             not book.pinned, -max(book.read_updated_at, times.get(book.book_id, 0))
         ))
         await shelf.clear()
+        if not self.is_attached or not self.app.is_running:
+            return
         for book in self.books:
             await shelf.append(ListItem(Horizontal(
                 Static("📌" if book.pinned else "", classes="book-pin"),
                 Label(book.title, classes="book-title", markup=False), classes="book-row")))
+            # 挂载会让出事件循环，退出后不能再访问已移除的界面。
+            if not self.is_attached or not self.app.is_running:
+                return
         if self.books:
             shelf.index = next((index for index, book in enumerate(self.books) if selected is not None and book.book_id == selected.book_id), 0)
         state = self.query_one("#library-state", Static)
@@ -251,4 +260,4 @@ class LibraryScreen(Screen[None]):
 
     def action_help(self) -> None:
         """显示当前界面的导航键位。"""
-        self.notify("j/k 或方向键移动，Enter 直接阅读，r 刷新，Esc 或 q 退出书架。")
+        self.notify("j/k 或方向键移动，Enter 直接阅读，r 刷新，Esc 或 q 退出书架；Ctrl+p 命令面板可退出登录。")
