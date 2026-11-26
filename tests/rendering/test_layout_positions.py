@@ -71,3 +71,80 @@ async def test_missing_image_alternative_preserves_object_anchor(tmp_path: Path,
         assert any(span.nonblank_characters for span in session.page_map.spans)
     finally:
         await session.close()
+
+
+@pytest.mark.parametrize("style", ["visibility:hidden", "opacity:0", "display:none"])
+@pytest.mark.parametrize("loaded", [False, True])
+async def test_hidden_image_does_not_match_alt_as_body(tmp_path: Path, style: str, loaded: bool) -> None:
+    """style/loaded 覆盖隐藏成功图片、缺图及长 alt，后续正文保持源位置。"""
+    from PIL import Image
+
+    images = {}
+    if loaded:
+        path = tmp_path / "cached.png"
+        Image.new("RGB", (80, 80), "red").save(path)
+        images["missing.png"] = path
+    source = f'<div style="{style}"><img src="missing.png" alt="{"长替代文字" * 200}"></div><p>后续正文</p>'
+    prepared = prepare_document(source)
+    anchor = prepared.anchor_from_source(source.index("后续正文"))
+    session = RenderSession(tmp_path)
+    try:
+        await session.paginate(prepared, stylesheet="", images=images, width=320, height=400)
+        assert session.page_map is not None
+        assert session.page_map.locate(anchor) == 0
+        assert not any(span.run_id.startswith("i") for span in session.page_map.spans)
+        assert prepared.source_offset(anchor) == source.index("后续正文")
+    finally:
+        await session.close()
+
+
+async def test_missing_image_has_short_placeholder_and_stable_following_anchor(tmp_path: Path) -> None:
+    """tmp_path 隔离真实分页；长 alt 不撑页，重排后正文源坐标保持不变。"""
+    source = f'<img src="missing.png" alt="{"很长的替代文字" * 2000}"><p>后续正文</p>'
+    prepared = prepare_document(source)
+    anchor = prepared.anchor_from_source(source.index("后续正文"))
+    session = RenderSession(tmp_path)
+    try:
+        for width in (320, 400):
+            assert await session.paginate(prepared, stylesheet="", images={}, width=width, height=400) == 1
+            assert session.page_map is not None
+            placeholders = [span for span in session.page_map.spans if span.image_kind == "placeholder"]
+            assert placeholders
+            assert all(not span.cells and span.nonblank_characters == 0 for span in placeholders)
+            assert not session.page_map.readable_images(0, 0, 400)
+            assert session.page_map.locate(anchor) == 0
+            assert prepared.source_offset(anchor) == source.index("后续正文")
+        with pdfium.PdfDocument(session.directory / "chapter.pdf") as document:
+            page = document[0]
+            text = page.get_textpage()
+            try:
+                assert "图片未加载" in text.get_text_range()
+                assert "很长的替代文字" not in text.get_text_range()
+            finally:
+                text.close()
+                page.close()
+    finally:
+        await session.close()
+
+
+async def test_loaded_image_is_readable_only_in_its_actual_viewport(tmp_path: Path) -> None:
+    """tmp_path 提供真实缓存图片，成功 ReplacedBox 不产生文字光标或占位身份。"""
+    from PIL import Image
+
+    path = tmp_path / "image.png"
+    Image.new("RGB", (80, 80), "red").save(path)
+    prepared = prepare_document('<img src="image.png" alt="替代文字"><img src="missing.png">')
+    session = RenderSession(tmp_path)
+    try:
+        await session.paginate(prepared, stylesheet="", images={"image.png": path}, width=320, height=400)
+        assert session.page_map is not None
+        images = session.page_map.readable_images(0, 0, 400)
+        assert len(images) == 1
+        image = images[0]
+        assert image.run_id.startswith("i") and not image.cells and image.nonblank_characters == 0
+        assert session.page_map.readable_images(0, image.top, image.bottom) == images
+        assert not session.page_map.readable_images(0, image.bottom, image.bottom + 1)
+        assert not session.page_map.readable_images(1, 0, 400)
+        assert any(span.image_kind == "placeholder" for span in session.page_map.spans)
+    finally:
+        await session.close()

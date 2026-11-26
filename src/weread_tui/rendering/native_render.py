@@ -63,7 +63,11 @@ def paginate(job: dict[str, Any]) -> tuple[int, list[dict[str, Any]]]:
         }
         """
         css += f"weread-text {{ font-size: {font_size}px !important; line-height: {line_height} !important; }}"
-    document = HTML(string=job["source"], base_url=BASE_URL, url_fetcher=fetcher).render(
+    html = HTML(string=job["source"], base_url=BASE_URL, url_fetcher=fetcher)
+    # 只改变排版输入，不改原文、对象身份或源偏移；加载成功时 alt 不参与显示。
+    for element in html.etree_element.iter("img"):
+        element.set("alt", "图片未加载")
+    document = html.render(
         stylesheets=[CSS(string=job["stylesheet"], base_url=BASE_URL, url_fetcher=fetcher), CSS(string=css)],
         presentational_hints=True,
     )

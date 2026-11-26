@@ -4,7 +4,7 @@
 
 **阻塞于：**无（可立即开始）
 
-**状态：** ready-for-agent
+**状态：** implemented-pending-validation
 
 - [ ] 修复 visibility:hidden、opacity:0 等情况下替代文字进入普通正文匹配分支的失败。
 - [ ] 缺图显示简短“图片未加载”占位，保留图片身份，不让长替代文字撑成多页。
@@ -15,3 +15,10 @@
 ## 完成标准
 
 相关回归和类型检查通过，记录验证结论；需要本机验收的项目在通过前不标完成。每张独立提交，仅执行阻塞已完成的票据。
+
+## 实现记录
+
+- 图片 alt 在排版输入中统一缩短为“图片未加载”，原文版本、对象标识及源范围保持不变。
+- 最终布局以成功 ReplacedBox 标记真实图片，缺图 TextBox 标记占位；隐藏图片不进入正文匹配分支。
+- `PageSpan.image_kind` 与 `PageMap.readable_images` 区分真实图片和占位；`ContinuousPages.FrameChanged.readable_images` 仅发布已加载实际视口内的真实图片。
+- 已补充真实排版、隐藏与长 alt、后续正文及重排、实际帧资格回归；按分工未运行测试、类型检查或构建，交由 dev 统一验证。本机验收待完成，暂不勾选完成项。

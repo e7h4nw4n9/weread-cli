@@ -37,8 +37,11 @@ def page_spans(document: Any, runs: dict[str, str]) -> list[dict[str, Any]]:
             line_index = line_ids.setdefault(identity, len(line_ids))
             geometry = {"line": line_index, "top": float(box.position_y),
                         "bottom": float(box.position_y + box.height)}
-            if run_id.startswith("i") and visible and isinstance(box, (ReplacedBox, TextBox)):
-                spans.append({"run_id": run_id, "start": 0, "end": 1, "page": page_index, **geometry})
+            if run_id.startswith("i"):
+                # 隐藏图片的 alt 也属于图片对象，不能落入严格正文匹配。
+                if visible and isinstance(box, (ReplacedBox, TextBox)) and box.width > 0 and box.height > 0:
+                    spans.append({"run_id": run_id, "start": 0, "end": 1, "page": page_index,
+                                  **geometry, "image_kind": "image" if isinstance(box, ReplacedBox) else "placeholder"})
             elif isinstance(box, TextBox):
                 text = runs[run_id]
                 cursor = cursors[run_id]
