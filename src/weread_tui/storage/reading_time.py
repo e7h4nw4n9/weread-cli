@@ -28,7 +28,8 @@ def initialize(database: sqlite3.Connection) -> None:
 def checkpoint(database: sqlite3.Connection, session_id: str, interval: TimeInterval) -> None:
     """在 database 当前事务按 interval 的绝对秒数更新，允许与位置意图原子提交。"""
     database.execute("""INSERT INTO reading_time VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(interval_id) DO UPDATE SET seconds=excluded.seconds, anchor=excluded.anchor
+        ON CONFLICT(interval_id) DO UPDATE SET seconds=excluded.seconds, anchor=excluded.anchor,
+        status=CASE WHEN excluded.status='local' THEN 'local' ELSE reading_time.status END
         WHERE reading_time.status IN ('current', 'local')""",
         (interval.interval_id, session_id, interval.account_id, interval.book_id,
          interval.chapter_uid, interval.seconds, interval.anchor, interval.status))

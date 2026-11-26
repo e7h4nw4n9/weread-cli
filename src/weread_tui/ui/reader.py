@@ -4,6 +4,7 @@ from weread_tui.reading.reading_clock import ReadingClock
 from weread_tui.storage.reading_time import TimeInterval
 import json
 import sqlite3
+from weread_tui.core.diagnostics import failure
 from weread_tui.reading.navigation import ChapterTarget
 from weread_tui.reading.source_positions import prepare_document
 from weread_tui.ui.session_recovery import SessionExpired
@@ -89,7 +90,10 @@ class ReaderScreen(Screen[None]):
         self.time_anchor = ""
         self.time_saved_at = self.reading_clock.last
         if progress is not None:
-            progress.recover_reading_time(book.account_id, book.book_id, self.time_session)
+            try:
+                progress.recover_reading_time(book.account_id, book.book_id, self.time_session)
+            except sqlite3.Error as error:
+                self.time_storage_failed(error)
 
     def compose(self) -> ComposeResult:
         """只显示加载状态，不提供文字正文或 g 模式切换。"""
@@ -279,8 +283,9 @@ class ReaderScreen(Screen[None]):
         self.sync_notice_version += 1
         if manual:
             report(self, "sync", self.sync_notice_version, "正在同步…")
-        started = self.progress.pending_position(self.book.account_id, self.book.book_id) if self.progress else None
+        started = None
         try:
+            started = self.progress.pending_position(self.book.account_id, self.book.book_id) if self.progress else None
             if time_interval is None:
                 await self.sync.sync(manual=manual)
             else:
@@ -308,10 +313,16 @@ class ReaderScreen(Screen[None]):
                 # 目录遮挡期间保留恢复目标，不依赖下轮同步会重置的 remote。
                 self.pending_cloud_resume = ResumePlan(remote, None, "采用较新云端阅读位置。")
                 self.apply_cloud_resume()
+        except sqlite3.Error as error:
+            self.time_storage_failed(error)
         finally:
             self.syncing = False
             self.sync_task = None
-            pending = self.progress.pending_position(self.book.account_id, self.book.book_id) if self.progress else None
+            try:
+                pending = self.progress.pending_position(self.book.account_id, self.book.book_id) if self.progress else None
+            except sqlite3.Error as error:
+                self.time_storage_failed(error)
+                pending = None
             if pending is not None and pending != started and not self.closing and not self.transitioning:
                 if self.sync_timer is not None:
                     self.sync_timer.stop()
@@ -335,28 +346,34 @@ class ReaderScreen(Screen[None]):
         self.reading_clock.pause("加载")
         if self.sync_timer is not None:
             self.sync_timer.stop()
-        interval_id = self.close_time_interval(local_only=local_only)
+        interval_id = None
         try:
             async with asyncio.timeout_at(deadline):
+                interval_id = self.close_time_interval(local_only=local_only)
                 # 旧同步必须完成取消清理，避免切章后仍写旧位置；不能取消自身。
                 previous = self.sync_task
                 if previous is not None and previous is not asyncio.current_task():
                     previous.cancel()
                     await asyncio.gather(previous, return_exceptions=True)
                 async with self.settlement_lock:
-                    if not local_only and self.sync is not None:
+                    if interval_id is not None and not local_only and self.sync is not None:
                         records = self.progress.time_intervals(self.book.account_id, self.book.book_id) if self.progress else []
                         interval = next((item for item in records if item.interval_id == interval_id), None)
                         await self.synchronize(time_interval=interval_id if interval is not None and interval.status == "current" and interval.seconds >= 1 else None)
         except TimeoutError:
             self.app.post_message(SyncNotice(self.book.account_id, self.book.book_id,
-                "结算超时，本地记录已保存；未知结果不重发。", "warning", False))
+                "结算超时；未知结果不重发。", "warning", False))
+        except sqlite3.Error as error:
+            self.time_storage_failed(error)
         finally:
-            if self.progress is not None:
-                records = self.progress.time_intervals(self.book.account_id, self.book.book_id)
-                for item in records:
-                    if item.interval_id == interval_id and item.status == "current":
-                        self.progress.set_time_status(interval_id, "local")
+            if self.progress is not None and interval_id is not None:
+                try:
+                    records = self.progress.time_intervals(self.book.account_id, self.book.book_id)
+                    for item in records:
+                        if item.interval_id == interval_id and item.status == "current":
+                            self.progress.set_time_status(interval_id, "local")
+                except sqlite3.Error as error:
+                    self.time_storage_failed(error)
 
     async def close_reader(self, *, local_only: bool = False) -> None:
         """冻结当前正文一次；local_only 用于主动登出及会话失效。"""
@@ -399,25 +416,34 @@ class ReaderScreen(Screen[None]):
         report(self, "sync", self.sync_notice_version, "", cancelled=True)
         self.load_version += 1
 
-    def flush_reading_time(self) -> None:
-        """保存当前章节区间及最后显示位置，公开供离书与在线结算复用。"""
+    def time_storage_failed(self, error: sqlite3.Error) -> None:
+        """记录 error 的安全诊断并明确提示存储失败，不声称时长已经保存。"""
+        failure("reading_time.storage", error)
+        self.notify("本地阅读记录保存或读取失败；未保存时长仅暂存本进程，退出前请重试。", severity="error")
+
+    def flush_reading_time(self, *, local_only: bool = False) -> bool:
+        """保存当前章节及失败快照；local_only 冻结本地区间，返回是否全部落盘。"""
         total = self.reading_clock.advance()
-        if self.progress is None or self.document is None or total <= self.time_baseline:
-            return
-        graphic = self.graphic_screen
-        anchor = graphic.reading_anchor if graphic is not None else None
-        if anchor is not None:
-            self.time_anchor = json.dumps({"revision": anchor.revision, "run_id": anchor.run_id,
-                                           "text_offset": anchor.text_offset})
-        encoded = self.time_anchor
-        interval = TimeInterval(self.time_interval, self.book.account_id, self.book.book_id,
-                                self.document.chapter.uid, total - self.time_baseline, encoded, "local" if self.document.from_cache else "current")
+        if self.progress is None:
+            return True
         try:
-            self.progress.time_checkpoint(self.time_session, interval)
+            if self.document is not None and total > self.time_baseline:
+                graphic = self.graphic_screen
+                anchor = graphic.reading_anchor if graphic is not None else None
+                if anchor is not None:
+                    self.time_anchor = json.dumps({"revision": anchor.revision, "run_id": anchor.run_id,
+                                                   "text_offset": anchor.text_offset})
+                interval = TimeInterval(self.time_interval, self.book.account_id, self.book.book_id,
+                                        self.document.chapter.uid, total - self.time_baseline, self.time_anchor,
+                                        "local" if local_only or self.document.from_cache else "current")
+                self.progress.time_checkpoint(self.time_session, interval)
+            else:
+                self.progress.flush_time_checkpoints()
         except sqlite3.Error as error:
-            self.notify(f"本地阅读时长保存失败：{error}", severity="error")
-            return
+            self.time_storage_failed(error)
+            return False
         self.time_saved_at = self.reading_clock.last
+        return True
 
     def tick_reading_time(self) -> None:
         """每秒刷新调试信息，每五秒持久化真实阅读余量。"""
@@ -432,25 +458,28 @@ class ReaderScreen(Screen[None]):
 
     def reading_time_status(self) -> str:
         """返回本次本书累计、本地保留、待确认秒数及暂停原因。"""
-        records = self.progress.time_intervals(self.book.account_id, self.book.book_id) if self.progress else []
+        try:
+            records = self.progress.time_intervals(self.book.account_id, self.book.book_id) if self.progress else []
+        except sqlite3.Error as error:
+            failure("reading_time.status", error)
+            return f"有效 {int(self.reading_clock.total)}秒 · 本地记录暂不可读 · {self.reading_clock.reason}"
         local = sum(item.seconds for item in records if item.status == "local")
         unknown = sum(item.seconds for item in records if item.status == "unknown")
         return f"有效 {int(self.reading_clock.total)}秒 · 本地保留 {int(local)}秒 · 待确认 {int(unknown)}秒 · {self.reading_clock.reason}"
 
-    def close_time_interval(self, *, local_only: bool = True) -> str:
-        """落盘轮换并返回旧身份；local_only 默认保留本地，在线上传须显式指定 False。"""
-        self.flush_reading_time()
+    def close_time_interval(self, *, local_only: bool = True) -> str | None:
+        """冻结并轮换区间；local_only 默认本地保留，保存失败仅保留快照而不上传。"""
+        saved = self.flush_reading_time(local_only=local_only)
         previous = self.time_interval
-        if local_only and self.progress is not None:
-            self.progress.set_time_status(previous, "local")
         self.time_interval = uuid4().hex
         self.time_baseline = self.reading_clock.total
         self.time_anchor = ""
-        return previous
+        return previous if saved else None
 
     async def settle_current_time(self) -> None:
         """轮换并单次结算当前在线区间；供定时上传和生命周期统一预算调用。"""
         if self.sync is None or self.syncing or self.transitioning or self.closing:
             return
         interval_id = self.close_time_interval(local_only=False)
-        await self.synchronize(time_interval=interval_id)
+        if interval_id is not None:
+            await self.synchronize(time_interval=interval_id)

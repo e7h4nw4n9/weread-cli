@@ -1,5 +1,6 @@
 """以整页图像显示 XHTML/CSS 排版结果。"""
 
+from weread_tui.core.diagnostics import failure
 from weread_tui.weread.web_reader import WebSessionExpired
 from weread_tui.ui.session_recovery import ReadingReady
 import asyncio
@@ -194,7 +195,10 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                     self.stylesheet = await self.provider.get_stylesheet(self.document)
                 except WebSessionExpired:
                     raise
-                except ContentError:
+                except ContentError as error:
+                    if version != self.render_version or self.closing:
+                        return
+                    failure("render.stylesheet", error)
                     self.stylesheet = ""
                     self.stylesheet_failed = True
                     report(self, "render", version, "原书样式暂不可用，采用默认排版…", level="warning")
@@ -240,14 +244,14 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 report(self, "render", version, result, finished=True, level="warning" if warning else "information")
         except WebSessionExpired as error:
             if version == self.render_version and not self.closing:
+                failure("render.session", error)
                 report(self, "render", version, str(error), finished=True, level="error")
                 if self.session_expired is not None:
                     self.session_expired()
         except (ContentError, ProviderError, RenderError, PositionError) as error:
-            from weread_tui.core.diagnostics import failure
-            failure("render", error)
             if version != self.render_version or self.closing:
                 return
+            failure("render", error)
             self.font_scale, self.line_height = self.rendered_settings
             report(self, "render", version, str(error), finished=True, level="error")
         finally:

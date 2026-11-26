@@ -2,7 +2,7 @@
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 import sqlite3
 import time
@@ -27,6 +27,7 @@ class ProgressStore:
     def __init__(self, path: Path) -> None:
         """path 指向本地数据库，各操作结束即提交并关闭连接。"""
         self.path = path
+        self.unsaved_time: dict[str, tuple[str, TimeInterval]] = {}
         path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as database:
             reading_time.initialize(database)
@@ -50,8 +51,8 @@ class ProgressStore:
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        """提供短生命周期连接；事务成功时提交，异常时回滚。"""
-        database = sqlite3.connect(self.path)
+        """提供短生命周期连接；锁冲突立即返回，避免 UI 线程等待默认五秒。"""
+        database = sqlite3.connect(self.path, timeout=0)
         try:
             with database:
                 yield database
@@ -170,8 +171,21 @@ class ProgressStore:
 
     def time_checkpoint(self, session_id: str, interval: TimeInterval) -> None:
         """保存 session_id 本次 interval 的绝对秒数及位置；重复调用不会累计两次。"""
-        with self._connect() as database:
-            reading_time.checkpoint(database, session_id, interval)
+        self.unsaved_time[interval.interval_id] = (session_id, interval)
+        self.flush_time_checkpoints()
+
+    def flush_time_checkpoints(self) -> None:
+        """重试本进程暂存的原会话快照；失败区间仅本地保留，不改绑新章节。"""
+        for interval_id, (session_id, interval) in list(self.unsaved_time.items()):
+            try:
+                with self._connect() as database:
+                    reading_time.checkpoint(database, session_id, interval)
+            except sqlite3.Error:
+                # 后续 Reader 复用同一存储；离书不丢快照，退出进程仍无法保证保存。
+                self.unsaved_time = {key: (session, replace(item, status="local"))
+                                     for key, (session, item) in self.unsaved_time.items()}
+                raise
+            del self.unsaved_time[interval_id]
 
     def time_intervals(self, account: str, book: str) -> list[TimeInterval]:
         """读取 account/book 的全部本地时长区间。"""
