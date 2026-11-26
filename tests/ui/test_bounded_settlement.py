@@ -142,7 +142,7 @@ async def test_http_phases_share_deadline_without_replaying_time(
     provider = WereadProvider(Credentials(vid="reader", skey="test", api_key="key"), transport)
     store = ProgressStore(tmp_path / "progress.sqlite3")
     reader = ReaderScreen(provider, AccountService(CredentialStore(), transport), book, document.chapter, progress=store)
-    monkeypatch.setattr(reader, "on_mount", lambda: None)
+    monkeypatch.setattr(ReaderScreen, "on_mount", lambda self: None)
     reader.document = document
     anchor = prepare_document(document.source, "txt").anchor_from_source(2)
     assert reader.sync is not None
