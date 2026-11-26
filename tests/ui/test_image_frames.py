@@ -21,7 +21,7 @@ async def test_frame_reports_only_loaded_visible_real_images(monkeypatch: Any) -
         neighbor = PageSpan("i2", 0, 1, 1, top=30, bottom=100, image_kind="image")
         pages.session = SimpleNamespace(page_count=2, page_map=PageMap("revision", [visible, placeholder, neighbor]))  # type: ignore[assignment]
         pages.images = {0: SimpleNamespace(image="page-0.png"), 1: SimpleNamespace(image="page-1.png")}  # type: ignore[dict-item]
-        messages = []
+        messages: list[ContinuousPages.FrameChanged] = []
         monkeypatch.setattr(pages, "post_message", messages.append)
         pages.frame(0, False)
         assert messages[-1].readable_images == [visible]

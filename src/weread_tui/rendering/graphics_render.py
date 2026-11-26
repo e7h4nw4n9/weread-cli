@@ -75,9 +75,9 @@ class RenderSession:
                             # 连续重排会重复取消旧任务，不能取消句柄交付。
                     await self._stop_process(process)
                     raise
-            except Exception as error:
-                failure("render.spawn", error)
-                raise RenderError("无法创建图形渲染进程，请重新打开章节。") from error
+            except Exception as spawn_error:
+                failure("render.spawn", spawn_error)
+                raise RenderError("无法创建图形渲染进程，请重新打开章节。") from spawn_error
             finally:
                 self._creation = None
             self._process = process
@@ -113,13 +113,13 @@ class RenderSession:
                             raise ValueError("spans")
                         for span in result["spans"]:
                             PageSpan(**span)
-                except (ValueError, TypeError, KeyError) as error:
-                    failure("render.result", error)
-                    raise RenderError("图形渲染进程返回了无效结果，请重试。") from error
+                except (ValueError, TypeError, KeyError) as result_error:
+                    failure("render.result", result_error)
+                    raise RenderError("图形渲染进程返回了无效结果，请重试。") from result_error
                 return result
-            except OSError as error:
-                failure("render.communication", error)
-                raise RenderError("图形渲染通信失败，请重新打开章节。") from error
+            except OSError as communication_error:
+                failure("render.communication", communication_error)
+                raise RenderError("图形渲染通信失败，请重新打开章节。") from communication_error
             finally:
                 await self._stop_process(process)
                 self._process = None

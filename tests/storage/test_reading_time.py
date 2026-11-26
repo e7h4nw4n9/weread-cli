@@ -50,7 +50,8 @@ def test_time_intent_is_atomic_and_restart_keeps_unknown(tmp_path: Path, monkeyp
     assert event is not None
     interval = TimeInterval("interval", "a", "b", "c", 1.9)
     store.time_checkpoint("old", interval)
-    original = progress_module.put_record
+    from weread_tui.storage.sync_records import put_record
+    original = put_record
 
     def fail(*args: object) -> None:
         """args 为位置事务参数；模拟第二条意图写入失败。"""

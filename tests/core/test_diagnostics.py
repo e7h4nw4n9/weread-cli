@@ -1,6 +1,7 @@
 """安全诊断的持久化、脱敏及失败隔离回归。"""
 
 import logging
+import sys
 from pathlib import Path
 
 import pytest
@@ -42,7 +43,7 @@ def test_runtime_log_failure_does_not_escape(
         raise OSError("sensitive details")
 
     monkeypatch.setattr(diagnostics, "_warned", False)
-    monkeypatch.setattr(diagnostics.sys, "stderr", None)
+    monkeypatch.setattr(sys, "stderr", None)
     if failure_point == "write":
         monkeypatch.setattr(handler.stream, "write", unavailable)
     else:
