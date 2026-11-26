@@ -216,10 +216,12 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 index = pending.page_map.locate(anchor) if anchor is not None else (pending.page_count - 1 if self.landing == "end" else 0)
             except PositionError as error:
                 if self.resume_position is not None and self.resume_position.source == "cloud" and not self.session.page_count:
+                    failure("render.locate", error)
                     self.dismiss(f"云端字符无法在书页准确定位：{error}")
                     return
                 if self.session.page_count or self.saved_progress is None:
                     raise
+                failure("render.locate", error)
                 self.position_notice = f"无法准确恢复本地位置：{error}旧记录已保留，从章首显示。"
                 index, anchor = 0, None
             row = index * area.height

@@ -58,3 +58,37 @@ async def test_recoverable_render_errors_log_only_current_failures(
             assert expired == [True]
         else:
             assert not content and not expired
+
+
+@pytest.mark.parametrize("source", ["cloud", "local"])
+async def test_resume_locate_failure_logs_render_locate_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str,
+) -> None:
+    """source 覆盖云端与本地续读定位失败，均记录 render.locate 诊断且不泄露正文。"""
+    from typing import Literal, cast
+
+    from weread_tui.core.positions import ContentAnchor
+    from weread_tui.reading.reading_resume import ResumePoint
+
+    async with reading_app(tmp_path, monkeypatch, cloud={}) as (app, pilot, store):
+        page = await wait_for_page(app, pilot)
+        assert diagnostics.configure()
+        log = tmp_path / ".local/state/weread-tui/weread.log"
+        before = log.stat().st_size
+
+        dismissed: list[object] = []
+        monkeypatch.setattr(page, "dismiss", lambda reason=None: dismissed.append(reason))
+        page.session.page_count = 0
+        resume_source = cast(Literal["local", "cloud"], source)
+        page.resume_position = ResumePoint(ContentAnchor("t0", 0, page.prepared.revision), 100.0, resume_source, "")
+        missing = ContentAnchor("t999", 0, page.prepared.revision)
+        await page.render_chapter(missing, page.render_version)
+
+        content = log.read_bytes()[before:].decode()
+        assert '"stage": "render.locate"' in content
+        assert '"exception": "PositionError"' in content
+        assert "当前排版无法定位原字符" not in content
+        if source == "cloud":
+            assert dismissed and "云端字符无法在书页准确定位" in str(dismissed[0])
+        else:
+            assert not dismissed and "无法准确恢复本地位置" in page.position_notice

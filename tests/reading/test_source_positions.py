@@ -52,3 +52,24 @@ def test_table_whitespace_keeps_original_structure() -> None:
     assert '<table>\n<tr>' in prepared.html
     assert '</tr>\n</table>' in prepared.html
     assert [run.text for run in prepared.runs.values()] == ["内容"]
+
+
+def test_xhtml_self_closing_non_void_tags_expand_without_shifting_offsets() -> None:
+    """HTML 非 void 自闭合标签在排版输入中展开，但原文坐标、void 与 SVG/Math 保持原样。"""
+    source = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<html xmlns="http://www.w3.org/1999/xhtml">'
+        '<head><title/><link href="a.css" rel="stylesheet"/></head>'
+        '<body><a id="top"/><div class="sep" /><p>甲<br/>乙<img src="x.png"/></p>'
+        '<svg viewBox="0 0 10 10"><path d="M0 0"/></svg><svg/></body></html>'
+    )
+    prepared = prepare_document(source)
+    assert "<title></title>" in prepared.html
+    assert '<a id="top"></a>' in prepared.html
+    assert '<div class="sep" ></div>' in prepared.html
+    assert '<link href="a.css" rel="stylesheet"/>' in prepared.html
+    assert "<br/>" in prepared.html
+    assert '<path d="M0 0"/>' in prepared.html
+    assert 'data-weread-run="i4"/>' in prepared.html
+    anchor = prepared.anchor_from_source(source.index("乙"))
+    assert prepared.source_offset(anchor) == source.index("乙")

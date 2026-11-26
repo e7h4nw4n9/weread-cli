@@ -66,4 +66,6 @@ def page_spans(document: Any, runs: dict[str, str]) -> list[dict[str, Any]]:
                     spans.append({"run_id": run_id, "start": start, "end": cursor, "page": page_index,
                                   **geometry, "nonblank_characters": sum(not character.isspace() for character in box.text),
                                   "cells": character_cells(box, source_indices)})
+    if runs and not spans:
+        raise PositionError("正文未能生成可定位的排版内容，无法保证阅读位置。")
     return spans

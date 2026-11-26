@@ -8,6 +8,12 @@ from weread_tui.core.positions import LAYOUT_WHITESPACE
 from weread_tui.core.positions import PreparedDocument
 from weread_tui.core.positions import SourceRun
 
+HTML_VOID_ELEMENTS = frozenset({
+    "area", "base", "br", "col", "embed", "hr", "img", "input",
+    "link", "meta", "param", "source", "track", "wbr",
+})
+FOREIGN_ROOT_ELEMENTS = frozenset({"svg", "math"})
+
 
 def normalize_characters(characters: list[str], spans: list[tuple[int, int]]) -> SourceRun:
     """规范化 characters 及对应 spans，保留普通空白供 CSS 排版。"""
@@ -42,6 +48,7 @@ class SourceParser(HTMLParser):
         self.characters: list[str] = []
         self.spans: list[tuple[int, int]] = []
         self.hidden = 0
+        self.foreign = 0
 
     def current_source_offset(self) -> int:
         """返回当前回调在原始 Unicode 字符串中的位置。"""
@@ -109,11 +116,17 @@ class SourceParser(HTMLParser):
         self.output.append(self.marked_tag(tag))
         if tag in ("head", "script", "style", "svg"):
             self.hidden += 1
+        if tag in FOREIGN_ROOT_ELEMENTS:
+            self.foreign += 1
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        """保留 tag/attrs 的自闭合写法。"""
+        """HTML 非 void 自闭合标签在排版输入中展开，void 与 SVG/Math 外来元素保持原样。"""
         self.flush_text()
-        self.output.append(self.marked_tag(tag))
+        raw = self.marked_tag(tag)
+        # WeasyPrint 使用 HTML5 解析器，非 void 自闭合标签（如 <title/>）会吞掉后续正文。
+        if not self.foreign and tag not in HTML_VOID_ELEMENTS and tag not in FOREIGN_ROOT_ELEMENTS:
+            raw = f"{raw[:-2]}></{tag}>"
+        self.output.append(raw)
 
     def handle_endtag(self, tag: str) -> None:
         """结束 tag 的作用范围，保留原始结束标签。"""
@@ -122,6 +135,8 @@ class SourceParser(HTMLParser):
         self.output.append(self.source[start:self.source.index(">", start) + 1])
         if tag in ("head", "script", "style", "svg"):
             self.hidden = max(0, self.hidden - 1)
+        if tag in FOREIGN_ROOT_ELEMENTS:
+            self.foreign = max(0, self.foreign - 1)
 
     def handle_comment(self, data: str) -> None:
         """保留注释 data，不将其计入可见片段。"""

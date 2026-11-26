@@ -148,3 +148,39 @@ async def test_loaded_image_is_readable_only_in_its_actual_viewport(tmp_path: Pa
         assert any(span.image_kind == "placeholder" for span in session.page_map.spans)
     finally:
         await session.close()
+
+
+async def test_xhtml_self_closing_title_does_not_swallow_body(tmp_path: Path) -> None:
+    """XHTML 的 <title/> 在 HTML5 排版中不得吞掉正文，正文与图片锚点均可定位。"""
+    source = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="no" ?>'
+        '<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">'
+        '<html xmlns="http://www.w3.org/1999/xhtml">'
+        '<head><title/><link href="../Styles/stylesheets.css" rel="stylesheet" type="text/css"/></head>'
+        '<body><div class="sep"/><p>正文首句</p><img src="missing.png" alt="配图"/></body></html>'
+    )
+    prepared = prepare_document(source)
+    anchor = prepared.anchor_from_source(source.index("正文首句"))
+    session = RenderSession(tmp_path)
+    try:
+        count = await session.paginate(prepared, stylesheet="", images={}, width=320, height=400)
+        assert count == 1
+        assert session.page_map is not None
+        assert session.page_map.locate(anchor) == 0
+        assert prepared.source_offset(anchor) == source.index("正文首句")
+        assert any(span.run_id.startswith("i") for span in session.page_map.spans)
+    finally:
+        await session.close()
+
+
+async def test_nonempty_source_producing_zero_spans_fails_explicitly(tmp_path: Path) -> None:
+    """原文存在正文片段却生成零可见 span 时，必须显式报错而非静默展示白页。"""
+    from weread_tui.rendering.graphics_render import RenderError
+
+    prepared = prepare_document("<html><body><p>全部被隐藏的正文</p></body></html>")
+    session = RenderSession(tmp_path)
+    try:
+        with pytest.raises(RenderError, match="图形排版失败"):
+            await session.paginate(prepared, stylesheet="body { display: none; }", images={}, width=320, height=400)
+    finally:
+        await session.close()
