@@ -1,6 +1,7 @@
 """自动恢复登录、扫码及书架首页的启动流程。"""
 
 from weread_tui.ui.session_recovery import SessionExpired, ReadingReady, ReadingRecovery
+from weread_tui.ui.catalogue import CatalogueScreen
 from weread_tui.ui.reader import ReaderScreen
 from weread_tui.reading.reading_resume import ResumePoint
 from weread_tui.weread.provider import WereadProvider, ProviderError
@@ -332,3 +333,24 @@ class WereadApp(App[None]):
         self.notify("已退出登录，阅读记录和缓存已保留。")
         self.route_account(scan_if_missing=True)
         self.call_after_refresh(self.finish_recovery_transition)
+
+    def on_app_focus(self, event: events.AppFocus) -> None:
+        """终端获得焦点时恢复资格，不将后台时间计入阅读。"""
+        self.update_reading_focus(True)
+
+    def on_app_blur(self, event: events.AppBlur) -> None:
+        """终端失焦立即结算旧区间并暂停。"""
+        self.update_reading_focus(False)
+
+    def update_reading_focus(self, focused: bool) -> None:
+        """focused 分发到仍挂载的本书计时器。"""
+        for screen in self.screen_stack:
+            if isinstance(screen, ReaderScreen):
+                screen.reading_clock.focus(focused)
+
+    def on_key(self, event: events.Key) -> None:
+        """阅读页及目录中的按键刷新活动时间，沿用此前实际内容量。"""
+        if isinstance(self.screen, (GraphicsScreen, CatalogueScreen)):
+            for screen in self.screen_stack:
+                if isinstance(screen, ReaderScreen):
+                    screen.reading_clock.activity()

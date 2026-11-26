@@ -1,5 +1,9 @@
 """图形阅读的加载与续读控制；不再渲染独立文字阅读界面。"""
 
+from weread_tui.reading.reading_clock import ReadingClock
+from weread_tui.storage.reading_time import TimeInterval
+import json
+import sqlite3
 from weread_tui.reading.navigation import ChapterTarget
 from weread_tui.reading.source_positions import prepare_document
 from weread_tui.ui.session_recovery import SessionExpired
@@ -72,6 +76,14 @@ class ReaderScreen(Screen[None]):
         self.record_start = resume_plan is None
         self.graphic_screen: GraphicsScreen | None = None
         self.pending_cloud_resume: ResumePlan | None = None
+        self.reading_clock = ReadingClock()
+        self.time_session = uuid4().hex
+        self.time_interval = uuid4().hex
+        self.time_baseline = 0.0
+        self.time_anchor = ""
+        self.time_saved_at = self.reading_clock.last
+        if progress is not None:
+            progress.recover_reading_time(book.account_id, book.book_id, self.time_session)
 
     def compose(self) -> ComposeResult:
         """只显示加载状态，不提供文字正文或 g 模式切换。"""
@@ -80,13 +92,16 @@ class ReaderScreen(Screen[None]):
 
     def on_mount(self) -> None:
         """进入后加载当前章节。"""
+        self.reading_clock.focus(self.app.app_focus)
         self.action_reload()
+        self.set_interval(1, self.tick_reading_time)
         self.set_interval(30, self.retry_sync)
         if self.sync is not None and self.progress is not None and self.progress.pending_position(self.book.account_id, self.book.book_id):
             self.sync_timer = self.set_timer(5, self.retry_sync)
 
     def action_reload(self) -> None:
         """重试当前章节，取消旧请求并使旧结果失效。"""
+        self.reading_clock.pause("加载")
         self.load_version += 1
         if self.load_version > 1 or self.load_notice is None:
             from time import monotonic_ns
@@ -124,7 +139,7 @@ class ReaderScreen(Screen[None]):
             report(self, "chapter", version, "正在准备书页…")
             self.graphic_screen = GraphicsScreen(self.provider, document, capabilities, progress=self.progress,
                 resume=point, from_start=point is None, landing=self.chapter_target.landing, chapters=self.chapters, sync=self.sync, record_start=self.record_start, load_notice=self.load_notice,
-                reading_changed=self.reading_changed, retry_sync=partial(self.retry_sync, manual=True), session_expired=self.session_expired, catalogue_closed=self.apply_cloud_resume)
+                reading_changed=self.reading_changed, reading_clock=self.reading_clock, reading_time_status=self.reading_time_status, retry_sync=partial(self.retry_sync, manual=True), session_expired=self.session_expired, catalogue_closed=self.apply_cloud_resume)
             self.graphic_screen.font_scale, self.graphic_screen.line_height = self.recovery_settings
             self.record_start = False
             self.app.push_screen(self.graphic_screen, partial(self.graphics_closed, screen=self.graphic_screen))
@@ -148,6 +163,8 @@ class ReaderScreen(Screen[None]):
         """reason 为选中章节、云端定位失败信息或正常关闭；分别切章、回退或返回书架。"""
         if self.closing or (screen is not None and screen is not self.graphic_screen):
             return
+        self.reading_clock.pause("加载")
+        self.close_time_interval()
         self.graphic_screen = None
         if isinstance(reason, ChapterTarget):
             self.chapter_selected(reason.chapter, target=reason)
@@ -179,6 +196,7 @@ class ReaderScreen(Screen[None]):
     def chapter_selected(self, chapter: Chapter | None, *, target: ChapterTarget | None = None) -> None:
         """chapter 为明确选择；target 携带连续翻章落点，默认章首，取消不影响任务。"""
         if chapter is not None:
+            self.close_time_interval()
             self.chapter_target = target or ChapterTarget(chapter)
             self.pending_cloud_resume = None
             self.recovery_point = None
@@ -285,6 +303,8 @@ class ReaderScreen(Screen[None]):
         """离书最多等待 3 秒；未完成写入意图已落盘，下次先读回核对。"""
         if self.closing:
             return
+        self.reading_clock.pause("离书")
+        self.flush_reading_time()
         self.closing = True
         self.pending_cloud_resume = None
         if self.sync_timer is not None:
@@ -312,8 +332,56 @@ class ReaderScreen(Screen[None]):
 
     def on_unmount(self) -> None:
         """使取消后仍返回的旧任务无法打开新页面。"""
+        self.reading_clock.pause("离书")
+        self.flush_reading_time()
         self.closing = True
         self.pending_cloud_resume = None
         report(self, "chapter", self.load_version, "", cancelled=True)
         report(self, "sync", self.sync_notice_version, "", cancelled=True)
         self.load_version += 1
+
+    def flush_reading_time(self) -> None:
+        """保存当前章节区间及最后显示位置，公开供离书与在线结算复用。"""
+        total = self.reading_clock.advance()
+        if self.progress is None or self.document is None or total <= self.time_baseline:
+            return
+        graphic = self.graphic_screen
+        anchor = graphic.reading_anchor if graphic is not None else None
+        if anchor is not None:
+            self.time_anchor = json.dumps({"revision": anchor.revision, "run_id": anchor.run_id,
+                                           "text_offset": anchor.text_offset})
+        encoded = self.time_anchor
+        interval = TimeInterval(self.time_interval, self.book.account_id, self.book.book_id,
+                                self.document.chapter.uid, total - self.time_baseline, encoded, "local" if self.document.from_cache else "current")
+        try:
+            self.progress.time_checkpoint(self.time_session, interval)
+        except sqlite3.Error as error:
+            self.notify(f"本地阅读时长保存失败：{error}", severity="error")
+            return
+        self.time_saved_at = self.reading_clock.last
+
+    def tick_reading_time(self) -> None:
+        """每秒刷新调试信息，每五秒持久化真实阅读余量。"""
+        self.reading_clock.advance()
+        if self.reading_clock.last - self.time_saved_at >= 5:
+            self.flush_reading_time()
+        if self.graphic_screen is not None and self.graphic_screen.is_attached and not self.graphic_screen.closing:
+            self.graphic_screen.update_status()
+
+    def reading_time_status(self) -> str:
+        """返回本次本书累计、本地保留、待确认秒数及暂停原因。"""
+        records = self.progress.time_intervals(self.book.account_id, self.book.book_id) if self.progress else []
+        local = sum(item.seconds for item in records if item.status == "local")
+        unknown = sum(item.seconds for item in records if item.status == "unknown")
+        return f"有效 {int(self.reading_clock.total)}秒 · 本地保留 {int(local)}秒 · 待确认 {int(unknown)}秒 · {self.reading_clock.reason}"
+
+    def close_time_interval(self, *, local_only: bool = True) -> str:
+        """落盘轮换并返回旧身份；local_only 默认保留本地，在线上传须显式指定 False。"""
+        self.flush_reading_time()
+        previous = self.time_interval
+        if local_only and self.progress is not None:
+            self.progress.set_time_status(previous, "local")
+        self.time_interval = uuid4().hex
+        self.time_baseline = self.reading_clock.total
+        self.time_anchor = ""
+        return previous

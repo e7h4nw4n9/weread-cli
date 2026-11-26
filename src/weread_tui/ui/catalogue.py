@@ -1,5 +1,6 @@
 """阅读中的层级目录弹窗，取消不修改任何阅读位置。"""
 
+from collections.abc import Callable
 from textual.app import ComposeResult
 from weread_tui.ui.task_messages import MessageHost, TaskNotice
 from textual.binding import Binding
@@ -22,11 +23,12 @@ class CatalogueScreen(ModalScreen[Chapter | None]):
     CatalogueScreen Static { height: auto; padding: 0 1; }
     """
 
-    def __init__(self, chapters: list[Chapter], current_uid: str) -> None:
+    def __init__(self, chapters: list[Chapter], current_uid: str, *, activity: Callable[[], None] | None = None) -> None:
         """chapters 保持原目录顺序和层级，current_uid 决定初始高亮章节。"""
         super().__init__()
         self.chapters = chapters
         self.current_uid = current_uid
+        self.activity = activity
 
     def compose(self) -> ComposeResult:
         """目录只展示章节，Enter 选章，Esc/q 取消。"""
@@ -43,8 +45,17 @@ class CatalogueScreen(ModalScreen[Chapter | None]):
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:
         """event 指定用户明确选择的章节，包括当前章重新从起点阅读。"""
+        if self.activity is not None:
+            self.activity()
         self.dismiss(self.chapters[event.index])
 
     def action_cancel(self) -> None:
         """返回原图形页，不触发切章或保存。"""
+        if self.activity is not None:
+            self.activity()
         self.dismiss(None)
+
+    def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
+        """目录高亮操作刷新活动时间，继续使用打开前正文的内容量。"""
+        if self.activity is not None:
+            self.activity()
