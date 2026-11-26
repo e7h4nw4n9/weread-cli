@@ -256,7 +256,7 @@ class WereadApp(App[None]):
         self.recovery = ReadingRecovery(reader, point, *settings)
         self.account.web_status = "已失效"
         self.recovery_loading = True
-        reader.closing = True
+        await reader.close_reader(local_only=True)
         for screen in self.screen_stack[1:]:
             self.workers.cancel_node(screen)
         while len(self.screen_stack) > 1:
@@ -308,6 +308,13 @@ class WereadApp(App[None]):
         if isinstance(screen, (LibraryScreen, ReaderScreen, GraphicsScreen)):
             yield SystemCommand("退出登录", "清除全部本地授权并重新扫码，保留阅读记录", self.logout)
 
+    async def action_quit(self) -> None:
+        """正常退出先结算当前阅读，位置和时长共用生命周期预算。"""
+        for screen in self.screen_stack:
+            if isinstance(screen, ReaderScreen):
+                await screen.close_reader()
+        self.exit()
+
     async def logout(self) -> None:
         """停止旧任务、清除授权并开始新的扫码，不执行离书补传。"""
         self.recovery_loading = True
@@ -315,7 +322,7 @@ class WereadApp(App[None]):
         self.stay_on_login_cancel = True
         for screen in self.screen_stack[1:]:
             if isinstance(screen, ReaderScreen):
-                screen.closing = True
+                await screen.close_reader(local_only=True)
             self.workers.cancel_node(screen)
         while len(self.screen_stack) > 1:
             await self.pop_screen()
