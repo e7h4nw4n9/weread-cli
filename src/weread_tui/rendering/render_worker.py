@@ -28,11 +28,14 @@ def rasterize(directory: Path, index: int) -> None:
 
 def main() -> None:
     """执行一份任务；原生库错误通过 JSON 返回，不让界面进程崩溃。"""
-    job = json.load(sys.stdin)
+    from weread_tui.core.diagnostics import configure, failure, phase
+
+    configure()
     try:
+        job = json.load(sys.stdin)
         result: dict[str, Any] = {}
         # 原生库的导入提示和日志不能混入 stdout 上的 JSON 通信。
-        with redirect_stdout(sys.stderr):
+        with phase("render.native"), redirect_stdout(sys.stderr):
             if job["action"] == "paginate":
                 from weread_tui.rendering.native_render import paginate
 
@@ -44,8 +47,9 @@ def main() -> None:
             else:
                 rasterize(Path(job["directory"]), int(job["index"]))
         print(json.dumps(result), flush=True)
-    except (OSError, ValueError, RuntimeError, ImportError) as error:
-        print(json.dumps({"error": str(error)}), flush=True)
+    except Exception as error:
+        failure("render.native", error)
+        print(json.dumps({"error": "图形排版失败，请检查本地诊断日志。"}), flush=True)
         raise SystemExit(1) from None
 
 

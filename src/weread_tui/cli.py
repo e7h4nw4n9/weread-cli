@@ -11,8 +11,12 @@ def check_startup(*, verbose: bool = False) -> TerminalProbe:
     """启动与 doctor 共用诊断；必要能力缺失时集中显示修复办法并退出。"""
     from weread_tui.terminal.startup import check_environment
 
-    report = check_environment()
+    from weread_tui.core.diagnostics import failure, phase
+
+    with phase("startup.environment"):
+        report = check_environment()
     if report.issues:
+        failure("startup.environment", RuntimeError())
         typer.echo("环境检查未通过：")
         for issue in report.issues:
             typer.echo(f"- {issue}")
@@ -29,27 +33,44 @@ def launch(context: typer.Context, debug: bool = typer.Option(False, "--debug", 
     """context 无子命令时先检测再启动，debug 开启首页诊断。"""
     if context.invoked_subcommand is not None:
         return
-    from weread_tui.core.diagnostics import configure
+    from weread_tui.core.diagnostics import configure, failure
 
-    logging_ready = configure(debug)
+    configure(debug)
+
+    try:
+        _run_reader(debug)
+    except typer.Exit:
+        raise
+    except Exception as error:
+        failure("startup.application", error)
+        typer.echo("阅读器启动失败，请运行 weread doctor 检查环境，或查看本地诊断日志。", err=True)
+        raise typer.Exit(1) from None
+
+
+def _run_reader(debug: bool) -> None:
+    """debug 控制首页诊断，启动失败统一交由命令入口处理。"""
+    from weread_tui.core.diagnostics import phase
+
     terminal = check_startup()
     from weread_tui.terminal.startup import initialize_graphics
 
-    initialize_graphics(terminal)
+    with phase("startup.graphics"):
+        initialize_graphics(terminal)
     from pathlib import Path
     from weread_tui.ui.app import WereadApp
     from weread_tui.storage.progress import ProgressStore
 
     progress = ProgressStore(Path.home() / ".local/share/weread-tui/progress.sqlite3")
     application = WereadApp(progress=progress, debug_mode=debug)
-    if not logging_ready:
-        application.call_after_refresh(application.notify, "日志写入失败。", severity="warning")
     application.run()
 
 
 @app.command()
 def doctor() -> None:
     """检查终端、中文字体与原生图形依赖，不打开阅读器。"""
+    from weread_tui.core.diagnostics import configure
+
+    configure()
     check_startup(verbose=True)
 
 
@@ -60,7 +81,11 @@ def logout() -> None:
     from keyring.errors import KeyringError
     try:
         CredentialStore.system().clear()
-    except KeyringError:
+    except KeyringError as error:
+        from weread_tui.core.diagnostics import configure, failure
+
+        configure()
+        failure("logout.credentials", error)
         typer.echo("清除登录失败，请检查钥匙串访问权限。", err=True)
         raise typer.Exit(1) from None
     typer.echo("已清除登录，下次启动请重新扫码。")

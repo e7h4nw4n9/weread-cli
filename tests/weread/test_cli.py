@@ -84,3 +84,16 @@ def test_doctor_reports_missing_chinese_glyphs(tmp_path: Path) -> None:
     assert result.returncode == 1
     assert "中文字符的字形" in result.stdout and "字体册" in result.stdout
     assert "Traceback" not in result.stdout + result.stderr
+
+
+def test_successful_startup_is_silent(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """monkeypatch 提供已通过的环境；capsys 验证普通启动与 doctor 的输出差异。"""
+    from weread_tui.cli import check_startup
+    from weread_tui.terminal import startup
+
+    report = startup.StartupReport(terminal=startup.TerminalProbe("kitty", 10, 20, "#000000", "#ffffff"))
+    monkeypatch.setattr(startup, "check_environment", lambda: report)
+    assert check_startup() == report.terminal
+    assert capsys.readouterr().out == ""
+    check_startup(verbose=True)
+    assert "环境检查通过" in capsys.readouterr().out

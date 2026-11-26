@@ -8,6 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+from weread_tui.core.diagnostics import failure, phase
 from weread_tui.core.positions import PageMap
 from weread_tui.core.positions import PageSpan
 from weread_tui.core.positions import PreparedDocument
@@ -74,20 +75,46 @@ class RenderSession:
                             # 连续重排会重复取消旧任务，不能取消句柄交付。
                     await self._stop_process(process)
                     raise
+            except Exception as error:
+                failure("render.spawn", error)
+                raise RenderError("无法创建图形渲染进程，请重新打开章节。") from error
             finally:
                 self._creation = None
             self._process = process
             try:
-                output, _ = await process.communicate(json.dumps({"directory": str(self.directory), **job}).encode())
+                with phase("render.worker"):
+                    output, _ = await process.communicate(json.dumps({"directory": str(self.directory), **job}).encode())
+                if process.returncode:
+                    error = RenderError("图形渲染进程异常退出，请重新打开章节。")
+                    failure("render.signal" if process.returncode < 0 else "render.exit", error,
+                            returncode=process.returncode)
+                    raise error
                 if not output:
-                    raise RenderError("图形渲染进程异常退出，请重新打开章节。")
+                    error = RenderError("图形渲染进程没有返回结果，请重试。")
+                    failure("render.empty", error)
+                    raise error
                 try:
-                    result: dict[str, Any] = json.loads(output)
-                except json.JSONDecodeError as error:
-                    raise RenderError("图形渲染进程返回了不完整结果，请重试。") from error
-                if process.returncode or "error" in result:
-                    raise RenderError(result.get("error", "图形渲染未完成。"))
+                    result = json.loads(output)
+                    if not isinstance(result, dict):
+                        raise ValueError("result")
+                    if "error" in result:
+                        error = RenderError("图形排版失败，请检查本地诊断日志后重试。")
+                        failure("render.worker_error", error)
+                        raise error
+                    if job["action"] == "paginate":
+                        if type(result.get("page_count")) is not int or result["page_count"] < 1:
+                            raise ValueError("page_count")
+                        if not isinstance(result.get("spans"), list):
+                            raise ValueError("spans")
+                        for span in result["spans"]:
+                            PageSpan(**span)
+                except (ValueError, TypeError, KeyError) as error:
+                    failure("render.result", error)
+                    raise RenderError("图形渲染进程返回了无效结果，请重试。") from error
                 return result
+            except OSError as error:
+                failure("render.communication", error)
+                raise RenderError("图形渲染通信失败，请重新打开章节。") from error
             finally:
                 await self._stop_process(process)
                 self._process = None
