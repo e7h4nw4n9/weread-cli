@@ -35,10 +35,60 @@ async def test_minimal_bookshelf_filters_and_aligns_titles(debug: bool) -> None:
         assert [str(title.content) for title in titles] == ['置顶书', '普通书']
         assert titles[0].region.x == titles[1].region.x
         assert app.screen.query_one('#library-status', Static).display == debug
+        assert app.screen.query_one('#books').region.y == 0
+        if debug:
+            assert app.screen.query_one('#library-status', Static).region.bottom == 30
         assert not app.screen.query_one('#library-state', Static).display
         await pilot.press('?')
         await pilot.pause()
         assert any("j/k" in str(widget.content) for widget in app.screen.query("MessageHost Static").results(Static))
+
+
+async def test_bookshelf_shows_loading_then_displays_list_at_top_without_shift() -> None:
+    """书架未加载完成时隐藏列表并居中显示 loading，完成后一次性显示且无顶部空白。"""
+    import asyncio
+    from weread_tui.ui.loading import LoadingState
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        """按 request 挂起书架响应以验证 loading 态与加载后位置。"""
+        if request.method == 'GET':
+            return httpx.Response(200, json={})
+        api = json.loads(request.content).get('api_name')
+        if api != '/shelf/sync':
+            return httpx.Response(200, json={})
+        started.set()
+        await release.wait()
+        return httpx.Response(200, json={'books': [
+            {'bookId': '1', 'title': '第一本书'},
+            {'bookId': '2', 'title': '第二本书'},
+        ]})
+
+    credentials = CredentialStore()
+    credentials.warning = ""
+    credentials.save(Credentials(vid='reader', skey='session', api_key='key'))
+    app = WereadApp(AccountService(credentials, httpx.MockTransport(respond)), debug_mode=False)
+    async with app.run_test(size=(80, 30)) as pilot:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        await pilot.pause()
+        assert isinstance(app.screen, LibraryScreen)
+        loading = app.screen.query_one('#library-loading', LoadingState)
+        assert loading.display
+        assert '正在加载书架' in str(loading.query_one('.loading-label', Static).content)
+        assert not app.screen.query_one('#books').display
+        assert not app.screen.query_one('#library-state').display
+        assert not any('正在读取书架' in str(w.content) for w in app.screen.query('MessageHost Static').results(Static))
+
+        release.set()
+        await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=5)
+        assert not loading.display
+        books = app.screen.query_one('#books')
+        assert books.display and books.region.y == 0
+        assert [str(label.content) for label in books.query('.book-title').results(Label)] == ['第一本书', '第二本书']
+        assert not any('书架已加载' in str(w.content) for w in app.screen.query('MessageHost Static').results(Static))
 
 
 async def test_sync_notifications_deduplicate_only_background_failures() -> None:

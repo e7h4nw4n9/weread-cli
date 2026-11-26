@@ -5,6 +5,7 @@ import sqlite3
 from weread_tui.core.diagnostics import failure, info, warning
 from uuid import uuid4
 from textual.app import ComposeResult
+from weread_tui.ui.loading import LoadingState
 from weread_tui.ui.task_messages import report
 from weread_tui.ui.task_messages import MessageHost, TaskNotice
 from weread_tui.ui.sync_notice import SyncNotice
@@ -38,8 +39,23 @@ class LibraryScreen(Screen[None]):
         Binding("r", "refresh", "刷新书架"),
         Binding("question_mark", "help", "帮助"),
     ]
+    CATALOGUE_LOADING_WIDTH = 28
+    CATALOGUE_LOADING_HEIGHT = 7
+
     DEFAULT_CSS = """
-    LibraryScreen #library-status { height: auto; padding: 1; }
+    LibraryScreen { layers: base overlay; }
+    LibraryScreen #library-status {
+        dock: bottom; height: auto; padding: 0 1;
+        background: $surface; color: $text-muted;
+    }
+    LibraryScreen #library-state {
+        width: 100%; height: 1fr; content-align: center middle;
+    }
+    LibraryScreen #library-loading.catalogue-loading {
+        layer: overlay; overlay: screen;
+        padding: 0 1;
+        background: $surface; border: round $accent;
+    }
     LibraryScreen #books {
         height: 1fr; width: 100%; border: none;
         background: transparent; background-tint: transparent;
@@ -66,21 +82,58 @@ class LibraryScreen(Screen[None]):
         self.chapters: list[Chapter] = []
         self.selected_book: Book | None = None
         self.notice_version = 0
+        self.loading_books = False
 
     def compose(self) -> ComposeResult:
-        """生成单栏书籍列表，不在首页显示目录。"""
+        """生成单栏书籍列表、居中加载态与底部调试状态栏。"""
         yield MessageHost()
-        yield Static("", id="library-status", markup=False)
-        yield Static("", id="library-state", markup=False)
-        yield NavigationList(id="books")
+        yield LoadingState("正在加载书架…", id="library-loading")
+        state = Static("", id="library-state", markup=False)
+        state.display = False
+        yield state
+        books = NavigationList(id="books")
+        books.display = False
+        yield books
+        status = Static("", id="library-status", markup=False)
+        status.display = self.debug_mode
+        yield status
 
     def on_mount(self) -> None:
         """启动当前账号的书架读取。"""
         if "待验证" in (self.account.web_status, self.account.key_status):
             self.notify("网络或服务暂不可用，保留已有账号与缓存入口。", severity="warning")
         self.action_refresh()
-        self.query_one("#books", ListView).focus()
         self.set_interval(30, self.retry_pending_books)
+
+    def on_resize(self) -> None:
+        """窗口缩放时同步居中目录加载浮卡。"""
+        self.center_catalogue_loading()
+
+    def center_catalogue_loading(self) -> None:
+        """按当前窗口尺寸计算目录加载浮卡的居中偏移。"""
+        loading = self.query_one("#library-loading", LoadingState)
+        if loading.has_class("catalogue-loading"):
+            x = max(0, (self.size.width - self.CATALOGUE_LOADING_WIDTH) // 2)
+            y = max(0, (self.size.height - self.CATALOGUE_LOADING_HEIGHT) // 2)
+            loading.styles.offset = (x, y)
+
+    def show_catalogue_loading(self) -> None:
+        """在保留书架交互的前提下居中显示目录加载提示。"""
+        loading = self.query_one("#library-loading", LoadingState)
+        loading.add_class("catalogue-loading")
+        loading.styles.width = self.CATALOGUE_LOADING_WIDTH
+        loading.styles.height = self.CATALOGUE_LOADING_HEIGHT
+        self.center_catalogue_loading()
+        loading.show("正在加载目录…")
+
+    def hide_catalogue_loading(self) -> None:
+        """隐藏目录加载浮卡并复位尺寸与偏移。"""
+        loading = self.query_one("#library-loading", LoadingState)
+        loading.hide()
+        loading.remove_class("catalogue-loading")
+        loading.styles.width = None
+        loading.styles.height = None
+        loading.styles.offset = (0, 0)
 
     def action_refresh(self) -> None:
         """刷新前取消旧目录请求，避免已清空的书籍被旧响应填回。"""
@@ -89,29 +142,53 @@ class LibraryScreen(Screen[None]):
         self.run_worker(self.load_books(), group="shelf", exclusive=True)
 
     async def load_books(self) -> None:
-        """读取完整书架，仅在展示时过滤不支持的条目。"""
+        """读取完整书架；加载期间居中展示 loading，排序挂载完成后一次性显示列表。"""
         shelf = self.query_one("#books", ListView)
-        await shelf.clear()
+        state = self.query_one("#library-state", Static)
+        loading = self.query_one("#library-loading", LoadingState)
+        version = self.notice_version
+        self.loading_books = True
+        shelf.display = False
+        state.display = False
+        loading.remove_class("catalogue-loading")
+        loading.styles.width = None
+        loading.styles.height = None
+        loading.styles.offset = (0, 0)
+        loading.show("正在加载书架…")
         self.books = []
         self.chapters = []
-        version = self.notice_version
-        report(self, "shelf", version, "正在读取书架…")
         try:
             self.source_books = await self.provider.get_bookshelf()
+            if version != self.notice_version or not self.is_attached or not self.app.is_running:
+                return
             info("library.loaded", count=sum(1 for book in self.source_books if book.kind == "book"),
                  using_cache=self.provider.using_cache)
             await self.render_books()
-            if not self.is_attached or not self.app.is_running:
+            if version != self.notice_version or not self.is_attached or not self.app.is_running:
                 return
-            report(self, "shelf", version, "书架已加载", finished=True)
+            loading.hide()
+            shelf.display = bool(self.books)
+            state.display = not self.books
+            if self.books:
+                shelf.focus()
             self.retry_pending_books()
         except ProviderError as error:
+            if version != self.notice_version:
+                return
+            if self.is_attached and self.app.is_running:
+                loading.hide()
+                state.update(str(error))
+                state.display = not self.books
+                shelf.display = bool(self.books)
             self.show_error(error)
             if not isinstance(error, AuthenticationExpired):
                 self.retry_pending_books()
+        finally:
+            if version == self.notice_version:
+                self.loading_books = False
 
     async def render_books(self) -> None:
-        """置顶优先，组内取当前账号本地/云端较新阅读时间；稳定排序并保留高亮书籍。"""
+        """置顶优先，组内取当前账号本地/云端较新阅读时间；一次性批量挂载并保留高亮书籍。"""
         if not self.is_attached or not self.app.is_running:
             return
         shelf = self.query_one("#books", ListView)
@@ -125,29 +202,31 @@ class LibraryScreen(Screen[None]):
         self.books = sorted((book for book in self.source_books if book.kind == "book"), key=lambda book: (
             not book.pinned, -max(book.read_updated_at, times.get(book.book_id, 0))
         ))
+        items = [ListItem(Horizontal(
+            Static("📌" if book.pinned else "", classes="book-pin"),
+            Label(book.title, classes="book-title", markup=False), classes="book-row"))
+            for book in self.books]
         await shelf.clear()
         if not self.is_attached or not self.app.is_running:
             return
-        for book in self.books:
-            await shelf.append(ListItem(Horizontal(
-                Static("📌" if book.pinned else "", classes="book-pin"),
-                Label(book.title, classes="book-title", markup=False), classes="book-row")))
-            # 挂载会让出事件循环，退出后不能再访问已移除的界面。
+        if items:
+            await shelf.extend(items)
             if not self.is_attached or not self.app.is_running:
                 return
-        if self.books:
             shelf.index = next((index for index, book in enumerate(self.books) if selected is not None and book.book_id == selected.book_id), 0)
         state = self.query_one("#library-state", Static)
         state.update("暂无支持阅读的电子书。" if not self.books else "")
-        state.display = not self.books
-        self.show_status(f"书架共 {len(self.books)} 本电子书。")
+        if not self.loading_books:
+            state.display = not self.books
+            shelf.display = bool(self.books)
+        self.show_status()
 
     def on_screen_resume(self) -> None:
         """阅读页关闭后重新排序，保留当前高亮书籍和目录；初次进入仍由加载任务负责。"""
         if self.home and "已失效" in (self.account.web_status, self.account.key_status):
             self.post_message(self.KeyRequired())
             return
-        if self.books:
+        if self.books and not self.loading_books:
             self.retry_pending_books()
             self.run_worker(self.render_books(), group="shelf", exclusive=True)
 
@@ -162,13 +241,15 @@ class LibraryScreen(Screen[None]):
         """获取 book 目录后直接阅读；后一次选书取消前次请求，不在首页渲染章节。"""
         self.chapters = []
         self.selected_book = None
-        self.load_notice = (f"book-{uuid4().hex}", self.notice_version)
-        self.show_status(f"正在读取《{book.title}》目录…", content=True)
+        version = self.notice_version
+        self.load_notice = (f"book-{uuid4().hex}", version)
+        self.show_catalogue_loading()
+        self.show_status()
         try:
             self.chapters = await self.provider.get_chapters(book)
             self.selected_book = book
             if not self.chapters:
-                report(self, "open", self.notice_version, f"《{book.title}》暂无可读章节。", finished=True, level="warning")
+                report(self, "open", version, f"《{book.title}》暂无可读章节。", finished=True, level="warning")
                 return
             if self.progress is not None:
                 try:
@@ -200,10 +281,13 @@ class LibraryScreen(Screen[None]):
                                              progress=self.progress, load_notice=self.load_notice))
         except sqlite3.Error as error:
             failure("library.open", error)
-            report(self, "open", self.notice_version, "本地阅读记录暂不可读，未打开书籍；请稍后重试。",
+            report(self, "open", version, "本地阅读记录暂不可读，未打开书籍；请稍后重试。",
                    finished=True, level="error")
         except ProviderError as error:
             self.show_error(error, task="open")
+        finally:
+            if version == self.notice_version and self.is_attached:
+                self.hide_catalogue_loading()
 
     def on_unmount(self) -> None:
         """离开书架时移除未完成任务，完成结果仍按原计时消失。"""
@@ -240,28 +324,26 @@ class LibraryScreen(Screen[None]):
                     self.post_message(self.KeyRequired())
                     return
                 self.app.post_message(SyncNotice(book.account_id, book.book_id, sync.status, sync.notice_level, False))
-                self.show_status(sync.status)
+                self.show_status()
         except sqlite3.Error as error:
             failure("library.sync", error)
             self.notify("本地同步记录暂不可读或写入失败；本次同步已停止，请稍后重试。", severity="warning")
 
-    def show_status(self, message: str, *, content: bool = False) -> None:
-        """message 为诊断信息，content 为真时同时更新必要的内容提示。"""
-        if content:
-            report(self, "open", self.notice_version, message)
-        message = f"网页会话：{self.account.web_status} · 官方 API Key：{self.account.key_status}"
+    def show_status(self) -> None:
+        """在调试模式更新底部账号与缓存诊断信息。"""
+        summary = f"网页会话：{self.account.web_status} · 官方 API Key：{self.account.key_status}"
         if "待验证" in (self.account.web_status, self.account.key_status):
-            message += " 离线或服务暂不可用，保留本地缓存入口。"
+            summary += " 离线或服务暂不可用，保留本地缓存入口。"
         if self.account.store.warning:
-            message += " " + self.account.store.warning
+            summary += " " + self.account.store.warning
         if self.provider.upgrade_available:
-            message += " 官方接口有版本更新提示，当前数据仍可使用。"
+            summary += " 官方接口有版本更新提示，当前数据仍可使用。"
         if self.provider.using_cache:
-            message += " 部分阅读数据来自本地缓存。"
+            summary += " 部分阅读数据来自本地缓存。"
         status = self.query_one("#library-status", Static)
         status.display = self.debug_mode
         if self.debug_mode:
-            status.update(message)
+            status.update(summary)
 
     def show_error(self, error: ProviderError, *, task: str = "shelf") -> None:
         """显示 error；仅在明确鉴权失败时更新密钥状态。"""
@@ -270,7 +352,7 @@ class LibraryScreen(Screen[None]):
             self.account.key_status = "已失效" if self.account.credentials.api_key else "未提供"
             if self.home:
                 self.post_message(self.KeyRequired())
-        self.show_status(str(error))
+        self.show_status()
         report(self, task, self.notice_version, str(error), finished=True, level="error")
 
     def action_back(self) -> None:

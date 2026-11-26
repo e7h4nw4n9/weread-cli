@@ -14,6 +14,8 @@ import sqlite3
 
 from textual import events
 from textual.app import ComposeResult
+from textual.containers import Container
+from weread_tui.ui.loading import LoadingState
 from weread_tui.ui.task_messages import report
 from weread_tui.ui.task_messages import MessageHost, TaskNotice
 from textual.screen import Screen
@@ -52,7 +54,21 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
     DEFAULT_CSS = """
     GraphicsScreen #graphics-status { height: auto; padding: 0 1; }
     GraphicsScreen #graphics-error { height: auto; }
-
+    GraphicsScreen #graphics-body {
+        width: 100%; height: 1fr;
+        layers: page loading;
+    }
+    GraphicsScreen #graphics-page {
+        layer: page; width: 100%; height: 100%;
+    }
+    GraphicsScreen #graphics-loading {
+        layer: loading; position: absolute; width: 100%; height: 100%;
+        background: $background;
+    }
+    GraphicsScreen #debug-status {
+        dock: bottom; height: auto; padding: 0 1;
+        background: $surface; color: $text-muted;
+    }
     """
 
     def __init__(self, provider: WereadProvider, document: ChapterDocument, capabilities: TerminalCapabilities,
@@ -124,13 +140,19 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         self.ready = False
 
     def compose(self) -> ComposeResult:
-        """生成页图像区域及加载状态。"""
+        """生成顶部章节页码、书页/居中加载叠层及底部调试状态栏。"""
         yield MessageHost()
         yield Static(self.document.chapter.title, id="graphics-status", markup=False)
         error = Static("", id="graphics-error", markup=False)
         error.display = False
         yield error
-        yield self.pages
+        with Container(id="graphics-body"):
+            # 保持 #graphics-page 参与布局以获取真实 content_size，由顶层 #graphics-loading 遮罩等待过程。
+            yield self.pages
+            yield LoadingState("正在加载书页…", id="graphics-loading")
+        debug_bar = Static("", id="debug-status", markup=False)
+        debug_bar.display = bool(getattr(self.app, "debug_mode", False)) and self.reading_time_status is not None
+        yield debug_bar
 
     def on_mount(self) -> None:
         """等待首次布局完成，再测量可用阅读区域。"""
@@ -172,7 +194,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         self.render_notice_scope = self.load_notice if not self.has_displayed_content else None
         self.pages.request_layout(self.render_version)
         self.rendering = True
-        report(self, "render", self.render_version, "正在排版…")
+        label = "正在重新排版…" if self.has_displayed_content else "正在加载书页…"
+        self.query_one("#graphics-loading", LoadingState).show(label)
         work: WorkType[None] = partial(self.render_chapter, self.reading_anchor, self.render_version)
         self.run_worker(work, group="graphics", exclusive=True)
 
@@ -243,6 +266,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             self.reading_anchor = anchor if anchor is not None else pending.page_map.first_anchor(index)
             await self.pages.install(pending, area.height, self.capabilities.cell_height, version, row, paths)
             if version == self.render_version and not self.closing:
+                self.query_one("#graphics-loading", LoadingState).hide()
                 self.post_message(ReadingReady(self))
                 self.rendered_settings = font_scale, line_height
                 self.query_one("#graphics-error", Static).display = False
@@ -251,10 +275,11 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 info("render.completed", book_id=self.document.book.book_id, chapter_uid=self.document.chapter.uid,
                      page_count=pending.page_count, font_scale=font_scale, line_height=line_height,
                      elapsed_ms=round((monotonic() - started) * 1000))
-                result = "书页已显示；部分图片或原书样式不可用。" if has_warning else "书页已显示"
-                report(self, "render", version, result, finished=True, level="warning" if has_warning else "information")
+                if has_warning:
+                    report(self, "render", version, "部分图片或原书样式不可用。", finished=True, level="warning")
         except WebSessionExpired as error:
             if version == self.render_version and not self.closing:
+                self.query_one("#graphics-loading", LoadingState).hide()
                 failure("render.session", error)
                 report(self, "render", version, str(error), finished=True, level="error")
                 if self.session_expired is not None:
@@ -262,6 +287,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         except (ContentError, ProviderError, RenderError, PositionError) as error:
             if version != self.render_version or self.closing:
                 return
+            self.query_one("#graphics-loading", LoadingState).hide()
             failure("render", error)
             self.font_scale, self.line_height = self.rendered_settings
             report(self, "render", version, str(error), finished=True, level="error")
@@ -277,12 +303,17 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 self.pages.activate()
 
     def update_status(self) -> None:
-        """只显示当前章节和章内布局页码。"""
+        """顶部只显示当前章节与页码，--debug 模式下将阅读时长写入底部状态栏。"""
+        if self.closing or not self.is_attached or not self.is_mounted:
+            return
         count = self.session.page_count
         text = f"{self.document.chapter.title} · 第 {self.current_page + 1}/{count} 页" if count else self.document.chapter.title
-        if getattr(self.app, "debug_mode", False) and self.reading_time_status is not None:
-            text += " · " + self.reading_time_status()
         self.query_one("#graphics-status", Static).update(text)
+        debug_bar = self.query_one("#debug-status", Static)
+        show_debug = bool(getattr(self.app, "debug_mode", False)) and self.reading_time_status is not None
+        debug_bar.display = show_debug
+        if show_debug and self.reading_time_status is not None:
+            debug_bar.update(self.reading_time_status())
 
     def save_position(self, *, updated_at: float | None = None, reading_event: bool = True) -> None:
         """提交实际翻页位置；updated_at 保留云端原时间，reading_event 区分实际阅读与自动恢复。"""

@@ -4,7 +4,7 @@ from collections.abc import Callable
 from textual.app import ComposeResult
 from weread_tui.ui.task_messages import MessageHost, TaskNotice
 from textual.binding import Binding
-from textual.containers import Vertical
+from textual.containers import CenterMiddle, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Label, ListItem, ListView, Static
 
@@ -18,7 +18,17 @@ class CatalogueScreen(ModalScreen[Chapter | None]):
     BINDINGS = [Binding("escape,q", "cancel", "取消目录", priority=True)]
     DEFAULT_CSS = """
     CatalogueScreen { align: center middle; }
-    CatalogueScreen #catalogue-dialog { width: 80%; height: 80%; border: solid $accent; background: $surface; }
+    CatalogueScreen CenterMiddle { width: 100%; height: 100%; }
+    CatalogueScreen #catalogue-dialog {
+        width: 75%;
+        height: 80%;
+        min-width: 32;
+        min-height: 12;
+        max-width: 90%;
+        max-height: 85%;
+        border: round $accent;
+        background: $surface;
+    }
     CatalogueScreen #toc-chapters { height: 1fr; }
     CatalogueScreen Static { height: auto; padding: 0 1; }
     """
@@ -32,12 +42,13 @@ class CatalogueScreen(ModalScreen[Chapter | None]):
 
     def compose(self) -> ComposeResult:
         """目录只展示章节，Enter 选章，Esc/q 取消。"""
-        yield MessageHost()
         index = next((index for index, chapter in enumerate(self.chapters) if chapter.uid == self.current_uid), 0)
-        with Vertical(id="catalogue-dialog"):
-            yield Static("目录")
-            yield NavigationList(*(ListItem(Label("  " * max(0, chapter.level - 1) + chapter.title, markup=False))
-                                   for chapter in self.chapters), initial_index=index, id="toc-chapters")
+        with CenterMiddle():
+            with Vertical(id="catalogue-dialog"):
+                yield Static("目录")
+                yield NavigationList(*(ListItem(Label("  " * max(0, chapter.level - 1) + chapter.title, markup=False))
+                                       for chapter in self.chapters), initial_index=index, id="toc-chapters")
+        yield MessageHost()
 
     def on_mount(self) -> None:
         """将键盘焦点交给目录列表。"""

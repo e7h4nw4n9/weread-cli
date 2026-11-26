@@ -21,7 +21,9 @@ from weread_tui.ui.task_messages import TaskNotice, MessageHost, MessageEntry
 from weread_tui.ui.sync_notice import SyncNotice
 from textual.app import App, ComposeResult
 from textual.binding import Binding
+from textual.containers import CenterMiddle, Vertical
 from textual.widgets import Button, Static
+from weread_tui.ui.loading import LoadingState
 
 from weread_tui.account.account import AccountService
 from weread_tui.account.credentials import Credentials
@@ -40,9 +42,17 @@ class WereadApp(App[None]):
     TITLE = "微信读书终端阅读器"
     BINDINGS = [Binding("q", "quit", "退出")]
     CSS = """
-    Screen { align: center middle; }
-    #account-status { width: 80%; height: auto; padding: 1 2; }
-    #login, #set-api-key { display: none; }
+    #app-center { width: 100%; height: 1fr; display: none; }
+    #app-prompt {
+        width: 80%; max-width: 64; height: auto;
+        align: center middle; content-align: center middle;
+    }
+    #account-status { width: 100%; height: auto; padding: 1 2; text-align: center; }
+    #login, #set-api-key { display: none; margin-top: 1; }
+    #debug-status {
+        dock: bottom; height: auto; padding: 0 1;
+        background: $surface; color: $text-muted;
+    }
     """
 
     def __init__(self, account: AccountService | None = None, progress: ProgressStore | None = None, *, debug_mode: bool = False) -> None:
@@ -122,11 +132,19 @@ class WereadApp(App[None]):
             self.notify(message.text, severity=message.level)
 
     def compose(self) -> ComposeResult:
-        """启动期间仅显示恢复状态；没有欢迎页或打开书架按钮。"""
+        """启动期间居中显示恢复 loading；恢复失败时居中提供重试入口，--debug 停靠底部。"""
         yield MessageHost()
-        yield Static("", id="account-status", markup=False)
-        yield Button("重新扫码", id="login")
-        yield Button("补充 API Key", id="set-api-key")
+        yield LoadingState("正在恢复登录…", id="app-loading")
+        with CenterMiddle(id="app-center"):
+            with Vertical(id="app-prompt"):
+                status = Static("", id="account-status", markup=False)
+                status.display = False
+                yield status
+                yield Button("重新扫码", id="login")
+                yield Button("补充 API Key", id="set-api-key")
+        debug_bar = Static("", id="debug-status", markup=False)
+        debug_bar.display = self.debug_mode
+        yield debug_bar
 
     def on_mount(self) -> None:
         """在后台读取凭据并选择启动页面。"""
@@ -138,23 +156,29 @@ class WereadApp(App[None]):
 
     async def restore_account(self) -> None:
         """恢复后分别处理网页凭据、官方密钥及无法验证的离线状态。"""
-        report(self, "account", 0, "正在恢复登录…")
         await self.account.restore()
-        ready = self.account.web_status not in ("未提供", "已失效") and self.account.key_status not in ("未提供", "已失效")
-        report(self, "account", 0, "登录状态已恢复" if ready else "等待登录授权", finished=ready)
         self.route_account(scan_if_missing=True)
 
     def update_account(self) -> None:
-        """仅显示两项独立状态和存储提示，不显示凭据。"""
+        """居中显示必要操作指引，--debug 模式下将两项账号状态写入底部状态栏。"""
         account = self.account
         if account.store.warning and account.store.warning != self.account_warning:
             self.account_warning = account.store.warning
             self.notify(account.store.warning, severity="warning")
-        offline = "网络或服务暂不可用，保留已有凭据。\n" if "待验证" in (account.web_status, account.key_status) else ""
-        detail = f"{offline}网页会话：{account.web_status}\n官方 API Key：{account.key_status}\n{account.store.warning}"
+        self.query_one("#app-loading", LoadingState).hide()
+        self.query_one("#app-center").display = True
+        status = self.query_one("#account-status", Static)
         required = "需要扫码登录。" if account.web_status in ("未提供", "已失效") else "需要补充官方 API Key。"
-        self.query_one("#account-status", Static).update(detail if self.debug_mode else required)
-
+        status.update(required)
+        status.display = True
+        offline = "网络或服务暂不可用，保留已有凭据。· " if "待验证" in (account.web_status, account.key_status) else ""
+        detail = f"{offline}网页会话：{account.web_status} · 官方 API Key：{account.key_status}"
+        if account.store.warning:
+            detail += f" · {account.store.warning}"
+        debug_bar = self.query_one("#debug-status", Static)
+        debug_bar.display = self.debug_mode
+        if self.debug_mode:
+            debug_bar.update(detail)
 
         self.set_account_busy(False)
         web_missing = account.web_status in ("未提供", "已失效")

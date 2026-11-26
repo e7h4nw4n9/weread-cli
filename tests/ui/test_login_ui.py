@@ -86,10 +86,14 @@ async def test_successful_scan_updates_homepage_and_preserves_web_session() -> N
     async with app.run_test(size=(80, 40)) as pilot:
         await pilot.pause()
         await pilot.pause()
-        status = str(app.query_one("#account-status", Static).content)
+        debug_status = app.query_one("#debug-status", Static)
+        assert debug_status.display
+        assert debug_status.region.bottom == 40
+        status = str(debug_status.content)
         assert "网页会话：可用" in status
         assert "官方 API Key：未提供" in status
         assert "secret" not in status
+        assert "需要补充官方 API Key" in str(app.query_one("#account-status", Static).content)
         from weread_tui.ui.login import ApiKeyScreen
         assert isinstance(app.screen, ApiKeyScreen)
         await pilot.press("escape")

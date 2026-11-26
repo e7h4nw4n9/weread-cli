@@ -15,6 +15,7 @@ from time import monotonic
 from functools import partial
 
 from textual.app import ComposeResult
+from weread_tui.ui.loading import LoadingState
 from weread_tui.ui.task_messages import report
 from weread_tui.ui.task_messages import MessageHost, TaskNotice
 from weread_tui.ui.sync_notice import SyncNotice
@@ -48,7 +49,11 @@ class ReaderScreen(Screen[None]):
 
     BINDINGS = [*LOADING_BINDINGS]
     DEFAULT_CSS = """
-    ReaderScreen #reading-status { height: auto; padding: 1; }
+    ReaderScreen #reading-status { display: none; }
+    ReaderScreen #debug-status {
+        dock: bottom; height: auto; padding: 0 1;
+        background: $surface; color: $text-muted;
+    }
     """
 
     def __init__(self, provider: WereadProvider, account: AccountService, book: Book,
@@ -96,9 +101,40 @@ class ReaderScreen(Screen[None]):
                 self.time_storage_failed(error)
 
     def compose(self) -> ComposeResult:
-        """只显示加载状态，不提供文字正文或 g 模式切换。"""
+        """居中显示加载状态与底部调试栏，不提供文字正文或 g 模式切换。"""
         yield MessageHost()
-        yield Static("", id="reading-status", markup=False)
+        yield LoadingState("正在加载章节…", id="reader-loading")
+        status = Static("", id="reading-status", markup=False)
+        status.display = False
+        yield status
+        debug_bar = Static("", id="debug-status", markup=False)
+        debug_bar.display = bool(getattr(self.app, "debug_mode", False))
+        yield debug_bar
+
+    def show_loading(self, message: str) -> None:
+        """立即显示居中加载态与 message，同步更新底部调试栏。"""
+        if not self.is_mounted:
+            return
+        self.query_one("#reader-loading", LoadingState).show(message)
+        self.update_debug_status(message)
+
+    def hide_loading(self, stage: str = "") -> None:
+        """隐藏居中加载态，并按 stage 更新底部调试栏。"""
+        if not self.is_mounted:
+            return
+        self.query_one("#reader-loading", LoadingState).hide()
+        if stage:
+            self.update_debug_status(stage)
+
+    def update_debug_status(self, stage: str) -> None:
+        """在 --debug 模式下向底部状态栏写入章节与阶段 stage 诊断。"""
+        if not self.is_mounted or not self.is_attached:
+            return
+        debug_mode = bool(getattr(self.app, "debug_mode", False))
+        bar = self.query_one("#debug-status", Static)
+        bar.display = debug_mode
+        if debug_mode:
+            bar.update(f"{self.chapter.title} · {stage} · {self.reading_time_status()}")
 
     def on_mount(self) -> None:
         """进入后加载当前章节。"""
@@ -117,7 +153,7 @@ class ReaderScreen(Screen[None]):
             from time import monotonic_ns
             self.load_notice = (self.load_notice[0] if self.load_notice else f"chapter-{uuid4().hex}", monotonic_ns())
         self.loading = True
-        report(self, "chapter", self.load_version, f"正在读取《{self.book.title}》· {self.chapter.title}…")
+        self.show_loading("正在加载章节…")
         self.run_worker(self.load_chapter(self.load_version), group="chapter", exclusive=True)
 
     async def load_chapter(self, version: int) -> None:
@@ -149,7 +185,6 @@ class ReaderScreen(Screen[None]):
             capabilities = terminal_capabilities()
             if not capabilities.graphics:
                 raise ContentError("图像协议不可用，请退出后运行 weread doctor 检查终端；不提供文字回退。")
-            report(self, "chapter", version, "正在准备书页…")
             self.graphic_screen = GraphicsScreen(self.provider, document, capabilities, progress=self.progress,
                 resume=point, from_start=point is None, landing=self.chapter_target.landing, chapters=self.chapters, sync=self.sync, record_start=self.record_start, load_notice=self.load_notice,
                 reading_changed=self.reading_changed, reading_clock=self.reading_clock, reading_time_status=self.reading_time_status, retry_sync=partial(self.retry_sync, manual=True), session_expired=self.session_expired, catalogue_closed=self.apply_cloud_resume)
@@ -161,6 +196,7 @@ class ReaderScreen(Screen[None]):
                 failure("chapter.load", error, book_id=self.book.book_id, chapter_uid=self.chapter.uid)
                 if isinstance(error, WebSessionExpired):
                     self.session_expired()
+                self.hide_loading("章节加载失败")
                 report(self, "chapter", version, str(error), finished=True, level="error")
         finally:
             if version == self.load_version:
@@ -183,21 +219,25 @@ class ReaderScreen(Screen[None]):
             self.chapter_selected(reason)
             return
         if reason == "sync-cloud":
+            self.show_loading("正在切换章节…")
             self.close_time_interval()
             self.graphic_screen = None
             self.action_reload()
             return
         if reason is None:
+            self.show_loading("正在返回书架…")
             self.run_worker(self.leave_book(), group="leave")
             return
         fallback = self.resume_plan.local_fallback(reason) if self.resume_plan else None
         self.close_time_interval()
         self.graphic_screen = None
         if fallback is not None:
+            self.show_loading("正在切换章节…")
             self.resume_plan = fallback
             self.action_reload()
         else:
             self.resume_plan = None
+            self.hide_loading("定位失败")
             report(self, "chapter", self.load_version, reason, finished=True, level="error")
 
     def action_catalogue(self) -> None:
@@ -212,6 +252,8 @@ class ReaderScreen(Screen[None]):
         if chapter is not None and self.close_task is None and not self.closing:
             chosen = target or ChapterTarget(chapter)
             self.next_target = chosen
+            # 在进入结算锁前立即显示切章 loading，消除旧章 1.5-3 秒同步结算造成的空屏。
+            self.show_loading("正在切换章节…")
             info("reader.chapter_change", book_id=self.book.book_id, chapter_uid=chosen.chapter.uid, landing=chosen.landing)
             if not self.transitioning and not self.closing:
                 self.transitioning = True
@@ -411,7 +453,8 @@ class ReaderScreen(Screen[None]):
             self.app.pop_screen()
 
     async def action_back(self) -> None:
-        """退出加载页时先有界补发，再返回书架。"""
+        """退出加载页时先展示返回加载态并有界补发，再返回书架。"""
+        self.show_loading("正在返回书架…")
         await self.leave_book()
 
     def on_unmount(self) -> None:

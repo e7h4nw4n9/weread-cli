@@ -30,10 +30,15 @@ class TerminalCapabilities:
     background: str = "#ffffff"
 
 
+def has_graphics_protocol() -> bool:
+    """判断当前进程是否已激活终端图形协议，不触发终端尺寸探测。"""
+    return Image in (TGPRenderable, SixelRenderable)
+
+
 def terminal_capabilities() -> TerminalCapabilities:
     """读取启动前已探测并缓存的结果，不在运行中的 Textual 抢读输入。"""
     cell = get_cell_size()
-    return TerminalCapabilities(cell.width, cell.height, Image in (TGPRenderable, SixelRenderable), *_terminal_colors)
+    return TerminalCapabilities(cell.width, cell.height, has_graphics_protocol(), *_terminal_colors)
 
 
 def refresh_terminal_capabilities(size: Size | None = None, pixel_size: Size | None = None) -> TerminalCapabilities | None:
@@ -53,4 +58,4 @@ def refresh_terminal_capabilities(size: Size | None = None, pixel_size: Size | N
         return None
     # textual-image 0.13.2 的所有图像控件共享此缓存，兼容操作集中于本模块。
     setattr(get_cell_size, "_result", cell)
-    return TerminalCapabilities(cell.width, cell.height, Image in (TGPRenderable, SixelRenderable), *_terminal_colors)
+    return TerminalCapabilities(cell.width, cell.height, has_graphics_protocol(), *_terminal_colors)
