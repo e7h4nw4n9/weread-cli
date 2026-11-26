@@ -1,5 +1,6 @@
 """图形阅读的加载与续读控制；不再渲染独立文字阅读界面。"""
 
+from weread_tui.reading.navigation import ChapterTarget
 from weread_tui.reading.source_positions import prepare_document
 from weread_tui.ui.session_recovery import SessionExpired
 from weread_tui.reading.reading_resume import ResumePoint
@@ -50,6 +51,7 @@ class ReaderScreen(Screen[None]):
         """provider/account 提供账号，book/chapter/chapters 指定内容，progress/resume_plan 控制续读。"""
         super().__init__()
         self.provider, self.account, self.book = provider, account, book
+        self.chapter_target = ChapterTarget(chapter)
         self.chapter = chapter
         self.chapters = chapters if chapters is not None else [chapter]
         self.progress = progress
@@ -120,7 +122,7 @@ class ReaderScreen(Screen[None]):
                 raise ContentError("图像协议不可用，请退出后运行 weread doctor 检查终端；不提供文字回退。")
             report(self, "chapter", version, "正在准备书页…")
             self.graphic_screen = GraphicsScreen(self.provider, document, capabilities, progress=self.progress,
-                resume=point, from_start=point is None, chapters=self.chapters, sync=self.sync, record_start=self.record_start, load_notice=self.load_notice,
+                resume=point, from_start=point is None, landing=self.chapter_target.landing, chapters=self.chapters, sync=self.sync, record_start=self.record_start, load_notice=self.load_notice,
                 reading_changed=self.reading_changed, retry_sync=partial(self.retry_sync, manual=True), session_expired=self.session_expired)
             self.graphic_screen.font_scale, self.graphic_screen.line_height = self.recovery_settings
             self.record_start = False
@@ -139,9 +141,12 @@ class ReaderScreen(Screen[None]):
         if not self.closing:
             self.post_message(SessionExpired(self))
 
-    def graphics_closed(self, reason: Chapter | str | None) -> None:
+    def graphics_closed(self, reason: ChapterTarget | Chapter | str | None) -> None:
         """reason 为选中章节、云端定位失败信息或正常关闭；分别切章、回退或返回书架。"""
         self.graphic_screen = None
+        if isinstance(reason, ChapterTarget):
+            self.chapter_selected(reason.chapter, target=reason)
+            return
         if isinstance(reason, Chapter):
             self.chapter_selected(reason)
             return
@@ -166,9 +171,10 @@ class ReaderScreen(Screen[None]):
             return
         self.app.push_screen(CatalogueScreen(self.chapters, self.chapter.uid), self.chapter_selected)
 
-    def chapter_selected(self, chapter: Chapter | None) -> None:
-        """chapter 明确选择后从章首加载；取消不影响正在进行的任务。"""
+    def chapter_selected(self, chapter: Chapter | None, *, target: ChapterTarget | None = None) -> None:
+        """chapter 为明确选择；target 携带连续翻章落点，默认章首，取消不影响任务。"""
         if chapter is not None:
+            self.chapter_target = target or ChapterTarget(chapter)
             self.chapter = chapter
             self.record_start = True
             self.document = None
