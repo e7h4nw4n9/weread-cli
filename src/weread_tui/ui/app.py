@@ -7,6 +7,7 @@ from weread_tui.reading.reading_resume import ResumePoint
 from weread_tui.weread.provider import WereadProvider, ProviderError
 from weread_tui.weread.chapter_protocol import ContentError
 import asyncio
+import sqlite3
 from collections.abc import Iterable
 from textual.app import SystemCommand
 from textual.screen import Screen
@@ -313,7 +314,15 @@ class WereadApp(App[None]):
         for screen in self.screen_stack:
             if isinstance(screen, ReaderScreen):
                 await screen.close_reader()
-        self.exit()
+        warning = None
+        if self.progress is not None and self.progress.unsaved_time:
+            try:
+                self.progress.flush_time_checkpoints()
+            except sqlite3.Error as error:
+                from weread_tui.core.diagnostics import failure
+                failure("reading_time.exit", error)
+                warning = "本地阅读时长未保存；退出后将丢失本进程暂存的时长。"
+        self.exit(message=warning)
 
     async def logout(self) -> None:
         """停止旧任务、清除授权并开始新的扫码，不执行离书补传。"""
