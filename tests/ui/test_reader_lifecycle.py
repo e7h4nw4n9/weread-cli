@@ -145,7 +145,7 @@ async def test_catalogue_close_during_delayed_sync_respects_explicit_selection(
             else:
                 await pilot.press("escape")
             release.set()
-            await asyncio.wait_for(task, 3)
+            await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 3)
             current = await wait_for_page(app, pilot)
             assert current.document.chapter.uid == ("3" if choice == "select" else "4")
             saved = store.load("reader", "1")
@@ -153,7 +153,7 @@ async def test_catalogue_close_during_delayed_sync_respects_explicit_selection(
             assert original.picture.image is None and not original.session.directory.exists()
         finally:
             release.set()
-            await task
+            await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.parametrize("exit_reason", ["leave", "login"])
@@ -179,11 +179,11 @@ async def test_late_sync_after_leaving_book_keeps_new_screen_open(
                 original.action_back()
             async def leaving() -> None:
                 """等待控制器开始离书后才放行外部响应。"""
-                while not reader.closing:
+                while not reader.transitioning:
                     await pilot.pause(.02)
             await asyncio.wait_for(leaving(), 3)
             release.set()
-            await asyncio.wait_for(task, 3)
+            await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 3)
             await pilot.pause()
             await asyncio.wait_for(app.workers.wait_for_complete(), 5)
             if exit_reason == "login":
@@ -195,4 +195,4 @@ async def test_late_sync_after_leaving_book_keeps_new_screen_open(
             assert original.picture.image is None and not original.session.directory.exists()
         finally:
             release.set()
-            await task
+            await asyncio.gather(task, return_exceptions=True)

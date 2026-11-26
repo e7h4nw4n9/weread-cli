@@ -67,10 +67,15 @@ class ReaderScreen(Screen[None]):
         self.load_notice = load_notice
         self.load_version = 0
         self.closing = False
+        self.close_task: asyncio.Task[None] | None = None
         self.loading = False
         self.sync = PositionSync(provider, progress, book) if progress is not None else None
         self.sync_timer: Timer | None = None
         self.syncing = False
+        self.sync_task: asyncio.Task[object] | None = None
+        self.settlement_lock = asyncio.Lock()
+        self.transitioning = False
+        self.next_target: ChapterTarget | None = None
         self.sync_notice_version = 0
         self.manual_notice_requested = False
         self.last_reading_event = 0.0
@@ -120,7 +125,7 @@ class ReaderScreen(Screen[None]):
                 document, point, plan = await load_resume(self.provider, self.book, self.chapters, plan)
             else:
                 document = await self.provider.get_chapter(self.book, self.chapter)
-            if version != self.load_version or self.closing:
+            if version != self.load_version or self.closing or self.transitioning:
                 return
             if document.from_cache:
                 self.notify("正在使用本地缓存阅读。", severity="warning")
@@ -165,8 +170,6 @@ class ReaderScreen(Screen[None]):
         if self.closing or (screen is not None and screen is not self.graphic_screen):
             return
         self.reading_clock.pause("加载")
-        self.close_time_interval()
-        self.graphic_screen = None
         if isinstance(reason, ChapterTarget):
             self.chapter_selected(reason.chapter, target=reason)
             return
@@ -174,12 +177,16 @@ class ReaderScreen(Screen[None]):
             self.chapter_selected(reason)
             return
         if reason == "sync-cloud":
+            self.close_time_interval()
+            self.graphic_screen = None
             self.action_reload()
             return
         if reason is None:
             self.run_worker(self.leave_book(), group="leave")
             return
         fallback = self.resume_plan.local_fallback(reason) if self.resume_plan else None
+        self.close_time_interval()
+        self.graphic_screen = None
         if fallback is not None:
             self.resume_plan = fallback
             self.action_reload()
@@ -196,20 +203,36 @@ class ReaderScreen(Screen[None]):
 
     def chapter_selected(self, chapter: Chapter | None, *, target: ChapterTarget | None = None) -> None:
         """chapter 为明确选择；target 携带连续翻章落点，默认章首，取消不影响任务。"""
-        if chapter is not None:
-            self.close_time_interval()
-            self.chapter_target = target or ChapterTarget(chapter)
+        if chapter is not None and self.close_task is None and not self.closing:
+            self.next_target = target or ChapterTarget(chapter)
+            if not self.transitioning and not self.closing:
+                self.transitioning = True
+                self.run_worker(self.select_after_settlement(), group="transition")
+
+    async def select_after_settlement(self) -> None:
+        """先结算旧正文，再消费等待期间最后一次明确选章。"""
+        try:
+            await self.settle_before_transition()
+            target = self.next_target
+            if target is None or self.closing or self.close_task is not None:
+                return
+            self.next_target = None
+            self.chapter_target = target
             self.pending_cloud_resume = None
             self.recovery_point = None
-            self.chapter = chapter
+            self.chapter = target.chapter
             self.record_start = True
             self.document = None
+            self.graphic_screen = None
             self.resume_plan = None
             self.action_reload()
+        finally:
+            self.transitioning = self.close_task is not None
 
     def change_chapter(self, offset: int) -> None:
         """按 offset 更新目标章节，快速输入通过独占任务和版本保留最后目标。"""
-        index = self.chapters.index(self.chapter) + offset
+        chapter = self.next_target.chapter if self.next_target else self.chapter
+        index = self.chapters.index(chapter) + offset
         if 0 <= index < len(self.chapters):
             self.chapter_selected(self.chapters[index])
         else:
@@ -241,7 +264,7 @@ class ReaderScreen(Screen[None]):
             self.manual_notice_requested = True
             report(self, "sync", self.sync_notice_version, "正在同步…")
             return
-        if self.sync is not None and not self.closing and not self.syncing:
+        if self.sync is not None and not self.closing and not self.transitioning and not self.syncing:
             if not manual and monotonic() - self.last_reading_event < 5:
                 return
             self.run_worker(self.synchronize(manual=manual), group="sync")
@@ -251,6 +274,7 @@ class ReaderScreen(Screen[None]):
         if self.sync is None or self.syncing:
             return
         self.syncing = True
+        self.sync_task = asyncio.current_task()
         version, graphic = self.load_version, self.graphic_screen
         self.sync_notice_version += 1
         if manual:
@@ -262,7 +286,7 @@ class ReaderScreen(Screen[None]):
             else:
                 await settle_online(self.sync, time_interval,
                                     lambda: version == self.load_version and not self.closing)
-            if self.closing:
+            if self.closing or self.transitioning:
                 self.sync.remote = None
                 return
             if manual or self.manual_notice_requested:
@@ -286,8 +310,9 @@ class ReaderScreen(Screen[None]):
                 self.apply_cloud_resume()
         finally:
             self.syncing = False
+            self.sync_task = None
             pending = self.progress.pending_position(self.book.account_id, self.book.book_id) if self.progress else None
-            if pending is not None and pending != started and not self.closing:
+            if pending is not None and pending != started and not self.closing and not self.transitioning:
                 if self.sync_timer is not None:
                     self.sync_timer.stop()
                 self.sync_timer = self.set_timer(max(0.01, 5 - (monotonic() - self.last_reading_event)), self.retry_sync)
@@ -304,32 +329,61 @@ class ReaderScreen(Screen[None]):
         self.recovery_settings = (graphic.font_scale, graphic.line_height)
         graphic.dismiss("sync-cloud")
 
-    async def leave_book(self) -> None:
-        """离书最多等待 3 秒；未完成写入意图已落盘，下次先读回核对。"""
-        if self.closing:
-            return
-        self.reading_clock.pause("离书")
-        self.flush_reading_time()
-        self.closing = True
-        self.pending_cloud_resume = None
+    async def settle_before_transition(self, *, local_only: bool = False) -> None:
+        """local_only 禁止联网；在线结算从等锁前开始共用三秒预算。"""
+        deadline = asyncio.get_running_loop().time() + 3
+        self.reading_clock.pause("加载")
         if self.sync_timer is not None:
             self.sync_timer.stop()
-        if self.sync is not None:
-            try:
-                async with asyncio.timeout(3):
-                    await self.sync.sync()
-            except TimeoutError:
-                attempt = self.progress.pending_position(self.book.account_id, self.book.book_id, attempt=True) if self.progress else None
-                text = "同步结果待确认，本地进度已保存。" if attempt else "同步未完成，本地进度已保存。"
-                self.app.post_message(SyncNotice(self.book.account_id, self.book.book_id, text, "warning" if attempt else "error", False))
-            else:
-                self.app.post_message(SyncNotice(self.book.account_id, self.book.book_id, self.sync.status, self.sync.notice_level, False))
-        if self.sync is not None:
-            if self.sync.authentication_expired:
-                self.account.web_status = "已失效"
-            if self.sync.key_expired:
-                self.account.key_status = "已失效"
-        self.app.pop_screen()
+        interval_id = self.close_time_interval(local_only=local_only)
+        try:
+            async with asyncio.timeout_at(deadline):
+                # 旧同步必须完成取消清理，避免切章后仍写旧位置；不能取消自身。
+                previous = self.sync_task
+                if previous is not None and previous is not asyncio.current_task():
+                    previous.cancel()
+                    await asyncio.gather(previous, return_exceptions=True)
+                async with self.settlement_lock:
+                    if not local_only and self.sync is not None:
+                        records = self.progress.time_intervals(self.book.account_id, self.book.book_id) if self.progress else []
+                        interval = next((item for item in records if item.interval_id == interval_id), None)
+                        await self.synchronize(time_interval=interval_id if interval is not None and interval.status == "current" and interval.seconds >= 1 else None)
+        except TimeoutError:
+            self.app.post_message(SyncNotice(self.book.account_id, self.book.book_id,
+                "结算超时，本地记录已保存；未知结果不重发。", "warning", False))
+        finally:
+            if self.progress is not None:
+                records = self.progress.time_intervals(self.book.account_id, self.book.book_id)
+                for item in records:
+                    if item.interval_id == interval_id and item.status == "current":
+                        self.progress.set_time_status(interval_id, "local")
+
+    async def close_reader(self, *, local_only: bool = False) -> None:
+        """冻结当前正文一次；local_only 用于主动登出及会话失效。"""
+        if self.closing:
+            return
+        if local_only and self.close_task is not None and not self.close_task.done():
+            self.close_task.cancel()
+            await asyncio.gather(self.close_task, return_exceptions=True)
+            self.close_task = None
+        if self.close_task is None:
+            self.close_task = asyncio.create_task(self.finish_close(local_only=local_only))
+        await asyncio.shield(self.close_task)
+
+    async def finish_close(self, *, local_only: bool) -> None:
+        """local_only 决定是否仅本地结算，完成前禁止新的阅读和同步任务。"""
+        self.transitioning = True
+        self.next_target = None
+        self.pending_cloud_resume = None
+        await self.settle_before_transition(local_only=local_only)
+        self.closing = True
+        self.load_version += 1
+
+    async def leave_book(self) -> None:
+        """统一结算后返回书架，重复关闭不追加请求。"""
+        await self.close_reader()
+        if self in self.app.screen_stack:
+            self.app.pop_screen()
 
     async def action_back(self) -> None:
         """退出加载页时先有界补发，再返回书架。"""
@@ -371,7 +425,7 @@ class ReaderScreen(Screen[None]):
         if self.reading_clock.last - self.time_saved_at >= 5:
             self.flush_reading_time()
         if (self.reading_clock.total - self.time_baseline >= 60 and self.sync is not None
-                and not self.syncing and not self.closing):
+                and not self.syncing and not self.closing and not self.transitioning):
             self.run_worker(self.settle_current_time(), group="time-sync")
         if self.graphic_screen is not None and self.graphic_screen.is_attached and not self.graphic_screen.closing:
             self.graphic_screen.update_status()
@@ -396,7 +450,7 @@ class ReaderScreen(Screen[None]):
 
     async def settle_current_time(self) -> None:
         """轮换并单次结算当前在线区间；供定时上传和生命周期统一预算调用。"""
-        if self.sync is None or self.syncing:
+        if self.sync is None or self.syncing or self.transitioning or self.closing:
             return
         interval_id = self.close_time_interval(local_only=False)
         await self.synchronize(time_interval=interval_id)
