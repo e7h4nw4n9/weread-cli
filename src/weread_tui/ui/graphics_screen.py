@@ -52,10 +52,11 @@ class GraphicsScreen(Screen[Chapter | str | None]):
     def __init__(self, provider: WereadProvider, document: ChapterDocument, capabilities: TerminalCapabilities,
                  progress: ProgressStore | None = None, resume: ResumePoint | None = None, *, from_start: bool = False,
                  chapters: list[Chapter] | None = None, sync: PositionSync | None = None, record_start: bool = False,
-                 reading_changed: Callable[[], None] | None = None, retry_sync: Callable[[], None] | None = None, session_expired: Callable[[], None] | None = None, load_notice: tuple[str, int] | None = None) -> None:
-        """provider/document 提供正文，capabilities 描述终端，progress/resume 控制保存及续读，from_start 指定章首跳转，chapters 提供目录导航；sync/record_start 控制实际阅读入队，两个回调交由阅读控制器处理。"""
+                 reading_changed: Callable[[], None] | None = None, retry_sync: Callable[[], None] | None = None, session_expired: Callable[[], None] | None = None, catalogue_closed: Callable[[], None] | None = None, load_notice: tuple[str, int] | None = None) -> None:
+        """provider/document 提供正文，capabilities 描述终端，progress/resume 控制保存及续读，from_start 指定章首跳转，chapters 提供目录导航；sync/record_start 控制实际阅读入队，阅读及会话回调交由阅读控制器处理，catalogue_closed 通知目录取消。"""
         super().__init__()
         self.session_expired = session_expired
+        self.catalogue_closed = catalogue_closed
         self.load_notice = load_notice
         self.render_notice_scope: tuple[str, int] | None = None
         self.provider = provider
@@ -443,9 +444,11 @@ class GraphicsScreen(Screen[Chapter | str | None]):
         self.app.push_screen(CatalogueScreen(self.chapters, self.document.chapter.uid), self.chapter_selected)
 
     def chapter_selected(self, chapter: Chapter | None) -> None:
-        """chapter 为明确选择的目标，取消时保持图像、锚点和时间不变。"""
+        """chapter 为明确选择的目标；取消时通知控制器处理等待中的云端恢复。"""
         if chapter is not None:
             self.dismiss(chapter)
+        elif self.catalogue_closed is not None:
+            self.catalogue_closed()
 
     def change_chapter(self, offset: int) -> None:
         """按 offset 请求相邻章节，边界不关闭当前书页。"""
