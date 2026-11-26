@@ -16,7 +16,7 @@ from textual_image.widget import AutoImage, Image, SixelImage
 
 from weread_tui.rendering.graphics_render import RenderError
 from weread_tui.rendering.graphics_render import RenderSession
-from weread_tui.core.positions import CharacterBox
+from weread_tui.core.positions import CharacterBox, PageSpan
 from weread_tui.core.positions import VisibleLine
 from weread_tui.ui.cursor_overlay import CursorOverlay
 
@@ -35,12 +35,13 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
     class FrameChanged(Message):
         """已显示的一帧；remember 只对用户滚动为真，重排/恢复不刷新阅读时间。"""
 
-        def __init__(self, generation: int, version: int, page: int, row: int, lines: list[VisibleLine], remember: bool, rolled_back: bool = False, processed: asyncio.Event | None = None) -> None:
-            """generation/version 隔离布局与视口，page/row 标识画面，lines 为可见行，processed 确认首帧处理。"""
+        def __init__(self, generation: int, version: int, page: int, row: int, lines: list[VisibleLine], remember: bool, rolled_back: bool = False, processed: asyncio.Event | None = None, readable_images: list[PageSpan] | None = None) -> None:
+            """generation/version 隔离布局与视口，page/row 标识画面，lines/readable_images 为可读内容，processed 确认首帧处理。"""
             super().__init__()
             self.generation, self.version, self.page, self.row = generation, version, page, row
             self.lines, self.remember, self.rolled_back = lines, remember, rolled_back
             self.processed = processed
+            self.readable_images = readable_images or []
 
     def __init__(self) -> None:
         """初始化空视口，不提前分配整章图像。"""
@@ -134,6 +135,16 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
             lines.extend(self.session.page_map.visible_lines(page, max(0, top), bottom))
         return lines
 
+    def readable_images_at(self, row: int) -> list[PageSpan]:
+        """按 row 提取当前实际视口内的成功图片，邻页缓存和占位均不计入。"""
+        assert self.session is not None and self.session.page_map is not None
+        images = []
+        for page in self.visible_pages(row, self.page_rows, self.session.page_count):
+            top = (row - page * self.page_rows) * self.cell_height
+            bottom = top + self.content_size.height * self.cell_height
+            images.extend(self.session.page_map.readable_images(page, max(0, top), bottom))
+        return images
+
     def frame(self, row: int, remember: bool, *, rolled_back: bool = False, processed: asyncio.Event | None = None) -> None:
         """提交 row 已完成的画面；remember 标记用户滚动，processed 用于等待首帧位置落盘。"""
         visible = self.visible_pages(row, self.page_rows, self.session.page_count) if self.session else range(0)
@@ -141,7 +152,8 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
         if available:
             self.displayed_row = row
         self.post_message(self.FrameChanged(self.generation, self.view_version, row // self.page_rows, row,
-                                            self.lines_at(row) if available else [], remember, rolled_back, processed))
+                                            self.lines_at(row) if available else [], remember, rolled_back, processed,
+                                            self.readable_images_at(row) if available else []))
 
     async def install(self, session: RenderSession, page_rows: int, cell_height: int,
                       generation: int, row: int, paths: dict[int, Path]) -> None:

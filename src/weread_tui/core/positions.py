@@ -78,6 +78,7 @@ class PageSpan:
     bottom: float = 0
     nonblank_characters: int = 0
     cells: list[dict[str, int | float]] = field(default_factory=list)
+    image_kind: str | None = None
 
 
 @dataclass(frozen=True)
@@ -142,6 +143,11 @@ class PageMap:
     def visible_lines(self, page: int, top: float, bottom: float) -> list[VisibleLine]:
         """返回 page 内与像素区间 top/bottom 相交的最终行，不按页比例估计字符。"""
         return [line for line in self._lines.values() if line.page == page and line.bottom > top and line.top < bottom]
+
+    def readable_images(self, page: int, top: float, bottom: float) -> list[PageSpan]:
+        """返回 page 中与实际视口 top/bottom 相交的成功图片；缺图占位不计入。"""
+        return [span for span in self.spans if span.page == page and span.image_kind == "image"
+                and span.bottom > top and span.top < bottom]
 
     def line_for(self, anchor: ContentAnchor) -> VisibleLine:
         """定位实际包含 anchor 的布局行；版本不符或内容不可见时拒绝猜测。"""
