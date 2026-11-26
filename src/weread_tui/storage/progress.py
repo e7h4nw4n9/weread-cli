@@ -30,6 +30,8 @@ class ProgressStore:
         path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as database:
             reading_time.initialize(database)
+            # 构造存储代表启动恢复；曾进入发送边界的时长绝不能按未发送重放。
+            database.execute("UPDATE reading_time SET status='unknown' WHERE status='intent'")
             database.execute("""
                 CREATE TABLE IF NOT EXISTS reading_progress (
                     account_id TEXT NOT NULL, book_id TEXT NOT NULL, chapter_uid TEXT NOT NULL,
@@ -132,12 +134,19 @@ class ProgressStore:
         with self._connect() as database:
             return get_record(database, account, book, "receipt")
 
-    def adopt_cloud(self, event: PendingPosition, document: ChapterDocument, anchor: ContentAnchor, updated_at: float) -> bool:
+    def adopt_cloud(self, event: PendingPosition, document: ChapterDocument, anchor: ContentAnchor, updated_at: float, *, allow_no_pending: bool = False) -> bool:
         """仅当 event 仍是当前事件时原子采用云端 document/anchor/updated_at，不覆盖新阅读。"""
         account, book = event.position.account_id, event.position.book_id
         with self._connect() as database:
-            if get_record(database, account, book, "pending") != event.encode():
-                return False
+            pending = get_record(database, account, book, "pending")
+            if pending != event.encode():
+                if pending is not None or not allow_no_pending:
+                    return False
+                row = database.execute("SELECT chapter_uid, revision, run_id, text_offset, updated_at FROM reading_progress WHERE account_id=? AND book_id=? ORDER BY updated_at DESC, rowid DESC LIMIT 1", (account, book)).fetchone()
+                position = event.position
+                if row != (position.chapter_uid, position.anchor.revision, position.anchor.run_id,
+                           position.anchor.text_offset, position.updated_at):
+                    return False
             position = ReadingProgress(account, book, document.chapter.uid, anchor, updated_at)
             self._save_position(database, position)
             database.execute("DELETE FROM position_sync WHERE account_id=? AND book_id=? AND kind IN ('pending', 'attempt')", (account, book))
@@ -156,7 +165,7 @@ class ProgressStore:
     def pending_books(self, account: str) -> list[str]:
         """枚举 account 持久队列中的书籍，不依赖当前书架是否仍包含它。"""
         with self._connect() as database:
-            rows = database.execute("SELECT book_id FROM position_sync WHERE account_id=? AND kind='pending'", (account,)).fetchall()
+            rows = database.execute("SELECT DISTINCT book_id FROM position_sync WHERE account_id=? AND kind IN ('pending', 'attempt')", (account,)).fetchall()
         return [str(row[0]) for row in rows]
 
     def time_checkpoint(self, session_id: str, interval: TimeInterval) -> None:
@@ -172,6 +181,7 @@ class ProgressStore:
     def recover_reading_time(self, account: str, book: str, session_id: str) -> None:
         """将 account/book 旧会话的未发送区间改为本地保留，绝不累计停机时间。"""
         with self._connect() as database:
+            database.execute("UPDATE reading_time SET status='unknown' WHERE account_id=? AND book_id=? AND status='intent'", (account, book))
             database.execute("UPDATE reading_time SET status='local' WHERE account_id=? AND book_id=? AND session_id<>? AND status='current'",
                              (account, book, session_id))
 
@@ -179,3 +189,18 @@ class ProgressStore:
         """按 interval_id 更新同步状态，未知回执可标记 unknown 而不重复发送。"""
         with self._connect() as database:
             database.execute("UPDATE reading_time SET status=? WHERE interval_id=?", (status, interval_id))
+
+    def start_time_attempt(self, interval: TimeInterval, event: PendingPosition) -> bool:
+        """将 interval 的整数秒意图与 event 位置意图原子保存，小数余量本地保留。"""
+        with self._connect() as database:
+            row = database.execute("SELECT session_id, seconds, status FROM reading_time WHERE interval_id=?", (interval.interval_id,)).fetchone()
+            if row is None or row[2] != "current" or row[1] != interval.seconds or int(interval.seconds) < 1:
+                return False
+            seconds = int(interval.seconds)
+            remainder = interval.seconds - seconds
+            if remainder:
+                reading_time.checkpoint(database, row[0], TimeInterval(uuid4().hex, interval.account_id,
+                    interval.book_id, interval.chapter_uid, remainder, interval.anchor, "local"))
+            database.execute("UPDATE reading_time SET seconds=?, status='intent' WHERE interval_id=?", (seconds, interval.interval_id))
+            put_record(database, event.position.account_id, event.position.book_id, "attempt", event.encode())
+        return True

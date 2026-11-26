@@ -1,0 +1,53 @@
+"""只发送调用者刚轮换的在线区间，不枚举或补传历史账本。"""
+
+import asyncio
+from collections.abc import Callable
+
+import httpx
+
+from weread_tui.core.positions import PositionError
+from weread_tui.sync.position_sync import PositionSync
+from weread_tui.weread.chapter_protocol import ContentError
+from weread_tui.weread.provider import AuthenticationExpired, ProviderError
+from weread_tui.weread.web_reader import WebSessionExpired
+
+
+async def settle_online(sync: PositionSync, interval_id: str, current: Callable[[], bool]) -> None:
+    """借用 sync 的书籍锁；interval_id 必须为本次在线区间，current 核实阅读代次。"""
+    store, book = sync.store, sync.book
+    interval = next((item for item in store.time_intervals(book.account_id, book.book_id)
+                     if item.interval_id == interval_id and item.status == "current"), None)
+    if interval is None:
+        return
+    try:
+        async with sync.lock:
+            sync.remote = None
+            sync.authentication_expired = False
+            sync.key_expired = False
+            if not current() or interval.seconds < 1:
+                return
+            sync.notice_level = "warning"
+            sync.status = "时长未上传：当前区间已本地保留"
+            async with asyncio.timeout(8):
+                await sync._sync(manual=False, interval=interval, current=current)
+    except AuthenticationExpired:
+        sync.key_expired = True
+        sync.notice_level = "error"
+        sync.status = "时长上传失败：官方 API Key 已失效；本地记录保留"
+    except WebSessionExpired:
+        sync.authentication_expired = True
+        sync.notice_level = "error"
+        sync.status = "时长上传失败：登录已失效；本地记录保留"
+    except (TimeoutError, httpx.HTTPError, ProviderError, ContentError, PositionError, ValueError):
+        sync.notice_level = "warning"
+        sync.status = "时长上传失败：本地记录保留"
+    finally:
+        saved = next(item for item in store.time_intervals(book.account_id, book.book_id)
+                     if item.interval_id == interval_id)
+        if saved.status == "intent":
+            store.set_time_status(interval_id, "unknown")
+        elif saved.status == "current":
+            store.set_time_status(interval_id, "local")
+        if saved.status in ("intent", "unknown"):
+            sync.notice_level = "warning"
+            sync.status = "时长待确认：未重发；位置读回不代表时长已接收"

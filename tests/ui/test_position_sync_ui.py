@@ -229,3 +229,46 @@ async def test_first_reading_creates_pending_but_reopening_does_not(tmp_path: Pa
         await asyncio.wait_for(app.workers.wait_for_complete(), 10)
         await open_page(app, pilot)
         assert store.pending_position("reader", "1") == pending
+
+
+async def test_online_time_rotates_current_interval_and_reports_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """真实 Pilot 进入书页，60 秒轮换后新秒独立保存，未知回执显示右上角消息。"""
+    from weread_tui.ui.reader import ReaderScreen
+    from weread_tui.ui.task_messages import MessageHost
+    from textual.widgets import Static
+
+    class TimeServer(CloudServer):
+        """沿用真实正文边界，仅增加时长报文分支。"""
+
+        async def respond(self, request: httpx.Request) -> httpx.Response:
+            """request 的时长报告返回空回执，禁止将位置匹配视为时长接收。"""
+            if request.url.path == "/web/getConfig":
+                return httpx.Response(200, json={"token": "actual-token"})
+            if request.url.path == "/web/book/read" and "rt" in json.loads(request.content):
+                body = json.loads(request.content)
+                self.writes.append(body)
+                self.cloud.update(chapterOffset=body["co"], updateTime=time())
+                return httpx.Response(200, json={})
+            return await super().respond(request)
+
+    server = TimeServer()
+    async with sync_app(tmp_path, monkeypatch, server) as (app, pilot, store):
+        await open_page(app, pilot)
+        await pilot.press("l")
+        reader = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
+        reader.reading_clock.total = 60.9
+        old = reader.time_interval
+        reader.tick_reading_time()
+        await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+        await pilot.pause()
+        records = store.time_intervals("reader", "1")
+        assert reader.time_interval != old
+        assert next(item for item in records if item.interval_id == old).status == "unknown"
+        assert len([body for body in server.writes if "rt" in body]) == 1
+        assert any("时长待确认" in str(widget.content) for host in app.screen.query(MessageHost)
+                   for widget in host.query(Static))
+        reader.reading_clock.total += 1.25
+        reader.flush_reading_time()
+        assert next(item for item in store.time_intervals("reader", "1") if item.interval_id == old).seconds == 60
+        assert any(item.interval_id == reader.time_interval and item.seconds >= 1.25
+                   for item in store.time_intervals("reader", "1"))

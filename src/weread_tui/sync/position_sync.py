@@ -1,6 +1,10 @@
 """当前书籍的位置同步；写入意图先落盘，未知结果只读回，不重放旧报文。"""
 
 import asyncio
+from collections.abc import Callable
+from secrets import randbelow
+from weread_tui.storage.reading_time import TimeInterval
+from weread_tui.weread.write_protocol import reading_payload
 from typing import Literal
 from dataclasses import asdict
 import json
@@ -98,10 +102,33 @@ class PositionSync:
                 self.notice_level = "warning" if attempt else "error"
                 self.status = "待确认：稍后读回核实，未重发" if attempt else "同步失败：本地已保存，等待重试"
 
-    async def _sync(self, *, manual: bool) -> None:
+    async def _sync(self, *, manual: bool, interval: TimeInterval | None = None,
+                    current: Callable[[], bool] = lambda: True) -> None:
         """读取回执、比较真实时间，再使用已验证的位置报文写入一次。"""
         account, book = self.book.account_id, self.book.book_id
         event = self.store.pending_position(account, book)
+        original = event
+        attempt = self.store.pending_position(account, book, attempt=True)
+        if event is None and attempt is not None:
+            cloud = await self.provider.get_cloud_progress(self.book)
+            if matches_position(attempt, cloud):
+                assert cloud is not None
+                self.store.finish_attempt(attempt, cloud_fingerprint(cloud))
+            else:
+                self.notice_level = "warning"
+                self.status = "待确认：上次写入尚未核实，未重发"
+                return
+        if interval is not None:
+            position = self.store.load(account, book)
+            document = self.documents.get(interval.chapter_uid)
+            if position is None or document is None or position.chapter_uid != interval.chapter_uid:
+                return
+            anchor = ContentAnchor(**json.loads(interval.anchor))
+            if anchor != position.anchor:
+                return
+            if event is None:
+                offset = prepare_document(document.source, document.format).source_offset(anchor)
+                event = PendingPosition(interval.interval_id, position, utf16_length(document.source[:offset]))
         if event is None:
             self.status = "暂无待同步进度"
             self.notice_level = "information"
@@ -123,13 +150,13 @@ class PositionSync:
                     return
             else:
                 if cloud is not None and choose_progress(event.position, cloud, now=time(), receipt=self.store.sync_receipt(account, book)) == "cloud":
-                    await self.adopt_remote(event, cloud)
+                    await self.adopt_remote(event, cloud, allow_no_pending=interval is not None and original is None)
                 else:
                     self.notice_level = "warning"
                     self.status = "待确认：上次写入尚未核实，未重发"
                 return
         if cloud is not None and choose_progress(event.position, cloud, now=time(), receipt=self.store.sync_receipt(account, book)) == "cloud":
-            await self.adopt_remote(event, cloud)
+            await self.adopt_remote(event, cloud, allow_no_pending=interval is not None and original is None)
             return
         document = self.documents.get(event.position.chapter_uid)
         if document is None or document.from_cache:
@@ -153,18 +180,33 @@ class PositionSync:
                 raise ValueError("网页会话续期未确认，未写入位置。")
             if not await matching_account(client, self.provider.credentials.api_key):
                 raise WebSessionExpired("续期后账号未匹配。")
-            context = await position_context(client, book, event.position.chapter_uid)
+            context = await position_context(client, book, event.position.chapter_uid, require_timing_token=interval is not None)
             # 准备后再次比较跨端进度；服务未提供条件写入，仍不能承诺原子冲突保护。
             latest_cloud = await self.provider.get_cloud_progress(self.book)
             if (latest_cloud is not None and choose_progress(event.position, latest_cloud, now=time(),
                         receipt=self.store.sync_receipt(account, book)) == "cloud"):
-                await self.adopt_remote(event, latest_cloud)
+                await self.adopt_remote(event, latest_cloud, allow_no_pending=interval is not None and original is None)
                 return
             # 准备上下文时可能又阅读了新位置；过期事件不再发出。
-            if self.store.pending_position(account, book) != event:
+            if self.store.pending_position(account, book) != original or not current():
                 return
-            self.store.start_attempt(event)
-            result = await WriteClient(client, context).write_position(enter_payload(context, event.offset, cloud.percentage, int(time())))
+            if interval is None:
+                payload = enter_payload(context, event.offset, cloud.percentage, int(time()))
+                self.store.start_attempt(event)
+            else:
+                payload = reading_payload(context, event.offset, cloud.percentage, int(interval.seconds),
+                                          int(time() * 1000), randbelow(1_000_000_000))
+                if not self.store.start_time_attempt(interval, event):
+                    return
+            try:
+                result = await WriteClient(client, context).write_position(payload)
+            except BaseException:
+                if interval is not None:
+                    self.store.set_time_status(interval.interval_id, "unknown")
+                raise
+            if interval is not None:
+                self.store.set_time_status(interval.interval_id,
+                    "accepted" if result.status == "confirmed" else "local" if result.status in ("not_sent", "rejected") else "unknown")
             if result.status in ("not_sent", "rejected"):
                 self.store.finish_attempt(event)
                 if result.status == "rejected":
@@ -184,7 +226,7 @@ class PositionSync:
             self.notice_level = "warning"
             self.status = "待确认：云端尚未匹配，未重发"
 
-    async def adopt_remote(self, event: PendingPosition, cloud: CloudProgress) -> None:
+    async def adopt_remote(self, event: PendingPosition, cloud: CloudProgress, *, allow_no_pending: bool = False) -> None:
         """核实 cloud 正文后恢复，event 在网络等待后已过期则不修改本地。"""
         document = self.documents.get(cloud.chapter_uid)
         if document is None or document.from_cache:
@@ -196,7 +238,7 @@ class PositionSync:
         if document.from_cache or cloud.updated_at is None:
             raise PositionError("不能以缓存正文核实新云端位置。")
         anchor = cloud_anchor(document, cloud)
-        if self.store.adopt_cloud(event, document, anchor, cloud.updated_at):
+        if self.store.adopt_cloud(event, document, anchor, cloud.updated_at, allow_no_pending=allow_no_pending):
             self.remote = cloud
             self.notice_level = "information"
             self.status = "已采用较新云端位置"

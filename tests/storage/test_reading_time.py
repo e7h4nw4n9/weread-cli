@@ -35,3 +35,39 @@ def test_shared_transaction_rolls_back_time_and_position_intent(tmp_path: Path) 
         raise RuntimeError("模拟写入前中断")
     assert store.time_intervals("a", "b") == []
     assert store.pending_position("a", "b", attempt=True) is None
+
+
+def test_time_intent_is_atomic_and_restart_keeps_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """tmp_path/monkeypatch 验证两类意图一起提交或回滚，重启不把意图当成未发送。"""
+    from weread_tui.core.models import Book, Chapter, ChapterDocument
+    from weread_tui.reading.source_positions import prepare_document
+    import weread_tui.storage.progress as progress_module
+    store = ProgressStore(tmp_path / "progress.sqlite3")
+    document = ChapterDocument(Book("a", "b", "书"), Chapter("c", "章"), "正文", "txt")
+    anchor = prepare_document(document.source, "txt").anchor_from_source(0)
+    store.save(document, anchor, sync_offset=0)
+    event = store.pending_position("a", "b")
+    assert event is not None
+    interval = TimeInterval("interval", "a", "b", "c", 1.9)
+    store.time_checkpoint("old", interval)
+    original = progress_module.put_record
+
+    def fail(*args: object) -> None:
+        """args 为位置事务参数；模拟第二条意图写入失败。"""
+        raise sqlite3.OperationalError("模拟事务故障")
+
+    monkeypatch.setattr(progress_module, "put_record", fail)
+    with pytest.raises(sqlite3.OperationalError):
+        store.start_time_attempt(interval, event)
+    assert store.time_intervals("a", "b") == [interval]
+    assert store.pending_position("a", "b", attempt=True) is None
+    monkeypatch.setattr(progress_module, "put_record", original)
+    assert store.start_time_attempt(interval, event)
+    assert not store.start_time_attempt(interval, event)
+    store.time_checkpoint("old", TimeInterval("interval", "a", "b", "c", 99))
+    assert store.time_intervals("a", "b")[0].seconds == 1
+    restarted = ProgressStore(store.path)
+    restarted.recover_reading_time("a", "b", "new")
+    records = restarted.time_intervals("a", "b")
+    assert [(item.seconds, item.status) for item in records] == [(1, "unknown"), (pytest.approx(.9), "local")]
+    assert restarted.pending_position("a", "b", attempt=True) == event
