@@ -48,7 +48,7 @@ async def settle_online(sync: PositionSync, interval_id: str, current: Callable[
             store.set_time_status(interval_id, "unknown")
         elif saved.status == "current":
             store.set_time_status(interval_id, "local")
-        if saved.status == "accepted" and sync.notice_level != "information":
+        if saved.status == "accepted" and str(sync.notice_level) != "information":
             sync.status = "时长报告已接收；阅读位置暂未核实，请稍后重试位置同步"
         if saved.status in ("intent", "unknown"):
             sync.notice_level = "warning"
