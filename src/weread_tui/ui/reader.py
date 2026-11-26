@@ -71,6 +71,7 @@ class ReaderScreen(Screen[None]):
         self.last_reading_event = 0.0
         self.record_start = resume_plan is None
         self.graphic_screen: GraphicsScreen | None = None
+        self.pending_cloud_resume: ResumePlan | None = None
 
     def compose(self) -> ComposeResult:
         """只显示加载状态，不提供文字正文或 g 模式切换。"""
@@ -123,10 +124,10 @@ class ReaderScreen(Screen[None]):
             report(self, "chapter", version, "正在准备书页…")
             self.graphic_screen = GraphicsScreen(self.provider, document, capabilities, progress=self.progress,
                 resume=point, from_start=point is None, landing=self.chapter_target.landing, chapters=self.chapters, sync=self.sync, record_start=self.record_start, load_notice=self.load_notice,
-                reading_changed=self.reading_changed, retry_sync=partial(self.retry_sync, manual=True), session_expired=self.session_expired)
+                reading_changed=self.reading_changed, retry_sync=partial(self.retry_sync, manual=True), session_expired=self.session_expired, catalogue_closed=self.apply_cloud_resume)
             self.graphic_screen.font_scale, self.graphic_screen.line_height = self.recovery_settings
             self.record_start = False
-            self.app.push_screen(self.graphic_screen, self.graphics_closed)
+            self.app.push_screen(self.graphic_screen, partial(self.graphics_closed, screen=self.graphic_screen))
         except (ContentError, ProviderError, PositionError) as error:
             if version == self.load_version and not self.closing:
                 from weread_tui.core.diagnostics import failure
@@ -143,8 +144,10 @@ class ReaderScreen(Screen[None]):
         if not self.closing:
             self.post_message(SessionExpired(self))
 
-    def graphics_closed(self, reason: ChapterTarget | Chapter | str | None) -> None:
+    def graphics_closed(self, reason: ChapterTarget | Chapter | str | None, *, screen: GraphicsScreen | None = None) -> None:
         """reason 为选中章节、云端定位失败信息或正常关闭；分别切章、回退或返回书架。"""
+        if self.closing or (screen is not None and screen is not self.graphic_screen):
+            return
         self.graphic_screen = None
         if isinstance(reason, ChapterTarget):
             self.chapter_selected(reason.chapter, target=reason)
@@ -177,6 +180,8 @@ class ReaderScreen(Screen[None]):
         """chapter 为明确选择；target 携带连续翻章落点，默认章首，取消不影响任务。"""
         if chapter is not None:
             self.chapter_target = target or ChapterTarget(chapter)
+            self.pending_cloud_resume = None
+            self.recovery_point = None
             self.chapter = chapter
             self.record_start = True
             self.document = None
@@ -205,6 +210,7 @@ class ReaderScreen(Screen[None]):
 
     def reading_changed(self) -> None:
         """真实阅读已落盘，重新计算 5 秒停稳窗口。"""
+        self.pending_cloud_resume = None
         self.last_reading_event = monotonic()
         if self.sync_timer is not None:
             self.sync_timer.stop()
@@ -226,12 +232,16 @@ class ReaderScreen(Screen[None]):
         if self.sync is None or self.syncing:
             return
         self.syncing = True
+        version, graphic = self.load_version, self.graphic_screen
         self.sync_notice_version += 1
         if manual:
             report(self, "sync", self.sync_notice_version, "正在同步…")
         started = self.progress.pending_position(self.book.account_id, self.book.book_id) if self.progress else None
         try:
             await self.sync.sync(manual=manual)
+            if self.closing:
+                self.sync.remote = None
+                return
             if manual or self.manual_notice_requested:
                 report(self, "sync", self.sync_notice_version, self.sync.status, finished=True, level=self.sync.notice_level)
                 if self.sync.notice_level == "information":
@@ -243,11 +253,14 @@ class ReaderScreen(Screen[None]):
                 self.account.web_status = "已失效"
             if self.sync.key_expired:
                 self.account.key_status = "已失效"
-            graphic = self.graphic_screen
-            if self.sync.remote is not None and not self.closing and graphic is not None and graphic.is_attached and not graphic.closing and self.app.screen is graphic:
-                self.resume_plan = ResumePlan(self.sync.remote, None, "采用较新云端阅读位置。")
-                self.sync.remote = None
-                graphic.dismiss("sync-cloud")
+            remote = self.sync.remote
+            self.sync.remote = None
+            if (remote is not None and not self.closing and version == self.load_version
+                    and graphic is not None and graphic is self.graphic_screen
+                    and graphic.is_attached and not graphic.closing):
+                # 目录遮挡期间保留恢复目标，不依赖下轮同步会重置的 remote。
+                self.pending_cloud_resume = ResumePlan(remote, None, "采用较新云端阅读位置。")
+                self.apply_cloud_resume()
         finally:
             self.syncing = False
             pending = self.progress.pending_position(self.book.account_id, self.book.book_id) if self.progress else None
@@ -256,11 +269,24 @@ class ReaderScreen(Screen[None]):
                     self.sync_timer.stop()
                 self.sync_timer = self.set_timer(max(0.01, 5 - (monotonic() - self.last_reading_event)), self.retry_sync)
 
+    def apply_cloud_resume(self) -> None:
+        """仅在原书页重新可见时消费待恢复目标；目录取消会调用此方法。"""
+        graphic = self.graphic_screen
+        if (self.pending_cloud_resume is None or self.closing or graphic is None
+                or not graphic.is_attached or graphic.closing or self.app.screen is not graphic):
+            return
+        self.resume_plan = self.pending_cloud_resume
+        self.pending_cloud_resume = None
+        self.recovery_point = None
+        self.recovery_settings = (graphic.font_scale, graphic.line_height)
+        graphic.dismiss("sync-cloud")
+
     async def leave_book(self) -> None:
         """离书最多等待 3 秒；未完成写入意图已落盘，下次先读回核对。"""
         if self.closing:
             return
         self.closing = True
+        self.pending_cloud_resume = None
         if self.sync_timer is not None:
             self.sync_timer.stop()
         if self.sync is not None:
@@ -287,6 +313,7 @@ class ReaderScreen(Screen[None]):
     def on_unmount(self) -> None:
         """使取消后仍返回的旧任务无法打开新页面。"""
         self.closing = True
+        self.pending_cloud_resume = None
         report(self, "chapter", self.load_version, "", cancelled=True)
         report(self, "sync", self.sync_notice_version, "", cancelled=True)
         self.load_version += 1
