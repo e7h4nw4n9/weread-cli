@@ -4,6 +4,9 @@ from weread_tui.weread.web_reader import WebSessionExpired
 from weread_tui.ui.session_recovery import ReadingReady
 import asyncio
 from collections.abc import Callable
+from typing import Literal
+
+from weread_tui.reading.navigation import ChapterTarget
 from functools import partial
 import sqlite3
 
@@ -39,7 +42,7 @@ from weread_tui.terminal.terminal import TerminalCapabilities
 from weread_tui.terminal.terminal import refresh_terminal_capabilities
 
 
-class GraphicsScreen(Screen[Chapter | str | None]):
+class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
     """分页与栅格化在子进程执行，界面只读取已完成的页面图片。"""
 
     BINDINGS = [*GRAPHICS_BINDINGS]
@@ -52,9 +55,12 @@ class GraphicsScreen(Screen[Chapter | str | None]):
     def __init__(self, provider: WereadProvider, document: ChapterDocument, capabilities: TerminalCapabilities,
                  progress: ProgressStore | None = None, resume: ResumePoint | None = None, *, from_start: bool = False,
                  chapters: list[Chapter] | None = None, sync: PositionSync | None = None, record_start: bool = False,
-                 reading_changed: Callable[[], None] | None = None, retry_sync: Callable[[], None] | None = None, session_expired: Callable[[], None] | None = None, load_notice: tuple[str, int] | None = None) -> None:
-        """provider/document 提供正文，capabilities 描述终端，progress/resume 控制保存及续读，from_start 指定章首跳转，chapters 提供目录导航；sync/record_start 控制实际阅读入队，两个回调交由阅读控制器处理。"""
+                 reading_changed: Callable[[], None] | None = None, retry_sync: Callable[[], None] | None = None, landing: Literal["start", "end"] = "start", session_expired: Callable[[], None] | None = None, load_notice: tuple[str, int] | None = None) -> None:
+        """provider/document 提供正文，capabilities 描述终端，progress/resume 控制保存及续读，from_start 忽略旧进度，landing 指定无锚点时的首尾落点，chapters 提供目录导航；sync/record_start 控制实际阅读入队，两个回调交由阅读控制器处理。"""
         super().__init__()
+        self.landing = landing
+        self.chapter_requested = False
+        self.displayed_frame: tuple[int, int, int] | None = None
         self.session_expired = session_expired
         self.load_notice = load_notice
         self.render_notice_scope: tuple[str, int] | None = None
@@ -152,6 +158,7 @@ class GraphicsScreen(Screen[Chapter | str | None]):
             lines = self.pages.lines_at(self.pages.target_row)
             if lines:
                 self.pending_scroll_anchor = self.reading_anchor = lines[0].anchor
+        self.displayed_frame = None
         self.render_version += 1
         self.render_notice_scope = self.load_notice if not self.has_displayed_content else None
         self.pages.request_layout(self.render_version)
@@ -196,7 +203,7 @@ class GraphicsScreen(Screen[Chapter | str | None]):
                 return
             assert pending.page_map is not None
             try:
-                index = pending.page_map.locate(anchor) if anchor is not None else 0
+                index = pending.page_map.locate(anchor) if anchor is not None else (pending.page_count - 1 if self.landing == "end" else 0)
             except PositionError as error:
                 if self.resume_position is not None and self.resume_position.source == "cloud" and not self.session.page_count:
                     self.dismiss(f"云端字符无法在书页准确定位：{error}")
@@ -318,6 +325,9 @@ class GraphicsScreen(Screen[Chapter | str | None]):
             if (self.closing or message.generation != self.pages.requested_generation
                     or message.version != self.pages.view_version):
                 return
+            picture = self.pages.images.get(message.page)
+            if picture is not None and picture.image is not None:
+                self.displayed_frame = (message.generation, message.version, message.row)
             self.current_page = message.page
             self.visible_lines = message.lines
             self.visible_characters = sum(line.nonblank_characters for line in message.lines)
@@ -403,7 +413,9 @@ class GraphicsScreen(Screen[Chapter | str | None]):
             self.pending_cursor_anchor = None
 
     def move_page(self, offset: int) -> None:
-        """按 offset 跳到相邻布局页顶部，快速输入基于最后目标页继续计算。"""
+        """按 offset 翻页；只有边界画面已显示且没有待显示目标时才切章。"""
+        if self.chapter_requested:
+            return
         if self.rendering or not self.pages.page_rows:
             self.notify("正在排版，请稍候。")
             return
@@ -413,7 +425,17 @@ class GraphicsScreen(Screen[Chapter | str | None]):
             self.target_page = target
             self.pages.move(target * self.pages.page_rows - self.pages.target_row)
         else:
-            self.notify("已到布局页边界。")
+            boundary = 0 if offset < 0 else (self.session.page_count - 1) * self.pages.page_rows
+            frame = (self.pages.requested_generation, self.pages.view_version, boundary)
+            if (self.pages.target_row == self.pages.displayed_row == boundary
+                    and self.displayed_frame == frame):
+                index = self.chapters.index(self.document.chapter) + offset
+                if 0 <= index < len(self.chapters):
+                    # 先封锁本页输入，避免卸载前的连按重复请求切章。
+                    self.chapter_requested = True
+                    self.dismiss(ChapterTarget(self.chapters[index], "end" if offset < 0 else "start"))
+                else:
+                    self.notify("已到章节边界。")
 
     def action_next_page(self) -> None:
         """跳到下一布局页。"""
