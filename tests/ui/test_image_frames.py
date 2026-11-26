@@ -13,8 +13,9 @@ async def test_frame_reports_only_loaded_visible_real_images(monkeypatch: Any) -
     """monkeypatch 截获帧消息；邻页真实图、当前占位及未加载画面均不获得图片资格。"""
     pages = ContinuousPages()
     app = App[None]()
-    async with app.run_test(size=(80, 20)):
+    async with app.run_test(size=(80, 20)) as pilot:
         await app.mount(pages)
+        await pilot.pause()
         pages.page_rows, pages.cell_height = 20, 16
         visible = PageSpan("i0", 0, 1, 0, top=30, bottom=100, image_kind="image")
         placeholder = PageSpan("i1", 0, 1, 0, top=120, bottom=150, image_kind="placeholder")
