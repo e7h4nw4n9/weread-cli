@@ -14,6 +14,7 @@ from textual.message import Message
 from textual.worker import WorkType
 from textual_image.widget import AutoImage, Image, SixelImage
 
+from weread_tui.core.diagnostics import failure, warning
 from weread_tui.rendering.graphics_render import RenderError
 from weread_tui.rendering.graphics_render import RenderSession
 from weread_tui.core.positions import CharacterBox, PageSpan
@@ -188,6 +189,7 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
             await self.prefetch(session, resident, generation, version)
         except RenderError as error:
             if generation == self.requested_generation and version == self.view_version:
+                failure("render.prefetch", error)
                 self.notify(f"邻页暂未生成：{error}")
 
     async def prefetch(self, session: RenderSession, resident: range, generation: int, version: int) -> None:
@@ -241,10 +243,13 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
             await self.prefetch(session, resident, generation, version)
         except RenderError as error:
             if version == self.view_version and generation == self.requested_generation:
+                failure("render.page", error, row=row)
                 self.notify(f"书页生成失败：{error}", severity="error")
                 self.user_scroll_pending = False
                 self.scroll_to(y=self.displayed_row, animate=False, immediate=True, force=True)
                 self.target_row = self.scroll_offset.y
+                warning("render.page.rollback", page=self.displayed_row // self.page_rows if self.page_rows else 0,
+                        row=self.displayed_row)
                 self.frame(self.target_row, False, rolled_back=True)
 
     def move(self, offset: int) -> None:

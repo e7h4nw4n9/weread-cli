@@ -28,14 +28,49 @@ def check_startup(*, verbose: bool = False) -> TerminalProbe:
     return terminal
 
 
+def _validate_log_level(log_level: str | None) -> None:
+    """校验非空 log_level 合法性，非法等级以中文提示非零退出。"""
+    if log_level is None:
+        return
+    from weread_tui.core.diagnostics import parse_log_level
+
+    try:
+        parse_log_level(log_level)
+    except ValueError as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(2) from None
+
+
+def _configure_logging(debug: bool, log_level: str | None) -> None:
+    """按 debug 与 log_level 配置诊断日志，非法等级以中文提示非零退出。"""
+    from weread_tui.core.diagnostics import configure
+
+    _validate_log_level(log_level)
+    configure(debug=debug, level=log_level)
+
+
+def _subcommand_logging(context: typer.Context, log_level: str | None) -> None:
+    """合并根命令 context 与子命令 log_level 并完成日志初始化，子命令参数优先。"""
+    parent = context.obj if isinstance(context.obj, dict) else {}
+    effective_level = log_level if log_level is not None else parent.get("log_level")
+    _configure_logging(bool(parent.get("debug", False)), effective_level)
+
+
 @app.callback()
-def launch(context: typer.Context, debug: bool = typer.Option(False, "--debug", help="显示首页诊断信息")) -> None:
-    """context 无子命令时先检测再启动，debug 开启首页诊断。"""
+def launch(
+    context: typer.Context,
+    debug: bool = typer.Option(False, "--debug", help="显示首页诊断信息"),
+    log_level: str | None = typer.Option(None, "--log-level", help="设置日志等级（error/warning/info/debug）"),
+) -> None:
+    """context 无子命令时先检测再启动，debug 开启首页诊断，log_level 显式控制日志等级。"""
+    _validate_log_level(log_level)
+    context.obj = {"debug": debug, "log_level": log_level}
     if context.invoked_subcommand is not None:
         return
-    from weread_tui.core.diagnostics import configure, failure
+    from weread_tui.core.diagnostics import current_level_name, failure, info
 
-    configure(debug)
+    _configure_logging(debug, log_level)
+    info("app.start", debug=debug, log_level=current_level_name())
 
     try:
         _run_reader(debug)
@@ -45,6 +80,7 @@ def launch(context: typer.Context, debug: bool = typer.Option(False, "--debug", 
         failure("startup.application", error)
         typer.echo("阅读器启动失败，请运行 weread doctor 检查环境，或查看本地诊断日志。", err=True)
         raise typer.Exit(1) from None
+    info("app.exit")
 
 
 def _run_reader(debug: bool) -> None:
@@ -66,28 +102,36 @@ def _run_reader(debug: bool) -> None:
 
 
 @app.command()
-def doctor() -> None:
-    """检查终端、中文字体与原生图形依赖，不打开阅读器。"""
-    from weread_tui.core.diagnostics import configure
+def doctor(
+    context: typer.Context,
+    log_level: str | None = typer.Option(None, "--log-level", help="设置日志等级（error/warning/info/debug）"),
+) -> None:
+    """检查终端、中文字体与原生图形依赖，不打开阅读器；context 继承父级选项，log_level 覆盖日志等级。"""
+    from weread_tui.core.diagnostics import info
 
-    configure()
-    check_startup(verbose=True)
+    _subcommand_logging(context, log_level)
+    terminal = check_startup(verbose=True)
+    info("startup.doctor", protocol=terminal.protocol)
 
 
 @app.command()
-def logout() -> None:
-    """清除本应用全部本地登录凭据，保留阅读记录和缓存。"""
+def logout(
+    context: typer.Context,
+    log_level: str | None = typer.Option(None, "--log-level", help="设置日志等级（error/warning/info/debug）"),
+) -> None:
+    """清除本应用全部本地登录凭据，保留阅读记录和缓存；context 继承父级选项，log_level 覆盖日志等级。"""
     from weread_tui.account.credentials import CredentialStore
+    from weread_tui.core.diagnostics import failure, info
     from keyring.errors import KeyringError
+
+    _subcommand_logging(context, log_level)
     try:
         CredentialStore.system().clear()
     except KeyringError as error:
-        from weread_tui.core.diagnostics import configure, failure
-
-        configure()
         failure("logout.credentials", error)
         typer.echo("清除登录失败，请检查钥匙串访问权限。", err=True)
         raise typer.Exit(1) from None
+    info("account.logout", source="cli")
     typer.echo("已清除登录，下次启动请重新扫码。")
 
 

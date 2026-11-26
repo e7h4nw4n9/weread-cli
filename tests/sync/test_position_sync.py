@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+import pytest
+
 from weread_tui.core.models import Book
 from weread_tui.core.models import Chapter
 from weread_tui.core.models import ChapterDocument
@@ -239,3 +241,82 @@ async def test_unknown_new_position_does_not_restore_own_old_upload(tmp_path: Pa
     assert store.pending_position("reader", "1") == latest
     assert store.load("reader", "1") == latest.position
     assert sync.remote is None and "待确认" in sync.status
+
+
+async def test_position_sync_logs_outcomes_and_failures_by_level(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证位置同步的入队、失败、延期、待确认与完成均按级别记录且脱敏。"""
+    import json
+    import time
+    import httpx
+    from weread_tui.account.credentials import Credentials
+    from weread_tui.core import diagnostics
+    from weread_tui.sync.position_sync import PositionSync
+    from weread_tui.weread.provider import WereadProvider
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    assert diagnostics.configure(level="debug")
+    book = Book("reader", "b1", "隐私书名")
+    document = ChapterDocument(book, Chapter("c1", "隐私章节"), "甲乙丙", "txt")
+    prepared = prepare_document(document.source, "txt")
+    store = ProgressStore(tmp_path / "progress.sqlite3")
+
+    # 1. 断网延期 -> WARNING sync.position.deferred
+    offline = WereadProvider(
+        Credentials(vid="reader", skey="secret-skey", api_key="secret-key"),
+        httpx.MockTransport(lambda request: (_ for _ in ()).throw(httpx.ConnectError("secret-net", request=request))),
+    )
+    sync = PositionSync(offline, store, book)
+    sync.record(document, prepared.anchor_from_source(1), updated_at=time.time() - 50)
+    await sync.sync()
+
+    # 2. 官方 Key 失效 -> ERROR sync.position.authentication
+    auth_fail = WereadProvider(
+        Credentials(vid="reader", skey="secret-skey", api_key="secret-key"),
+        httpx.MockTransport(lambda request: httpx.Response(401)),
+    )
+    await PositionSync(auth_fail, store, book).sync()
+
+    # 3. 未知写入读回未匹配 -> WARNING sync.position.unconfirmed；随后读回匹配 -> INFO sync.position.completed
+    pending_event = store.pending_position("reader", "b1")
+    assert pending_event is not None
+    store.start_attempt(pending_event)
+    unmatched_provider = WereadProvider(
+        Credentials(vid="reader", api_key="secret-key"),
+        httpx.MockTransport(lambda request: httpx.Response(200, json={"bookId": "b1", "book": {
+            "chapterUid": "c1", "chapterOffset": 0, "updateTime": time.time() - 100, "progress": 10}})),
+    )
+    await PositionSync(unmatched_provider, store, book).sync()
+
+    matched_provider = WereadProvider(
+        Credentials(vid="reader", api_key="secret-key"),
+        httpx.MockTransport(lambda request: httpx.Response(200, json={"bookId": "b1", "book": {
+            "chapterUid": "c1", "chapterOffset": 1, "updateTime": time.time() - 40, "progress": 20}})),
+    )
+    await PositionSync(matched_provider, store, book).sync()
+
+    # 4. 较新云端位置胜出 -> INFO sync.position.adopted
+    stamp = time.time() - 20
+    adopt_provider = WereadProvider(
+        Credentials(vid="reader", api_key="secret-key"),
+        httpx.MockTransport(lambda request: httpx.Response(200, json={"bookId": "b1", "book": {
+            "chapterUid": "c1", "chapterOffset": 2, "updateTime": stamp, "progress": 50}})),
+    )
+    adopt_sync = PositionSync(adopt_provider, store, book)
+    adopt_sync.record(document, prepared.anchor_from_source(1), updated_at=stamp - 30)
+    await adopt_sync.sync()
+
+    content = (tmp_path / ".local/state/weread-tui/weread.log").read_text()
+    for sensitive in ("隐私书名", "隐私章节", "secret-skey", "secret-key", "secret-net"):
+        assert sensitive not in content
+    level_stages = {(line.split(" ", 3)[2], json.loads(line.split(" ", 3)[3])["stage"])
+                    for line in content.splitlines() if line.strip()}
+    assert {
+        ("DEBUG", "sync.position.recorded"),
+        ("WARNING", "sync.position.deferred"),
+        ("ERROR", "sync.position.authentication"),
+        ("WARNING", "sync.position.unconfirmed"),
+        ("INFO", "sync.position.completed"),
+        ("INFO", "sync.position.adopted"),
+    } <= level_stages

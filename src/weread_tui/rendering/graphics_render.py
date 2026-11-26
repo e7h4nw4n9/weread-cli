@@ -8,15 +8,16 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from weread_tui.core.diagnostics import failure, phase
+from weread_tui.core.diagnostics import LOG_LEVEL_ENV, current_level_name, failure, phase
 from weread_tui.core.positions import PageMap
 from weread_tui.core.positions import PageSpan
 from weread_tui.core.positions import PreparedDocument
 
 
 def render_environment() -> dict[str, str]:
-    """返回原生子进程环境，仅为本次子进程补充已安装的 Homebrew 库路径。"""
+    """返回原生子进程环境，补充 Homebrew 库路径并透传当前生效日志等级。"""
     environment = os.environ.copy()
+    environment[LOG_LEVEL_ENV] = current_level_name()
     if sys.platform == "darwin":
         libraries = [path for path in ("/opt/homebrew/lib", "/usr/local/lib") if Path(path).is_dir()]
         existing = environment.get("DYLD_FALLBACK_LIBRARY_PATH", "")

@@ -60,3 +60,54 @@ def test_log_creation_failure_is_nonfatal(tmp_path: Path, monkeypatch: pytest.Mo
     (tmp_path / ".local").write_text("blocked")
     assert not diagnostics.configure()
     diagnostics.failure("render", RuntimeError("secret"))
+
+
+def test_parse_and_resolve_log_level() -> None:
+    """校验日志等级解析大小写不敏感、非法值报错，以及与 debug 的优先级。"""
+    assert diagnostics.parse_log_level("error") == logging.ERROR
+    assert diagnostics.parse_log_level("WARNING") == logging.WARNING
+    assert diagnostics.parse_log_level("Info") == logging.INFO
+    assert diagnostics.parse_log_level("debug") == logging.DEBUG
+    with pytest.raises(ValueError, match="日志等级仅支持"):
+        diagnostics.parse_log_level("verbose")
+
+    assert diagnostics.resolve_log_level() == logging.WARNING
+    assert diagnostics.resolve_log_level(debug=True) == logging.DEBUG
+    assert diagnostics.resolve_log_level(debug=True, level="info") == logging.INFO
+    assert diagnostics.resolve_log_level(debug=False, level="error") == logging.ERROR
+    assert diagnostics.resolve_log_level(level=logging.INFO) == logging.INFO
+
+
+@pytest.mark.parametrize(("level_name", "expected_stages"), [
+    ("error", {"s.err"}),
+    ("warning", {"s.err", "s.warn"}),
+    ("info", {"s.err", "s.warn", "s.info"}),
+    ("debug", {"s.err", "s.warn", "s.info", "s.dbg", "s.phase"}),
+])
+def test_log_level_filtering_and_safe_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, level_name: str, expected_stages: set[str],
+) -> None:
+    """level_name 控制四级过滤，failure 附加安全元数据且不泄露原始异常文本。"""
+    import json
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    assert diagnostics.configure(level=level_name)
+    assert diagnostics.current_level_name() == level_name
+
+    try:
+        raise ValueError("secret-exception-text")
+    except ValueError as error:
+        diagnostics.failure("s.err", error, status_code=502)
+    diagnostics.warning("s.warn", count=2)
+    diagnostics.info("s.info", book_id="b1")
+    diagnostics.debug("s.dbg", page=3)
+    with diagnostics.phase("s.phase"):
+        pass
+
+    content = (tmp_path / ".local/state/weread-tui/weread.log").read_text()
+    assert "secret-exception-text" not in content
+    records = [json.loads(line.split(" ", 3)[3]) for line in content.splitlines() if line.strip()]
+    stages = {record["stage"] for record in records}
+    assert stages == expected_stages
+    err_record = next(record for record in records if record["stage"] == "s.err")
+    assert err_record["status_code"] == 502 and err_record["exception"] == "ValueError"

@@ -1,6 +1,7 @@
 """单次图形任务子进程，通过 JSON 输入输出与界面隔离。"""
 
 import json
+import os
 import sys
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -28,9 +29,13 @@ def rasterize(directory: Path, index: int) -> None:
 
 def main() -> None:
     """执行一份任务；原生库错误通过 JSON 返回，不让界面进程崩溃。"""
-    from weread_tui.core.diagnostics import configure, failure, phase
+    from weread_tui.core.diagnostics import LOG_LEVEL_ENV, configure, failure, phase
 
-    configure()
+    level = os.environ.get(LOG_LEVEL_ENV)
+    try:
+        configure(level=level)
+    except ValueError:
+        configure()
     try:
         job = json.load(sys.stdin)
         result: dict[str, Any] = {}

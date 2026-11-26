@@ -9,6 +9,7 @@ from weread_tui.weread.chapter_protocol import ContentError
 from weread_tui.sync.models import CloudProgress
 from weread_tui.sync.policy import choose_progress, matches_position, cloud_fingerprint
 from weread_tui.reading.cloud_positions import cloud_anchor
+from weread_tui.core.diagnostics import warning
 from weread_tui.core.models import Book
 from weread_tui.core.models import Chapter
 from weread_tui.core.models import ChapterDocument
@@ -53,6 +54,7 @@ async def select_resume(provider: WereadProvider, store: ProgressStore, book: Bo
     except ProviderError as error:
         if local is None:
             raise
+        warning("library.resume", book_id=book.book_id, exception=type(error).__name__, fallback="local")
         return ResumePlan(local, None, f"云端位置读取失败：{error} 采用本地阅读位置。")
     now = time()
     if cloud is not None and cloud.updated_at is not None and cloud.updated_at > now:

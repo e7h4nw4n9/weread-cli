@@ -17,6 +17,7 @@ from weread_tui.weread.chapter_protocol import encode_id
 from weread_tui.reading.document import ImageReference
 from weread_tui.reading.document import parse_content
 from weread_tui.storage.image_cache import ImageCache
+from weread_tui.core.diagnostics import debug, failure, warning
 from weread_tui.core.models import ChapterDocument
 from weread_tui.weread.web_reader import WebSessionExpired
 from weread_tui.weread.web_reader import check_response
@@ -40,6 +41,30 @@ class ImageResources:
 def resource_name(reference: str) -> str:
     """取 reference 的路径尾段，匹配微信资源包中的图片标识。"""
     return unquote(urlsplit(reference).path).rsplit("/", 1)[-1]
+
+
+def _http_status(error: BaseException) -> int | None:
+    """从 error 提取 HTTP 状态码，非状态码错误返回 None。"""
+    return error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None
+
+
+def _classify_image_error(error: BaseException, *, archive: bool = False) -> str:
+    """将图片或资源包异常 error 映射为固定脱敏原因码，archive 区分归档与单图阶段。"""
+    if archive and isinstance(error, (tarfile.TarError, zipfile.BadZipFile)):
+        return "archive"
+    if isinstance(error, ContentError):
+        # 归类为固定原因码写入日志，不把原始异常文案或 URL 写入日志文件。
+        message = str(error)
+        if "允许范围" in message:
+            return "disallowed_host"
+        if "重定向" in message:
+            return "redirect_limit"
+        return "content"
+    if isinstance(error, httpx.HTTPStatusError):
+        return "http"
+    if isinstance(error, httpx.HTTPError):
+        return "network"
+    return "error" if archive else "decode"
 
 
 def archive_images(data: bytes, names: set[str]) -> dict[str, bytes]:
@@ -119,6 +144,8 @@ async def load_images(client: httpx.AsyncClient, document: ChapterDocument, cach
         if path is not None:
             result.paths[reference] = path
     missing = [reference for reference in references if reference not in result.paths]
+    debug("render.images.cache", book_id=document.book.book_id, chapter_uid=document.chapter.uid,
+          total=len(references), cached=len(result.paths), pending=len(missing))
     if not missing:
         return result
     referer = f"{WEB_ORIGIN}/web/reader/{encode_id(document.book.book_id)}k{encode_id(document.chapter.uid)}"
@@ -145,7 +172,10 @@ async def load_images(client: httpx.AsyncClient, document: ChapterDocument, cach
                 try:
                     data = await download_image_resource(downloader, tar_url, hosts, referer)
                     packed = await asyncio.to_thread(archive_images, data, {resource_name(ref) for ref in missing})
-                except (httpx.HTTPError, OSError, ValueError, tarfile.TarError, zipfile.BadZipFile):
+                except (httpx.HTTPError, OSError, ValueError, tarfile.TarError, zipfile.BadZipFile) as error:
+                    warning("render.images.tar", book_id=document.book.book_id, chapter_uid=document.chapter.uid,
+                            reason=_classify_image_error(error, archive=True), exception=type(error).__name__,
+                            status_code=_http_status(error), host=urlsplit(tar_url).hostname or "")
                     result.warning = "资源包不可用，已尝试正文中的允许范围图片地址。"
             for reference in missing:
                 image_data = None
@@ -162,9 +192,16 @@ async def load_images(client: httpx.AsyncClient, document: ChapterDocument, cach
                         result.warning = f"图片下载被拒绝（HTTP {error.response.status_code}）。"
                     else:
                         result.warning = f"图片获取或解码失败（{type(error).__name__}）。"
+                    # 仅保留协议、域名与扩展名，绝不记录完整图片路径、文件名或查询参数。
+                    parsed = urlsplit(reference)
+                    warning("render.images.item", book_id=document.book.book_id, chapter_uid=document.chapter.uid,
+                            reason=_classify_image_error(error), exception=type(error).__name__,
+                            status_code=_http_status(error), scheme=parsed.scheme or "relative",
+                            host=parsed.hostname or "", suffix=Path(unquote(parsed.path)).suffix.lower())
     except WebSessionExpired:
         raise
-    except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError, tarfile.TarError, zipfile.BadZipFile):
+    except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError, tarfile.TarError, zipfile.BadZipFile) as error:
+        failure("render.images.fetch", error, book_id=document.book.book_id, chapter_uid=document.chapter.uid)
         result.warning = "章节资源暂时不可用，未将图片缺失视为完整加载成功。"
     result.missing = [reference for reference in references if reference not in result.paths]
     return result

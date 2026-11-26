@@ -1,6 +1,7 @@
 """以整页图像显示 XHTML/CSS 排版结果。"""
 
-from weread_tui.core.diagnostics import failure
+from time import monotonic
+from weread_tui.core.diagnostics import debug, failure, info, warning
 from weread_tui.weread.web_reader import WebSessionExpired
 from weread_tui.ui.session_recovery import ReadingReady
 import asyncio
@@ -111,6 +112,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             try:
                 self.prepared.source_offset(anchor)
             except PositionError as error:
+                failure("render.locate", error, book_id=document.book.book_id, chapter_uid=document.chapter.uid)
                 self.position_notice += f"无法准确恢复本地位置：{error}旧记录已保留。"
             else:
                 self.reading_anchor = anchor
@@ -179,6 +181,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         await asyncio.sleep(0.12)
         if version != self.render_version or self.closing:
             return
+        started = monotonic()
         area = self.query_one("#graphics-page").content_size
         font_scale, line_height = self.font_scale, self.line_height
         font_size = self.font_size
@@ -189,6 +192,9 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             if self.resources is None:
                 self.resources = await self.provider.get_images(self.document)
                 if self.resources.missing:
+                    warning("render.images", book_id=self.document.book.book_id, chapter_uid=self.document.chapter.uid,
+                            missing_count=len(self.resources.missing),
+                            total_count=len(self.resources.paths) + len(self.resources.missing))
                     report(self, "render", version, f"{len(self.resources.missing)} 张图片不可用，继续排版…", level="warning")
             if self.stylesheet is None:
                 try:
@@ -241,9 +247,12 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 self.rendered_settings = font_scale, line_height
                 self.query_one("#graphics-error", Static).display = False
                 self.update_status()
-                warning = bool(self.resources.missing) or self.stylesheet_failed
-                result = "书页已显示；部分图片或原书样式不可用。" if warning else "书页已显示"
-                report(self, "render", version, result, finished=True, level="warning" if warning else "information")
+                has_warning = bool(self.resources.missing) or self.stylesheet_failed
+                info("render.completed", book_id=self.document.book.book_id, chapter_uid=self.document.chapter.uid,
+                     page_count=pending.page_count, font_scale=font_scale, line_height=line_height,
+                     elapsed_ms=round((monotonic() - started) * 1000))
+                result = "书页已显示；部分图片或原书样式不可用。" if has_warning else "书页已显示"
+                report(self, "render", version, result, finished=True, level="warning" if has_warning else "information")
         except WebSessionExpired as error:
             if version == self.render_version and not self.closing:
                 failure("render.session", error)
@@ -286,6 +295,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 else:
                     self.saved_progress = self.progress.save(self.document, self.reading_anchor, updated_at=updated_at)
             except sqlite3.Error as error:
+                failure("progress.storage", error, book_id=self.document.book.book_id, chapter_uid=self.document.chapter.uid)
                 self.notify(f"本地阅读位置保存失败：{error}", severity="error")
 
     def reflow(self) -> None:
@@ -299,6 +309,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             return
         if self.reading_clock is not None:
             self.reading_clock.activity()
+        info("reader.reflow", book_id=self.document.book.book_id, chapter_uid=self.document.chapter.uid,
+             font_scale=self.font_scale, line_height=self.line_height)
         self.start_render()
 
     @property
@@ -341,6 +353,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             if (self.closing or message.generation != self.pages.requested_generation
                     or message.version != self.pages.view_version):
                 return
+            debug("reader.frame", book_id=self.document.book.book_id, chapter_uid=self.document.chapter.uid,
+                  page=message.page, row=message.row, remember=message.remember, rolled_back=message.rolled_back)
             picture = self.pages.images.get(message.page)
             if picture is not None and picture.image is not None:
                 self.displayed_frame = (message.generation, message.version, message.row)

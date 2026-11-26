@@ -12,6 +12,7 @@
 uv sync --dev
 uv run weread --help
 uv run weread --debug
+uv run weread --log-level info
 uv run weread doctor
 uv run weread
 ```
@@ -103,4 +104,4 @@ uv build
 
 `uv run weread logout` 清除本应用全部本地登录凭据（网页会话、刷新令牌、API Key 和浏览器身份），保留阅读记录及缓存，不做图形环境检查。命令用于退出阅读器后执行，不控制其他运行实例。TUI 书架或阅读页按 Ctrl+p，在命令面板选择「退出登录」，会结束旧任务并显示新二维码；取消后保留重新扫码入口，主动退出不会自动恢复原书。此操作不调用云端设备注销接口，旧设备记录不会由本地清除操作删除。
 
-所有模式的故障日志保存在 `~/.local/state/weread-tui/weread.log`，单文件 5 MiB，保留三个轮转备份。日志仅记录阶段、异常类型和堆栈位置等安全元数据，不保存正文、凭据或原始请求；正常取消与过期任务不记故障。日志不可用时最多提醒一次，不中断阅读。
+所有模式的本地日志保存在 `~/.local/state/weread-tui/weread.log`，单文件 5 MiB，保留三个轮转备份。`weread` 根命令以及 `doctor`、`logout` 子命令均支持 `--log-level error|warning|info|debug`（大小写不敏感），默认记录 `warning` 及以上级别；仅传 `--debug` 时自动升级为 `debug`，同时传入 `--debug` 与 `--log-level` 时以显式 `--log-level` 为准，生效等级同步透传给原生渲染子进程。日志仅记录阶段、异常类型、堆栈位置、计数、耗时及脱敏标识，不保存正文、书名、章节名、凭据、完整图片 URL 或原始异常文本；正常取消与过期任务不记故障。日志不可用时最多提醒一次，不中断阅读。

@@ -4,7 +4,7 @@ from weread_tui.reading.reading_clock import ReadingClock
 from weread_tui.storage.reading_time import TimeInterval
 import json
 import sqlite3
-from weread_tui.core.diagnostics import failure
+from weread_tui.core.diagnostics import failure, info, warning
 from weread_tui.reading.navigation import ChapterTarget
 from weread_tui.reading.source_positions import prepare_document
 from weread_tui.ui.session_recovery import SessionExpired
@@ -136,11 +136,14 @@ class ReaderScreen(Screen[None]):
             self.document = document
             self.chapter = document.chapter
             self.resume_plan = plan
+            info("chapter.loaded", book_id=document.book.book_id, chapter_uid=document.chapter.uid,
+                 format=document.format, from_cache=document.from_cache)
             if self.recovery_point is not None:
                 point = self.recovery_point
                 try:
                     prepare_document(document.source, document.format).source_offset(point.anchor)
-                except PositionError:
+                except PositionError as error:
+                    failure("chapter.resume_locate", error, book_id=document.book.book_id, chapter_uid=document.chapter.uid)
                     self.notify("正文已变化，旧位置已保留，从目标章节开头显示。", severity="warning")
                     point = None
             capabilities = terminal_capabilities()
@@ -155,7 +158,6 @@ class ReaderScreen(Screen[None]):
             self.app.push_screen(self.graphic_screen, partial(self.graphics_closed, screen=self.graphic_screen))
         except (ContentError, ProviderError, PositionError) as error:
             if version == self.load_version and not self.closing:
-                from weread_tui.core.diagnostics import failure
                 failure("chapter.load", error)
                 if isinstance(error, WebSessionExpired):
                     self.session_expired()
@@ -208,7 +210,9 @@ class ReaderScreen(Screen[None]):
     def chapter_selected(self, chapter: Chapter | None, *, target: ChapterTarget | None = None) -> None:
         """chapter 为明确选择；target 携带连续翻章落点，默认章首，取消不影响任务。"""
         if chapter is not None and self.close_task is None and not self.closing:
-            self.next_target = target or ChapterTarget(chapter)
+            chosen = target or ChapterTarget(chapter)
+            self.next_target = chosen
+            info("reader.chapter_change", book_id=self.book.book_id, chapter_uid=chosen.chapter.uid, landing=chosen.landing)
             if not self.transitioning and not self.closing:
                 self.transitioning = True
                 self.run_worker(self.select_after_settlement(), group="transition")
@@ -364,6 +368,7 @@ class ReaderScreen(Screen[None]):
                         interval = next((item for item in records if item.interval_id == interval_id), None)
                         await self.synchronize(time_interval=interval_id if interval is not None and interval.status == "current" and interval.seconds >= 1 else None)
         except TimeoutError:
+            warning("sync.settlement.timeout", book_id=self.book.book_id)
             self.app.post_message(SyncNotice(self.book.account_id, self.book.book_id,
                 "结算超时；未知结果不重发。", "warning", False))
         except sqlite3.Error as error:

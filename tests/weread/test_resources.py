@@ -165,3 +165,120 @@ async def test_session_expiry_is_not_reported_as_missing_images(tmp_path: Path, 
     async with create_web_client(Credentials(vid='reader', skey='test'), transport) as client:
         with pytest.raises(WebSessionExpired):
             await load_images(client, document, tmp_path, transport)
+
+
+async def test_image_loading_logs_levels_and_redacts_sensitive_urls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证 tar 失败、单图拒绝/HTTP/解码失败及缓存命中均按级记录且不泄露完整 URL 或文件名。"""
+    import json
+    from weread_tui.core import diagnostics
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    assert diagnostics.configure(level="debug")
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """提供损坏资源包与单图 HTTP 403/坏图响应，用于检查分级日志与脱敏。"""
+        if request.url.path == "/web/book/chapterInfos":
+            return httpx.Response(200, json=[{"bookId": "b1", "updated": [
+                {"chapterUid": 2, "tar": "https://res.weread.qq.com/secret-archive-name.tar"},
+            ]}])
+        if request.url.path.endswith(".tar"):
+            return httpx.Response(200, content=b"not-a-valid-tar")
+        if request.url.path.endswith("forbidden-secret.png"):
+            return httpx.Response(403)
+        return httpx.Response(200, content=b"corrupted-image-bytes")
+
+    transport = httpx.MockTransport(respond)
+    document = ChapterDocument(
+        Book("reader", "b1", "机密书名"),
+        Chapter("2", "机密章节"),
+        '<img src="../Images/secret-note.png">'
+        '<img src="https://res.weread.qq.com/private/forbidden-secret.png">'
+        '<img src="https://res.weread.qq.com/private/broken-secret.jpg">',
+        "epub",
+    )
+    async with create_web_client(Credentials(vid="reader", skey="cookie-secret"), transport) as client:
+        resources = await load_images(client, document, tmp_path / "cache", transport)
+    assert len(resources.missing) == 3
+
+    content = (tmp_path / ".local/state/weread-tui/weread.log").read_text()
+    for sensitive in ("secret-archive-name", "secret-note", "forbidden-secret", "broken-secret", "机密书名", "机密章节", "cookie-secret"):
+        assert sensitive not in content
+    entries = [(line.split(" ", 3)[2], json.loads(line.split(" ", 3)[3])) for line in content.splitlines() if line.strip()]
+    level_stages = {(level, record["stage"]) for level, record in entries}
+    assert {("DEBUG", "render.images.cache"), ("WARNING", "render.images.tar"), ("WARNING", "render.images.item")} <= level_stages
+    item_records = [record for level, record in entries if level == "WARNING" and record["stage"] == "render.images.item"]
+    assert len(item_records) == 3
+    assert {record["reason"] for record in item_records} >= {"disallowed_host", "http", "decode"}
+    assert any(record.get("status_code") == 403 and record.get("suffix") == ".png" for record in item_records)
+
+
+async def test_image_fetch_failure_and_provider_fallbacks_are_logged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证 chapterInfos 故障、get_images 不可用降级、离线缓存回退及账号验证告警按级记录。"""
+    import json
+    from weread_tui.account.account import AccountService
+    from weread_tui.account.credentials import CredentialStore
+    from weread_tui.core import diagnostics
+    from weread_tui.weread.provider import WereadProvider
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    assert diagnostics.configure(level="info")
+
+    # 1. chapterInfos 返回 500 -> ERROR render.images.fetch
+    fail_transport = httpx.MockTransport(lambda request: httpx.Response(500, text="secret-server-error"))
+    document = ChapterDocument(Book("reader", "b1", "书"), Chapter("2", "章"),
+                               '<img src="https://res.weread.qq.com/x.png">', "epub")
+    async with create_web_client(Credentials(vid="reader", skey="skey-secret"), fail_transport) as client:
+        await load_images(client, document, tmp_path / "img1", fail_transport)
+
+    # 2. provider.get_images 遇 ChapterUnavailable -> ERROR render.images.unavailable
+    unavail_creds = Credentials(vid="reader", skey="skey-secret", api_key="key-secret")
+    unavail_creds.session.active = False
+    unavail_provider = WereadProvider(
+        unavail_creds,
+        httpx.MockTransport(lambda request: httpx.Response(200, json={"errCode": -2012})),
+        tmp_path / "img2",
+    )
+    unavail_resources = await unavail_provider.get_images(document)
+    assert unavail_resources.missing == ["https://res.weread.qq.com/x.png"]
+
+    # 3. provider 离线缓存回退 -> WARNING cache.fallback
+    online = True
+
+    def shelf_respond(request: httpx.Request) -> httpx.Response:
+        """首次返回书架写入缓存，第二次断网触发缓存回退。"""
+        if not online:
+            raise httpx.ConnectError("offline", request=request)
+        return httpx.Response(200, json={"books": [{"bookId": "b1", "title": "示例书"}]})
+
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="skey-secret", api_key="key-secret"),
+        httpx.MockTransport(shelf_respond),
+        tmp_path / "cache" / "resources",
+        cache_reads=True,
+    )
+    await provider.get_bookshelf()
+    online = False
+    await provider.get_bookshelf()
+
+    # 4. AccountService 恢复与网络验证失败 -> INFO account.restore & WARNING account.validate
+    store = CredentialStore()
+    store.save(Credentials(vid="reader", skey="skey-secret", api_key="key-secret"))
+    account = AccountService(store, httpx.MockTransport(lambda request: (_ for _ in ()).throw(httpx.ConnectError("offline", request=request))))
+    await account.restore()
+
+    content = (tmp_path / ".local/state/weread-tui/weread.log").read_text()
+    for sensitive in ("secret-server-error", "skey-secret", "key-secret", "示例书"):
+        assert sensitive not in content
+    level_stages = {(line.split(" ", 3)[2], json.loads(line.split(" ", 3)[3])["stage"])
+                    for line in content.splitlines() if line.strip()}
+    assert {
+        ("ERROR", "render.images.fetch"),
+        ("ERROR", "render.images.unavailable"),
+        ("WARNING", "cache.fallback"),
+        ("WARNING", "account.validate"),
+        ("INFO", "account.restore"),
+    } <= level_stages

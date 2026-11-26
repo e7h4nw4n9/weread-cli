@@ -2,7 +2,7 @@
 
 import sqlite3
 
-from weread_tui.core.diagnostics import failure
+from weread_tui.core.diagnostics import failure, info, warning
 from uuid import uuid4
 from textual.app import ComposeResult
 from weread_tui.ui.task_messages import report
@@ -98,6 +98,8 @@ class LibraryScreen(Screen[None]):
         report(self, "shelf", version, "正在读取书架…")
         try:
             self.source_books = await self.provider.get_bookshelf()
+            info("library.loaded", count=sum(1 for book in self.source_books if book.kind == "book"),
+                 using_cache=self.provider.using_cache)
             await self.render_books()
             if not self.is_attached or not self.app.is_running:
                 return
@@ -173,7 +175,8 @@ class LibraryScreen(Screen[None]):
                     plan = await select_resume(self.provider, self.progress, book)
                 except AuthenticationExpired:
                     raise
-                except ProviderError:
+                except ProviderError as error:
+                    warning("library.resume", book_id=book.book_id, exception=type(error).__name__, fallback="start")
                     self.notify("云端进度暂不可用，且没有本地位置；从首章开始。")
                     plan = None
                 if self.selected_book != book:
@@ -188,9 +191,11 @@ class LibraryScreen(Screen[None]):
                     if saved_chapter is None:
                         self.notify("保存的章节已不在目录中；旧记录保留，从首章开始。")
                     else:
+                        info("library.open_book", book_id=book.book_id, chapter_uid=saved_chapter.uid, chapters=len(self.chapters))
                         self.app.push_screen(ReaderScreen(self.provider, self.account, book, saved_chapter, self.chapters,
                                                          progress=self.progress, resume_plan=plan, load_notice=self.load_notice))
                         return
+            info("library.open_book", book_id=book.book_id, chapter_uid=self.chapters[0].uid, chapters=len(self.chapters))
             self.app.push_screen(ReaderScreen(self.provider, self.account, book, self.chapters[0], self.chapters,
                                              progress=self.progress, load_notice=self.load_notice))
         except sqlite3.Error as error:
@@ -260,6 +265,7 @@ class LibraryScreen(Screen[None]):
 
     def show_error(self, error: ProviderError, *, task: str = "shelf") -> None:
         """显示 error；仅在明确鉴权失败时更新密钥状态。"""
+        failure(f"library.{task}", error)
         if isinstance(error, AuthenticationExpired):
             self.account.key_status = "已失效" if self.account.credentials.api_key else "未提供"
             if self.home:

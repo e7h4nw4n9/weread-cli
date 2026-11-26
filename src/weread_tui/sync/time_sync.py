@@ -5,7 +5,7 @@ from collections.abc import Callable
 
 import httpx
 
-from weread_tui.core.diagnostics import failure
+from weread_tui.core.diagnostics import failure, info, warning
 from weread_tui.core.positions import PositionError
 from weread_tui.sync.position_sync import PositionSync
 from weread_tui.weread.chapter_protocol import ContentError
@@ -48,12 +48,18 @@ async def settle_online(sync: PositionSync, interval_id: str, current: Callable[
     finally:
         saved = next(item for item in store.time_intervals(book.account_id, book.book_id)
                      if item.interval_id == interval_id)
+        final_status = saved.status
         if saved.status == "intent":
             store.set_time_status(interval_id, "unknown")
+            final_status = "unknown"
         elif saved.status == "current":
             store.set_time_status(interval_id, "local")
-        if saved.status == "accepted" and str(sync.notice_level) != "information":
-            sync.status = "时长报告已接收；阅读位置暂未核实，请稍后重试位置同步"
-        if saved.status in ("intent", "unknown"):
+            final_status = "local"
+        if final_status == "accepted":
+            info("sync.reading_time.completed", book_id=book.book_id, status=final_status, seconds=int(saved.seconds))
+            if str(sync.notice_level) != "information":
+                sync.status = "时长报告已接收；阅读位置暂未核实，请稍后重试位置同步"
+        if final_status == "unknown":
+            warning("sync.reading_time.unknown", book_id=book.book_id, seconds=int(saved.seconds))
             sync.notice_level = "warning"
             sync.status = "时长待确认：未重发；位置读回不代表时长已接收"

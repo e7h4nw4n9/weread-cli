@@ -8,8 +8,6 @@ from typing import Any, TypeVar
 from collections.abc import Awaitable, Callable
 
 import httpx
-import json
-import logging
 
 from weread_tui.weread.constants import GATEWAY
 from weread_tui.weread.constants import SKILL_VERSION
@@ -18,7 +16,7 @@ from weread_tui.weread.chapter_protocol import ContentError
 from weread_tui.account.credentials import Credentials
 from weread_tui.weread.web_reader import ChapterUnavailable, WebSessionExpired
 from weread_tui.weread.write_client import renew_session
-from weread_tui.core.diagnostics import failure
+from weread_tui.core.diagnostics import debug, failure, warning
 from weread_tui.reading.document import parse_content, ImageReference
 from weread_tui.weread.web_reader import fetch_chapter
 from weread_tui.weread.web_reader import fetch_stylesheet
@@ -77,7 +75,7 @@ class WereadProvider:
                 return await operation(client)
         except WebSessionExpired as error:
             target_path = error.target or target_path
-            logging.getLogger("weread_tui").warning(json.dumps({"stage": "web_session.authentication", "code": error.code, "generation": session.generation}))
+            warning("web_session.authentication", code=error.code, generation=session.generation)
         if not session.active:
             raise ChapterUnavailable("账号会话已变化，请重新打开书籍。")
         try:
@@ -93,7 +91,7 @@ class WereadProvider:
                             renewed = False
                         if renewed and generation == session.generation:
                             session.generation += 1
-                        logging.getLogger("weread_tui").debug(json.dumps({"stage": "web_session.renewal", "confirmed": renewed, "generation": session.generation}))
+                        debug("web_session.renewal", confirmed=renewed, generation=session.generation)
                 else:
                     renewed = True
             if renewed:
@@ -160,6 +158,7 @@ class WereadProvider:
             if cached is None:
                 raise
             self.using_cache = True
+            warning("cache.fallback", resource="bookshelf")
             return [Book(**book) for book in cached["books"]]
         account = self.account_id
         books = [Book(account, str(book["bookId"]), str(book["title"]), str(book.get("author", "")),
@@ -190,6 +189,7 @@ class WereadProvider:
             if cached is None:
                 raise
             self.using_cache = True
+            warning("cache.fallback", resource="chapters", book_id=book.book_id)
             return [Chapter(**chapter) for chapter in cached["chapters"]]
         chapters = [Chapter(str(chapter["chapterUid"]), str(chapter["title"]), int(chapter.get("level", 1)))
                     for chapter in data.get("chapters", [])]
@@ -212,6 +212,7 @@ class WereadProvider:
             if cached is None:
                 raise
             self.using_cache = True
+            warning("cache.fallback", resource="chapter", book_id=book.book_id, chapter_uid=chapter.uid)
             return ChapterDocument(book, chapter, cached["source"], cached["format"], from_cache=True)
         if self.read_cache is not None:
             self.read_cache.save(key, {"source": source, "format": format_name})
@@ -246,6 +247,7 @@ class WereadProvider:
             return await self._read_web(lambda client: load_images(client, document, self.cache_root, self.transport),
                                         "/web/book/chapterInfos")
         except ChapterUnavailable as error:
+            failure("render.images.unavailable", error, book_id=document.book.book_id, chapter_uid=document.chapter.uid)
             references = list(dict.fromkeys(block.src for block in parse_content(document) if isinstance(block, ImageReference)))
             return ImageResources(missing=references, warning=str(error))
 
@@ -264,6 +266,7 @@ class WereadProvider:
             if cached is None:
                 raise
             self.using_cache = True
+            warning("cache.fallback", resource="stylesheet", book_id=document.book.book_id, chapter_uid=document.chapter.uid)
             return str(cached["stylesheet"])
         if self.read_cache is not None:
             self.read_cache.save(key, {"stylesheet": stylesheet})

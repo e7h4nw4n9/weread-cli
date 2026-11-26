@@ -31,6 +31,7 @@ from weread_tui.ui.login import LoginScreen
 from weread_tui.ui.library import LibraryScreen
 from weread_tui.terminal.terminal import refresh_terminal_capabilities
 from weread_tui.storage.progress import ProgressStore
+from weread_tui.core.diagnostics import failure, info, warning
 
 
 class WereadApp(App[None]):
@@ -64,7 +65,6 @@ class WereadApp(App[None]):
 
     def _handle_exception(self, error: Exception) -> None:
         """先记录脱敏故障，再保留框架的失败退出行为。"""
-        from weread_tui.core.diagnostics import failure
         failure("ui", error)
         super()._handle_exception(error)
 
@@ -239,6 +239,7 @@ class WereadApp(App[None]):
         reader = event.reader
         if reader.closing or reader not in self.screen_stack or self.recovery_loading:
             return
+        warning("account.session_expired", book_id=reader.book.book_id)
         automatic = self.recovery is None
         graphic = reader.graphic_screen
         point = reader.recovery_point
@@ -295,9 +296,9 @@ class WereadApp(App[None]):
             recovery.reader = reader
             await self.push_screen(reader)
         except (ProviderError, ContentError) as error:
+            failure("reading.resume", error, book_id=old.book.book_id)
             self.notify(str(error), severity="error")
         except sqlite3.Error as error:
-            from weread_tui.core.diagnostics import failure
             failure("reading.resume.storage", error)
             self.notify("本地阅读记录暂不可用，请稍后重试恢复。", severity="error")
 
@@ -318,15 +319,14 @@ class WereadApp(App[None]):
         for screen in self.screen_stack:
             if isinstance(screen, ReaderScreen):
                 await screen.close_reader()
-        warning = None
+        exit_warning = None
         if self.progress is not None and self.progress.unsaved_time:
             try:
                 self.progress.flush_time_checkpoints()
             except sqlite3.Error as error:
-                from weread_tui.core.diagnostics import failure
                 failure("reading_time.exit", error)
-                warning = "本地阅读时长未保存；退出后将丢失本进程暂存的时长。"
-        self.exit(message=warning)
+                exit_warning = "本地阅读时长未保存；退出后将丢失本进程暂存的时长。"
+        self.exit(message=exit_warning)
 
     async def logout(self) -> None:
         """停止旧任务、清除授权并开始新的扫码，不执行离书补传。"""
@@ -341,7 +341,8 @@ class WereadApp(App[None]):
             await self.pop_screen()
         try:
             await asyncio.to_thread(self.account.store.clear)
-        except KeyringError:
+        except KeyringError as error:
+            failure("logout.credentials", error)
             self.notify("清除登录失败，请检查钥匙串权限后重试。", severity="error")
             self.recovery_loading = False
             self.route_account()
@@ -350,6 +351,7 @@ class WereadApp(App[None]):
         self.account.web_status = self.account.key_status = "未提供"
         self.sync_failures.clear()
         self.account_notice_version += 1
+        info("account.logout", source="ui")
         self.notify("已退出登录，阅读记录和缓存已保留。")
         self.route_account(scan_if_missing=True)
         self.call_after_refresh(self.finish_recovery_transition)

@@ -14,6 +14,40 @@ logger = logging.getLogger("weread_tui")
 logger.addHandler(logging.NullHandler())
 _warned = False
 
+LOG_LEVEL_ENV = "WEREAD_LOG_LEVEL"
+_INVALID_LEVEL_MESSAGE = "日志等级仅支持 error、warning、info、debug。"
+LOG_LEVELS: dict[str, int] = {
+    "error": logging.ERROR,
+    "warning": logging.WARNING,
+    "info": logging.INFO,
+    "debug": logging.DEBUG,
+}
+_LEVEL_NAMES: dict[int, str] = {value: name for name, value in LOG_LEVELS.items()}
+
+
+def parse_log_level(value: str) -> int:
+    """大小写不敏感解析日志等级名称 value，非法值抛 ValueError。"""
+    level = LOG_LEVELS.get(value.strip().lower())
+    if level is None:
+        raise ValueError(_INVALID_LEVEL_MESSAGE)
+    return level
+
+
+def resolve_log_level(debug: bool = False, level: str | int | None = None) -> int:
+    """解析生效日志等级：显式 level 优先，其次 debug 升级为 DEBUG，默认 WARNING。"""
+    if level is not None:
+        if isinstance(level, str):
+            return parse_log_level(level)
+        if level in _LEVEL_NAMES:
+            return level
+        raise ValueError(_INVALID_LEVEL_MESSAGE)
+    return logging.DEBUG if debug else logging.WARNING
+
+
+def current_level_name() -> str:
+    """返回当前诊断日志生效等级名称，未配置时返回默认 warning。"""
+    return _LEVEL_NAMES.get(logger.level, "warning")
+
 
 def _warn_once() -> None:
     """日志不可用时最多提醒一次，stderr 不可写也不影响业务。"""
@@ -37,8 +71,9 @@ class _SafeRotatingHandler(RotatingFileHandler):
         _warn_once()
 
 
-def configure(debug: bool = False) -> bool:
-    """debug 开启阶段诊断；目录不可写时返回失败，不影响阅读。"""
+def configure(debug: bool = False, *, level: str | int | None = None) -> bool:
+    """按 debug 与显式 level 配置日志；目录不可写时返回失败，不影响阅读。"""
+    resolved = resolve_log_level(debug=debug, level=level)
     for previous in list(logger.handlers):
         logger.removeHandler(previous)
         try:
@@ -46,7 +81,7 @@ def configure(debug: bool = False) -> bool:
         except Exception:
             pass
     logger.propagate = False
-    logger.setLevel(logging.DEBUG if debug else logging.WARNING)
+    logger.setLevel(resolved)
     try:
         directory = Path.home() / ".local/state/weread-tui"
         directory.mkdir(parents=True, exist_ok=True)
@@ -63,19 +98,42 @@ def configure(debug: bool = False) -> bool:
 
 def _record(level: int, metadata: dict[str, object]) -> None:
     """仅写入调用方构建的安全 metadata，level 决定诊断级别。"""
+    if not logger.isEnabledFor(level):
+        return
     try:
         logger.log(level, json.dumps(metadata))
     except Exception:
         _warn_once()
 
 
-def failure(stage: str, error: BaseException, *, returncode: int | None = None) -> None:
-    """记录 stage、error 类型、代码位置与 returncode，不保存异常文本。"""
+def event(level: int, stage: str, **metadata: object) -> None:
+    """按 level 记录 stage 及调用方传入的脱敏 metadata。"""
+    _record(level, {"stage": stage, **metadata})
+
+
+def debug(stage: str, **metadata: object) -> None:
+    """记录 DEBUG 级 stage 及脱敏 metadata 事件。"""
+    event(logging.DEBUG, stage, **metadata)
+
+
+def info(stage: str, **metadata: object) -> None:
+    """记录 INFO 级 stage 及脱敏 metadata 核心操作事件。"""
+    event(logging.INFO, stage, **metadata)
+
+
+def warning(stage: str, **metadata: object) -> None:
+    """记录 WARNING 级 stage 及脱敏 metadata 可恢复告警事件。"""
+    event(logging.WARNING, stage, **metadata)
+
+
+def failure(stage: str, error: BaseException, *, returncode: int | None = None, **metadata: object) -> None:
+    """记录 stage、error 类型、代码位置、returncode 及安全 metadata，不保存异常文本。"""
     try:
         frames = [{"file": Path(frame.filename).name, "function": frame.name, "line": frame.lineno}
                   for frame in extract_tb(error.__traceback__)]
         _record(logging.ERROR, {"stage": stage, "exception": type(error).__name__, "frames": frames,
-                               "returncode": returncode, "signal": -returncode if returncode and returncode < 0 else None})
+                               "returncode": returncode, "signal": -returncode if returncode and returncode < 0 else None,
+                               **metadata})
     except Exception:
         _warn_once()
 

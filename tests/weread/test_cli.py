@@ -97,3 +97,71 @@ def test_successful_startup_is_silent(monkeypatch: pytest.MonkeyPatch, capsys: p
     assert capsys.readouterr().out == ""
     check_startup(verbose=True)
     assert "环境检查通过" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("arguments", [["--help"], ["doctor", "--help"], ["logout", "--help"]])
+def test_commands_expose_log_level_help(arguments: list[str]) -> None:
+    """根命令及子命令帮助均展示 --log-level 选项。"""
+    command = Path(sys.executable).parent / "weread"
+    result = subprocess.run([str(command), *arguments], capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    assert "--log-level" in result.stdout
+
+
+@pytest.mark.parametrize("arguments", [
+    ["--log-level", "verbose"],
+    ["doctor", "--log-level", "verbose"],
+    ["--log-level", "verbose", "doctor"],
+    ["logout", "--log-level", "verbose"],
+])
+def test_invalid_log_level_exits_cleanly_without_traceback(arguments: list[str]) -> None:
+    """非法 --log-level 以中文提示非零退出，不打印 traceback。"""
+    command = Path(sys.executable).parent / "weread"
+    result = subprocess.run([str(command), *arguments], capture_output=True, text=True, timeout=10)
+    assert result.returncode != 0
+    combined = result.stdout + result.stderr
+    assert "日志等级" in combined
+    assert "Traceback" not in combined
+
+
+@pytest.mark.parametrize(("arguments", "expected_level"), [
+    (["--log-level", "info", "doctor"], "info"),
+    (["doctor", "--log-level", "debug"], "debug"),
+    (["--log-level", "error", "doctor", "--log-level", "info"], "info"),
+])
+def test_doctor_supports_parent_and_subcommand_log_level(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arguments: list[str], expected_level: str,
+) -> None:
+    """arguments 覆盖父级与子命令参数位置，验证生效等级并记录 startup.doctor。"""
+    from typer.testing import CliRunner
+    from weread_tui.cli import app
+    from weread_tui.core import diagnostics
+    from weread_tui.terminal import startup
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    report = startup.StartupReport(terminal=startup.TerminalProbe("kitty", 10, 20, "#000000", "#ffffff"))
+    monkeypatch.setattr(startup, "check_environment", lambda: report)
+
+    result = CliRunner().invoke(app, arguments)
+    assert result.exit_code == 0, result.output
+    assert diagnostics.current_level_name() == expected_level
+    content = (tmp_path / ".local/state/weread-tui/weread.log").read_text()
+    assert '"stage": "startup.doctor"' in content
+
+
+def test_logout_logs_info_when_log_level_info(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """logout 支持 --log-level 并在 info 级别记录 account.logout。"""
+    from typer.testing import CliRunner
+    from weread_tui.account.credentials import CredentialStore
+    from weread_tui.cli import app
+    from weread_tui.core import diagnostics
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    store = CredentialStore()
+    monkeypatch.setattr(CredentialStore, "system", classmethod(lambda cls: store))
+
+    result = CliRunner().invoke(app, ["logout", "--log-level", "info"])
+    assert result.exit_code == 0, result.output
+    assert diagnostics.current_level_name() == "info"
+    content = (tmp_path / ".local/state/weread-tui/weread.log").read_text()
+    assert '"stage": "account.logout"' in content

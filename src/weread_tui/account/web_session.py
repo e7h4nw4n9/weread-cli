@@ -1,7 +1,6 @@
 """当前账号的认证 Cookie 状态与单次续期协调。"""
 
 import asyncio
-import logging
 from http.cookiejar import Cookie
 from http.cookies import SimpleCookie
 from email.utils import parsedate_to_datetime
@@ -12,8 +11,7 @@ from typing import Any
 
 import httpx
 
-
-logger = logging.getLogger(__name__)
+from weread_tui.core.diagnostics import debug
 
 
 def cookie_record(cookie: Cookie) -> dict[str, Any]:
@@ -115,6 +113,6 @@ class WebSessionState:
                 changed = True
         if changed:
             self.generation += 1
-            logger.debug("网页会话 Cookie 更新 generation=%s", self.generation)
+            debug("web_session.cookie_updated", generation=self.generation)
             if self.save is not None:
                 await self.save()
