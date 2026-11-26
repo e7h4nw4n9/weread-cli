@@ -22,11 +22,15 @@ async def test_frame_reports_only_loaded_visible_real_images(monkeypatch: Any) -
         pages.session = SimpleNamespace(page_count=2, page_map=PageMap("revision", [visible, placeholder, neighbor]))  # type: ignore[assignment]
         pages.images = {0: SimpleNamespace(image="page-0.png"), 1: SimpleNamespace(image="page-1.png")}  # type: ignore[dict-item]
         messages: list[ContinuousPages.FrameChanged] = []
-        monkeypatch.setattr(pages, "post_message", messages.append)
-        pages.frame(0, False)
-        assert messages[-1].readable_images == [visible]
-        pages.images[0].image = None
-        pages.frame(0, False)
-        assert not messages[-1].readable_images
-        assert not messages[-1].lines
-        pages.images.clear()
+        # 只在断言期间截获帧，退出前恢复框架消息入口，保证卸载能完成。
+        with monkeypatch.context() as capture:
+            capture.setattr(pages, "post_message", messages.append)
+            try:
+                pages.frame(0, False)
+                assert messages[-1].readable_images == [visible]
+                pages.images[0].image = None
+                pages.frame(0, False)
+                assert not messages[-1].readable_images
+                assert not messages[-1].lines
+            finally:
+                pages.images.clear()

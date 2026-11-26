@@ -85,7 +85,11 @@ async def test_page_request_cannot_cross_before_boundary_frame_is_displayed(
         for _ in range(screen.session.page_count + 3):
             screen.action_next_page()
         assert app.screen is screen and not screen.chapter_requested
-        await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+        async def boundary_is_visible() -> None:
+            """等待实际目标帧，不等待已被连续输入取消的旧视口任务。"""
+            while screen.current_page != screen.session.page_count - 1 or screen.pages.displayed_row != screen.pages.target_row:
+                await pilot.pause(0.02)
+        await asyncio.wait_for(boundary_is_visible(), 15)
         await pilot.pause()
         assert screen.current_page == screen.session.page_count - 1
         await pilot.press("l")
