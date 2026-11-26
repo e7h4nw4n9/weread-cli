@@ -25,3 +25,15 @@ def test_svg_image_reference_is_not_silently_dropped() -> None:
     document = ChapterDocument(Book("reader", "book", "书"), Chapter("chapter", "章"),
         '<svg><image xlink:href="Images/picture"/></svg>', "epub")
     assert parse_content(document) == [ImageReference("Images/picture")]
+
+
+def test_qqreader_footnote_img_is_not_treated_as_content_image() -> None:
+    """微信读书脚注标记不作为正文插图收集，也不打断同行前后正文。"""
+    document = ChapterDocument(
+        Book("reader", "book", "书"),
+        Chapter("chapter", "章"),
+        '<p>前文<img alt="注释内容" class="qqreader-footnote" src="../Images/note.png"/>后文</p>'
+        '<img src="https://res.weread.qq.com/real.png" alt="配图"/>',
+        "epub",
+    )
+    assert parse_content(document) == ["前文后文", ImageReference("https://res.weread.qq.com/real.png", "配图")]

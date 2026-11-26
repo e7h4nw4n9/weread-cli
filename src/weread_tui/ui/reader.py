@@ -158,7 +158,7 @@ class ReaderScreen(Screen[None]):
             self.app.push_screen(self.graphic_screen, partial(self.graphics_closed, screen=self.graphic_screen))
         except (ContentError, ProviderError, PositionError) as error:
             if version == self.load_version and not self.closing:
-                failure("chapter.load", error)
+                failure("chapter.load", error, book_id=self.book.book_id, chapter_uid=self.chapter.uid)
                 if isinstance(error, WebSessionExpired):
                     self.session_expired()
                 report(self, "chapter", version, str(error), finished=True, level="error")

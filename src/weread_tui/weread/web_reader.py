@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 
+from weread_tui.core.diagnostics import warning
 from weread_tui.weread.constants import WEB_ORIGIN
 from weread_tui.weread.chapter_protocol import ContentError
 from weread_tui.weread.chapter_protocol import decode_content
@@ -55,7 +56,11 @@ def reader_state(html: str, book_id: str, chapter_uid: str) -> dict[str, Any]:
     try:
         state, _ = json.JSONDecoder().raw_decode(html[marker.end():].lstrip())
         reader: dict[str, Any] = state["reader"]
-        if str(reader["bookInfo"]["bookId"]) != book_id or str(reader["currentChapter"]["chapterUid"]) != chapter_uid:
+        returned_book_id = str(reader["bookInfo"]["bookId"])
+        returned_chapter_uid = str(reader["currentChapter"]["chapterUid"])
+        if returned_book_id != book_id or returned_chapter_uid != chapter_uid:
+            warning("chapter.state_mismatch", book_id=book_id, book_matched=returned_book_id == book_id,
+                    requested_chapter_uid=chapter_uid, returned_chapter_uid=returned_chapter_uid)
             raise ContentError("网页返回了其他书籍或章节，未显示错误位置的内容。")
         if not isinstance(reader["psvts"], str) or not reader["psvts"]:
             raise ContentError("当前章节的网页状态不可用，请确认网页端可正常阅读。")

@@ -2,6 +2,7 @@
 
 import json
 from hashlib import md5
+from pathlib import Path
 
 import httpx
 import pytest
@@ -83,3 +84,41 @@ async def test_unknown_service_error_does_not_expire_web_session() -> None:
         with pytest.raises(ContentError) as error:
             await fetch_chapter(client, "1", "2")
     assert not isinstance(error.value, WebSessionExpired)
+
+
+@pytest.mark.parametrize(("state", "expect_book_matched", "expect_returned_uid"), [
+    (
+        {"reader": {"psvts": "state", "bookInfo": {"bookId": "1"},
+                    "currentChapter": {"chapterUid": 3}}},
+        True,
+        "3",
+    ),
+    (
+        {"reader": {"psvts": "state", "bookInfo": {"bookId": "999"},
+                    "currentChapter": {"chapterUid": 2}}},
+        False,
+        "2",
+    ),
+])
+async def test_chapter_or_book_mismatch_fails_and_logs_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: dict[str, object],
+    expect_book_matched: bool, expect_returned_uid: str,
+) -> None:
+    """tmp_path/monkeypatch 隔离日志；state 模拟错书或错章，校验 expect_book_matched/expect_returned_uid 诊断。"""
+    from weread_tui.core import diagnostics
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    assert diagnostics.configure(level="warning")
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>")
+    )
+    async with httpx.AsyncClient(base_url="https://weread.qq.com", transport=transport) as client:
+        with pytest.raises(ContentError, match="其他书籍或章节"):
+            await fetch_chapter(client, "1", "2")
+
+    content = (tmp_path / ".local/state/weread-tui/weread.log").read_text()
+    entries = [(line.split(" ", 3)[2], json.loads(line.split(" ", 3)[3])) for line in content.splitlines() if line.strip()]
+    assert any(level == "WARNING" and record["stage"] == "chapter.state_mismatch"
+               and record["book_id"] == "1" and record["book_matched"] is expect_book_matched
+               and record["requested_chapter_uid"] == "2" and record["returned_chapter_uid"] == expect_returned_uid
+               for level, record in entries)

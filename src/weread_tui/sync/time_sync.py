@@ -41,8 +41,13 @@ async def settle_online(sync: PositionSync, interval_id: str, current: Callable[
         sync.authentication_expired = True
         sync.notice_level = "error"
         sync.status = "时长上传失败：登录已失效；本地记录保留"
-    except (TimeoutError, httpx.HTTPError, ProviderError, ContentError, PositionError, ValueError) as error:
-        failure("sync.reading_time", error)
+    except (TimeoutError, httpx.RequestError, ProviderError) as error:
+        warning("sync.reading_time.deferred", book_id=book.book_id, exception=type(error).__name__)
+        sync.notice_level = "warning"
+        sync.status = "时长上传失败：本地记录保留"
+    except (httpx.HTTPStatusError, ContentError, PositionError, ValueError) as error:
+        failure("sync.reading_time", error, book_id=book.book_id,
+                status_code=error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None)
         sync.notice_level = "warning"
         sync.status = "时长上传失败：本地记录保留"
     finally:

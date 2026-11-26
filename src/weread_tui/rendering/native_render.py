@@ -8,6 +8,7 @@ from PIL import Image
 from weasyprint import CSS, HTML  # type: ignore[import-untyped]
 from weasyprint.urls import URLFetcher, URLFetcherResponse  # type: ignore[import-untyped]
 
+from weread_tui.reading.document import is_footnote_marker
 from weread_tui.rendering.layout_positions import page_spans
 
 BASE_URL = "https://weread.invalid/"
@@ -53,6 +54,7 @@ def paginate(job: dict[str, Any]) -> tuple[int, list[dict[str, Any]]]:
             line-height: {line_height} !important; }}
     html, body, *, *::before, *::after {{ color: {foreground} !important; background: transparent !important; }}
     img {{ max-width: 100%; max-height: {height - 48}px; height: auto; }}
+    .weread-footnote-marker {{ font-size: 0.7em !important; vertical-align: super; line-height: 1 !important; }}
     pre {{ white-space: pre-wrap; overflow-wrap: anywhere; }}
     """
     if job.get("runs") is not None:
@@ -64,9 +66,18 @@ def paginate(job: dict[str, Any]) -> tuple[int, list[dict[str, Any]]]:
         """
         css += f"weread-text {{ font-size: {font_size}px !important; line-height: {line_height} !important; }}"
     html = HTML(string=job["source"], base_url=BASE_URL, url_fetcher=fetcher)
-    # 只改变排版输入，不改原文、对象身份或源偏移；加载成功时 alt 不参与显示。
-    for element in html.etree_element.iter("img"):
-        element.set("alt", "图片未加载")
+    # 只改变排版输入，不改原文、对象身份或源偏移；脚注标记原地改为紧凑角标，普通缺图保留固定占位。
+    for element in list(html.etree_element.iter("img")):
+        if is_footnote_marker(element.attrib):
+            run_id = element.get("data-weread-run")
+            element.tag = "span"
+            element.attrib.clear()
+            element.set("class", "weread-footnote-marker")
+            if run_id is not None:
+                element.set("data-weread-run", run_id)
+            element.text = "[注]"
+        else:
+            element.set("alt", "图片未加载")
     document = html.render(
         stylesheets=[CSS(string=job["stylesheet"], base_url=BASE_URL, url_fetcher=fetcher), CSS(string=css)],
         presentational_hints=True,

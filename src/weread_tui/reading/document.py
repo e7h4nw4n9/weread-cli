@@ -1,9 +1,15 @@
 """把原始章节转换为按出现顺序排列的文字与图片引用。"""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from html.parser import HTMLParser
 
 from weread_tui.core.models import ChapterDocument
+
+
+def is_footnote_marker(attributes: Mapping[str, str | None]) -> bool:
+    """判断 attributes 是否属于微信读书内联脚注标记，不作为正文插图下载。"""
+    return "qqreader-footnote" in (attributes.get("class") or "").split()
 
 
 @dataclass(frozen=True)
@@ -40,8 +46,10 @@ class DocumentParser(HTMLParser):
         if tag in ("p", "div", "h1", "h2", "h3", "li", "blockquote", "br"):
             self.text.append("\n")
         elif tag in ("img", "image"):
-            self.flush_text()
             attributes = dict(attrs)
+            if is_footnote_marker(attributes):
+                return
+            self.flush_text()
             reference = attributes.get("src") or attributes.get("href") or attributes.get("xlink:href") or ""
             self.blocks.append(ImageReference(reference, attributes.get("alt") or "插图"))
 

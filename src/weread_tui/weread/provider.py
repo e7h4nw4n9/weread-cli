@@ -30,6 +30,13 @@ from weread_tui.storage.read_cache import ReadCache
 
 
 ReadValue = TypeVar("ReadValue")
+COVER_TITLES = frozenset({"封面", "cover"})
+
+
+def _filter_visible_chapters(chapters: list[Chapter]) -> list[Chapter]:
+    """移除 chapters 中标题为“封面”或“Cover”的封面条目，所有书籍不再展示封面。"""
+    return [chapter for chapter in chapters if chapter.title.strip().casefold() not in COVER_TITLES]
+
 
 def reading_timestamp(value: object) -> float:
     """value 只接受有效的实际阅读 Unix 时间；缺失或异常时不猜测替代时间。"""
@@ -190,9 +197,11 @@ class WereadProvider:
                 raise
             self.using_cache = True
             warning("cache.fallback", resource="chapters", book_id=book.book_id)
-            return [Chapter(**chapter) for chapter in cached["chapters"]]
-        chapters = [Chapter(str(chapter["chapterUid"]), str(chapter["title"]), int(chapter.get("level", 1)))
-                    for chapter in data.get("chapters", [])]
+            return _filter_visible_chapters([Chapter(**chapter) for chapter in cached["chapters"]])
+        chapters = _filter_visible_chapters([
+            Chapter(str(chapter["chapterUid"]), str(chapter["title"]), int(chapter.get("level", 1)))
+            for chapter in data.get("chapters", [])
+        ])
         if self.read_cache is not None:
             self.read_cache.save(("chapters", book.book_id), {"chapters": [asdict(chapter) for chapter in chapters]})
         return chapters

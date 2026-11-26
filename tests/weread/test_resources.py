@@ -282,3 +282,51 @@ async def test_image_fetch_failure_and_provider_fallbacks_are_logged(
         ("WARNING", "account.validate"),
         ("INFO", "account.restore"),
     } <= level_stages
+
+
+async def test_footnote_only_chapter_skips_network_and_reports_no_missing_images(tmp_path: Path) -> None:
+    """tmp_path 隔离缓存；仅含 qqreader-footnote 的章节不发起网络请求且不产生缺图警告。"""
+    def deny_network(request: httpx.Request) -> httpx.Response:
+        """request 到达网络边界即直接失败。"""
+        raise AssertionError("footnote marker should not trigger network request")
+
+    transport = httpx.MockTransport(deny_network)
+    document = ChapterDocument(
+        Book("reader", "b1", "书"),
+        Chapter("2", "章"),
+        '<p>正文<img alt="详细注释" class="qqreader-footnote" src="../Images/note.png"/>续文</p>',
+        "epub",
+    )
+    async with create_web_client(Credentials(vid="reader", skey="secret"), transport) as client:
+        resources = await load_images(client, document, tmp_path, transport)
+    assert resources.missing == []
+    assert resources.warning == ""
+
+
+async def test_mixed_chapter_downloads_only_real_images_and_ignores_footnotes(tmp_path: Path) -> None:
+    """tmp_path 隔离缓存；同时含真实插图与脚注标记时只下载真实插图且无缺图告警。"""
+    picture = io.BytesIO()
+    Image.new("RGB", (8, 8), "green").save(picture, format="PNG")
+    requested_paths: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """响应 request 的资源目录与真实插图，确认不请求 note.png。"""
+        requested_paths.append(request.url.path)
+        if request.url.path == "/web/book/chapterInfos":
+            return httpx.Response(200, json=[{"bookId": "b1", "updated": []}])
+        return httpx.Response(200, content=picture.getvalue())
+
+    transport = httpx.MockTransport(respond)
+    real_url = "https://res.weread.qq.com/real-figure.png"
+    document = ChapterDocument(
+        Book("reader", "b1", "书"),
+        Chapter("2", "章"),
+        f'<p>正文<img alt="脚注" class="qqreader-footnote" src="../Images/note.png"/></p><img src="{real_url}"/>',
+        "epub",
+    )
+    async with create_web_client(Credentials(vid="reader", skey="secret"), transport) as client:
+        resources = await load_images(client, document, tmp_path, transport)
+    assert requested_paths == ["/web/book/chapterInfos", "/real-figure.png"]
+    assert list(resources.paths) == [real_url]
+    assert resources.missing == []
+    assert resources.warning == ""

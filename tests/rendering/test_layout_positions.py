@@ -184,3 +184,34 @@ async def test_nonempty_source_producing_zero_spans_fails_explicitly(tmp_path: P
             await session.paginate(prepared, stylesheet="body { display: none; }", images={}, width=320, height=400)
     finally:
         await session.close()
+
+
+async def test_qqreader_footnote_renders_compact_marker_and_preserves_anchors(tmp_path: Path) -> None:
+    """qqreader-footnote 排为紧凑 [注] 角标而非“图片未加载”，且不改变前后正文锚点与有效图片统计。"""
+    source = '<p>前句正文<img alt="这是一段很长的脚注内容" class="qqreader-footnote" src="../Images/note.png"/>后句正文</p>'
+    prepared = prepare_document(source)
+    before_anchor = prepared.anchor_from_source(source.index("前句正文"))
+    after_anchor = prepared.anchor_from_source(source.index("后句正文"))
+    session = RenderSession(tmp_path)
+    try:
+        count = await session.paginate(prepared, stylesheet="", images={}, width=320, height=400)
+        assert count == 1
+        assert session.page_map is not None
+        assert session.page_map.locate(before_anchor) == 0
+        assert session.page_map.locate(after_anchor) == 0
+        assert prepared.source_offset(before_anchor) == source.index("前句正文")
+        assert prepared.source_offset(after_anchor) == source.index("后句正文")
+        assert not session.page_map.readable_images(0, 0, 400)
+        with pdfium.PdfDocument(session.directory / "chapter.pdf") as document:
+            page = document[0]
+            text = page.get_textpage()
+            try:
+                rendered = text.get_text_range()
+                assert "[注]" in rendered
+                assert "图片未加载" not in rendered
+                assert "这是一段很长的脚注内容" not in rendered
+            finally:
+                text.close()
+                page.close()
+    finally:
+        await session.close()
