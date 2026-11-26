@@ -4,7 +4,7 @@
 
 **阻塞于：**无（可立即开始）
 
-**状态：** implemented-pending-validation
+**状态：** implemented-awaiting-local-acceptance
 
 - [ ] 修复 visibility:hidden、opacity:0 等情况下替代文字进入普通正文匹配分支的失败。
 - [ ] 缺图显示简短“图片未加载”占位，保留图片身份，不让长替代文字撑成多页。
@@ -22,3 +22,9 @@
 - 最终布局以成功 ReplacedBox 标记真实图片，缺图 TextBox 标记占位；隐藏图片不进入正文匹配分支。
 - `PageSpan.image_kind` 与 `PageMap.readable_images` 区分真实图片和占位；`ContinuousPages.FrameChanged.readable_images` 仅发布已加载实际视口内的真实图片。
 - 已补充真实排版、隐藏与长 alt、后续正文及重排、实际帧资格回归；按分工未运行测试、类型检查或构建，交由 dev 统一验证。本机验收待完成，暂不勾选完成项。
+
+## dev 最新验证
+
+独立实现提交：`d5fcb26`（后续集成修正另有提交）。统一回归357项、mypy125文件、离线构建通过；详见[验证与审查](../verification.md)。
+
+本机/真实账号验收仍待执行，清单不提前勾选。原实现交接中的“未运行”仅指子分支阶段，最新状态以本节为准。验收步骤见[本机验收](../acceptance.md)。

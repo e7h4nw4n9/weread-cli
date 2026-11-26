@@ -4,7 +4,7 @@
 
 **阻塞于：**03：缺图占位与图片映射修复
 
-**状态：** implemented-pending-validation
+**状态：** implemented-awaiting-local-acceptance
 
 - [ ] 使用单调时钟，仅实际可读、获焦且未空闲时计时；加载、重排、失焦、离书暂停。
 - [ ] 文字空闲阈值 max(60, ceil(可见非空白字符数 / 300 × 60)) 秒，真实纯图片页120秒，缺图占位不具备资格。
@@ -24,3 +24,9 @@
 账本 `reading_time.checkpoint(database, session_id, interval)` 不自行提交，供06在同一 SQLite 事务中保存位置与时长意图。Reader 的 `flush_reading_time()` 和 `close_time_interval()` 分别用于当前检查点及轮换结算区间；默认将旧区间本地保留，在线上传显式使用 `close_time_interval(local_only=False)`。后续秒数不会加入已关闭区间。
 
 按主代理要求，此工作树未执行测试、类型检查或构建，由 dev 统一验证；新增可控单调时间和临时数据库测试。Ghostty 焦点及真实界面尚待本机验收，清单保持未勾选。
+
+## dev 最新验证
+
+独立实现提交：`dbb1acf`（后续集成修正另有提交）。统一回归357项、mypy125文件、离线构建通过；详见[验证与审查](../verification.md)。
+
+本机/真实账号验收仍待执行，清单不提前勾选。原实现交接中的“未运行”仅指子分支阶段，最新状态以本节为准。验收步骤见[本机验收](../acceptance.md)。
