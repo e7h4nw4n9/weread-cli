@@ -41,7 +41,8 @@ class LoadingState(Vertical):
         """更新提示 message 并显示当前加载态。"""
         self._message = message
         if self.is_mounted:
-            self.query_one(".loading-label", Static).update(message)
+            for label in self.query(".loading-label").results(Static):
+                label.update(message)
         self.display = True
 
     def hide(self) -> None:

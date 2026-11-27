@@ -256,6 +256,7 @@ async def test_online_time_rotates_current_interval_and_reports_unknown(tmp_path
         await open_page(app, pilot)
         await pilot.press("l")
         reader = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
+        reader.reading_clock.advance()
         reader.reading_clock.total = 60.9
         old = reader.time_interval
         reader.tick_reading_time()
