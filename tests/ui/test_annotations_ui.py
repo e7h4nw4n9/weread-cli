@@ -103,6 +103,10 @@ async def test_c_key_hint_mode_escape_cancels_and_opens_scrollable_popup_modal(t
         assert screen.hint_active is True
         assert list(screen.hint_targets) == ["1", "2"]
         assert screen.pages.hint_overlay.active
+        page_widget = screen.pages.images[0]
+        hint_widget = screen.pages.hint_overlay.slots[0]
+        top_widget, _ = screen.get_widget_at(page_widget.region.x + 2, page_widget.region.y + 2)
+        assert top_widget is hint_widget
         status_text = str(screen.query_one("#graphics-status", Static).render())
         assert "选取注释" in status_text
 

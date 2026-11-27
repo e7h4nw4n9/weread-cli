@@ -58,7 +58,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
     GraphicsScreen #graphics-error { height: auto; }
     GraphicsScreen #graphics-body {
         width: 100%; height: 1fr;
-        layers: page loading;
+        /* Textual 的 Widget.layers 取最外层声明，需包含 #page-canvas 内部层且保持 loading 置顶。 */
+        layers: page pages cursor hints loading;
     }
     GraphicsScreen #graphics-page {
         layer: page; width: 100%; height: 100%;

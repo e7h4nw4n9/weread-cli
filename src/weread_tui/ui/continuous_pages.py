@@ -127,7 +127,8 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
             elif path.is_file() and self.images[index].image != path:
                 self.images[index].image = path
         if mounted:
-            await canvas.mount(*mounted)
+            # 书页始终挂载在光标与角标覆盖层之前，确保图层顺序与 DOM 顺序一致。
+            await canvas.mount(*mounted, before=self.cursor.widget)
         return resident
 
     def _viewport_slices(self, row: int) -> list[tuple[int, float, float]]:
