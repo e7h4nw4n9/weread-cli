@@ -122,13 +122,14 @@ async def test_progress_is_committed_before_neighbour_render_finishes(
     path = tmp_path / "progress.sqlite3"
     store = ProgressStore(path)
     async with graphic_view(tmp_path, sample_document(), store) as (app, pilot, screen):
+        await screen.render_worker.close()
         spawn = asyncio.create_subprocess_exec
         started = asyncio.Event()
         children: list[asyncio.subprocess.Process] = []
 
         async def slow_neighbour(*command: str, **options: Any) -> asyncio.subprocess.Process:
             """command/options 来自邻页任务，只替换系统进程以暂停预加载。"""
-            child = await spawn(sys.executable, "-c", "import sys,time; sys.stdin.read(); time.sleep(60)", **options)
+            child = await spawn(sys.executable, "-c", "import sys,time; sys.stdin.readline(); time.sleep(60)", **options)
             children.append(child)
             started.set()
             return child

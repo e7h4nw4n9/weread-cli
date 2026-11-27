@@ -168,12 +168,13 @@ async def test_font_and_spacing_keep_current_character(tmp_path: Path, monkeypat
         assert screen.rendered_settings == (1.3, 1.6)
         previous = screen.session
         previous_page = screen.current_page
+        await screen.render_worker.close()
         spawn = asyncio.create_subprocess_exec
 
         async def failed_render(*command: str, **options: Any) -> asyncio.subprocess.Process:
             """command 是外部渲染调用；options 保留进程管道与回收行为。"""
             return await spawn(sys.executable, "-c",
-                               'import sys; sys.stdin.read(); print(\'{"error":"测试排版失败"}\')', **options)
+                               'import sys; sys.stdin.readline(); print(\'{"error":"测试排版失败"}\', flush=True)', **options)
 
         monkeypatch.setattr(asyncio, "create_subprocess_exec", failed_render)
         await pilot.press("plus")

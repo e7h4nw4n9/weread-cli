@@ -78,7 +78,7 @@ async def test_book_annotations_render_with_mapped_fonts_relative_sizes_and_term
         assert small_cell.width < body_cell.width
         assert prepared.source_offset(small_cell.anchor) == source.index("章")
 
-        char_fonts = _pdf_char_fonts(session.directory / "chapter.pdf")
+        char_fonts = _pdf_char_fonts(await session.export_pdf())
         assert "Songti" not in char_fonts["兄"] and "Kaiti" not in char_fonts["兄"], char_fonts
         assert "Verdana" in char_fonts["A"] and "Verdana" in char_fonts["1"], char_fonts
         assert "Kaiti" in char_fonts["賢"], char_fonts
@@ -134,7 +134,7 @@ async def test_inline_styles_follow_font_zoom_and_user_line_height(tmp_path: Pat
         assert len(tight_lines) >= 2 and len(loose_lines) >= 2
         assert (loose_lines[1].top - loose_lines[0].top) > (tight_lines[1].top - tight_lines[0].top) * 1.5
 
-        char_fonts = _pdf_char_fonts(session_tight.directory / "chapter.pdf")
+        char_fonts = _pdf_char_fonts(await session_tight.export_pdf())
         assert "Fangsong" in char_fonts["仿"] or "FANGSO" in char_fonts["仿"].upper(), char_fonts
         assert "Verdana" in char_fonts["D"] and "Verdana" in char_fonts["4"], char_fonts
     finally:

@@ -127,10 +127,11 @@ async def test_failed_far_page_returns_to_last_displayed_content(
     app, pilot, screen, store = continuous_view
     before = screen.pages.scroll_offset.y
     saved = store.load("reader", "1")
+    await screen.render_worker.close()
     spawn = asyncio.create_subprocess_exec
     async def fail(*command: str, **options: Any) -> asyncio.subprocess.Process:
         """仅替换真实进程边界，保留管道与进程回收。"""
-        return await spawn(sys.executable, "-c", "import sys; sys.stdin.read(); raise SystemExit(1)", **options)
+        return await spawn(sys.executable, "-c", "import sys; sys.stdin.readline(); raise SystemExit(1)", **options)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fail)
     for _ in range(5):
         app.simulate_key("l")

@@ -50,7 +50,7 @@ async def test_visible_lines_match_final_layout_and_count_only_nonblank_characte
         assert [prepared.source_offset(line.anchor) for line in lines] == [source.index("甲"), source.index("丁")]
         assert 0 < lines[0].top < lines[0].bottom <= lines[1].top < lines[1].bottom < 400
         assert mapping.visible_lines(0, lines[1].top, lines[1].bottom) == [lines[1]]
-        with pdfium.PdfDocument(session.directory / "chapter.pdf") as pdf:
+        with pdfium.PdfDocument(await session.export_pdf()) as pdf:
             page = pdf[0]
             text = page.get_textpage()
             try:
@@ -119,7 +119,7 @@ async def test_native_cursor_rectangles_contain_the_actual_pdf_characters(tmp_pa
     try:
         await session.paginate(prepare_document('<p>甲乙</p>'), stylesheet="", images={}, width=320, height=400)
         assert session.page_map is not None
-        with pdfium.PdfDocument(session.directory / "chapter.pdf") as pdf:
+        with pdfium.PdfDocument(await session.export_pdf()) as pdf:
             page = pdf[0]
             text = page.get_textpage()
             try:

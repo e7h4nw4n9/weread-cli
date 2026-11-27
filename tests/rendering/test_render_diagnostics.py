@@ -22,14 +22,38 @@ async def test_render_fault_classification(
     """output/code 模拟进程结果，stage 是期望的安全诊断分类。"""
     stages: list[str] = []
 
-    class Process:
-        """只模拟已退出进程的通信和回收。"""
+    class FakeStdin:
+        """只模拟长驻子进程的逐行输入管道。"""
 
+        def __init__(self) -> None:
+            self._closed = False
+
+        def is_closing(self) -> bool:
+            """返回输入管道是否已关闭。"""
+            return self._closed
+
+        def write(self, data: bytes) -> None:
+            """接收任务数据 data，不做真实进程 I/O。"""
+
+        async def drain(self) -> None:
+            """模拟输入刷新完成。"""
+
+        def close(self) -> None:
+            """标记输入管道关闭。"""
+            self._closed = True
+
+    class Process:
+        """只模拟已退出长驻进程的逐行通信和回收。"""
+
+        pid = 10001
         returncode = code
 
-        async def communicate(self, data: bytes) -> tuple[bytes, bytes]:
-            """data 是任务输入，返回固定结果与不得保存的 stderr。"""
-            return output, b"Cookie secret"
+        def __init__(self) -> None:
+            self.stdin = FakeStdin()
+            self.stdout = asyncio.StreamReader()
+            if output:
+                self.stdout.feed_data(output)
+            self.stdout.feed_eof()
 
         async def wait(self) -> int:
             """返回已退出进程状态。"""
@@ -75,16 +99,36 @@ async def test_normal_cancellation_is_not_a_fault(tmp_path: Path, monkeypatch: p
     stages: list[str] = []
     started = asyncio.Event()
 
-    class Process:
-        """模拟等待通信的进程，保留取消后的回收状态。"""
+    class FakeStdin:
+        """模拟长驻子进程写入后即标记任务开始。"""
 
+        def __init__(self) -> None:
+            self._closed = False
+
+        def is_closing(self) -> bool:
+            """返回输入管道是否已关闭。"""
+            return self._closed
+
+        def write(self, data: bytes) -> None:
+            """接收任务数据 data。"""
+
+        async def drain(self) -> None:
+            """通知测试任务已发出，等待被取消。"""
+            started.set()
+
+        def close(self) -> None:
+            """标记输入管道关闭。"""
+            self._closed = True
+
+    class Process:
+        """模拟等待响应的长驻进程，保留取消后的回收状态。"""
+
+        pid = 10002
         returncode: int | None = None
 
-        async def communicate(self, data: bytes) -> tuple[bytes, bytes]:
-            """data 是任务输入，持续等待取消。"""
-            started.set()
-            await asyncio.Event().wait()
-            return b"", b""
+        def __init__(self) -> None:
+            self.stdin = FakeStdin()
+            self.stdout = asyncio.StreamReader()
 
         def kill(self) -> None:
             """记录进程已结束。"""
