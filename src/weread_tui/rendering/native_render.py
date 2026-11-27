@@ -10,6 +10,8 @@ from weasyprint.urls import URLFetcher, URLFetcherResponse  # type: ignore[impor
 
 from weread_tui.core.diagnostics import debug
 from weread_tui.reading.document import is_footnote_marker
+from weread_tui.rendering.book_style import normalize_inline_style
+from weread_tui.rendering.book_style import normalize_stylesheet
 from weread_tui.rendering.layout_positions import page_annotations, page_spans
 
 BASE_URL = "https://weread.invalid/"
@@ -130,6 +132,25 @@ def _prepare_annotations(root: Any) -> tuple[dict[str, dict[str, str]], dict[str
     return candidates, stats
 
 
+def _normalize_document_styles(element: Any) -> None:
+    """递归规范化排版输入节点 element 内的 <style> 与内联 style，跳过 SVG 子树且不改动原文。"""
+    # XML 注释等非元素节点的 tag 不是字符串；XHTML 节点可能携带 {namespace} 前缀。
+    tag = element.tag.rsplit("}", 1)[-1].lower() if isinstance(element.tag, str) else ""
+    if tag == "svg":
+        return
+    if tag == "style" and element.text:
+        element.text = normalize_stylesheet(element.text)
+    raw_style = element.get("style")
+    if raw_style is not None:
+        normalized = normalize_inline_style(raw_style)
+        if normalized:
+            element.set("style", normalized)
+        else:
+            element.attrib.pop("style", None)
+    for child in element:
+        _normalize_document_styles(child)
+
+
 def paginate(job: dict[str, Any]) -> tuple[int, list[dict[str, Any]], list[dict[str, Any]], list[int]]:
     """按 job 中的源文档、缓存资源和像素视口生成分页 PDF、字符区间、可交互注释与跨章链接页码。"""
     width, height = int(job["width"]), int(job["height"])
@@ -142,7 +163,7 @@ def paginate(job: dict[str, Any]) -> tuple[int, list[dict[str, Any]], list[dict[
     css = f"""
     @page {{ size: {width}px {height}px !important; margin: 24px 32px !important;
              background: transparent !important; }}
-    body {{ font-family: 'Songti SC', serif !important; font-size: {font_size}px !important;
+    html, body {{ font-family: 'Songti SC', serif !important; font-size: {font_size}px !important;
             line-height: {line_height} !important; }}
     html, body, *, *::before, *::after {{ color: {foreground} !important; background: transparent !important; }}
     img {{ max-width: 100%; max-height: {height - 48}px; height: auto; }}
@@ -157,12 +178,13 @@ def paginate(job: dict[str, Any]) -> tuple[int, list[dict[str, Any]], list[dict[
             hyphens: none !important; text-transform: none !important;
         }
         """
-        css += f"weread-text {{ font-size: {font_size}px !important; line-height: {line_height} !important; }}"
     html = HTML(string=job["source"], base_url=BASE_URL, url_fetcher=fetcher)
     # 只改变排版输入，不改原文、对象身份或源偏移；脚注标记原地改为紧凑角标，普通缺图保留固定占位。
     candidates, stats = _prepare_annotations(html.etree_element)
+    _normalize_document_styles(html.etree_element)
+    book_stylesheet = normalize_stylesheet(job["stylesheet"])
     document = html.render(
-        stylesheets=[CSS(string=job["stylesheet"], base_url=BASE_URL, url_fetcher=fetcher), CSS(string=css)],
+        stylesheets=[CSS(string=book_stylesheet, base_url=BASE_URL, url_fetcher=fetcher), CSS(string=css)],
         presentational_hints=True,
     )
     path = Path(job["directory"]) / "chapter.pdf"

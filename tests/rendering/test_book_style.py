@@ -1,0 +1,105 @@
+"""原书 CSS 字体与字号规范化单元测试。"""
+
+import pytest
+
+from weread_tui.rendering.book_style import normalize_inline_style
+from weread_tui.rendering.book_style import normalize_stylesheet
+
+
+@pytest.mark.parametrize(
+    ("raw_family", "expected_family"),
+    [
+        ('"汉仪旗黑50S", "HYQiHei-50s"', '"汉仪旗黑50S", "HYQiHei-50s"'),
+        (
+            '"汉仪楷体", "ETrump KaiTi", "方正仿宋", "FZFSJW--GB1-0"',
+            "'Verdana', 'Kaiti SC', 'STKaiti', 'STFangsong', 'Songti SC', serif",
+        ),
+        ('"TimesNewRoman", "kaiti", "DK-KAITI"', "'Verdana', 'Kaiti SC', 'STKaiti', 'Songti SC', serif"),
+        ('"TimesNewRoman", "fangsong", "DK-FANGSONG"', "'Verdana', 'STFangsong', 'Songti SC', serif"),
+        ('"DK-XIHEITI", "方正兰亭刊黑_GBK"', '"DK-XIHEITI", "方正兰亭刊黑_GBK"'),
+        ('"kt"', "'Verdana', 'Kaiti SC', 'STKaiti', 'Songti SC', serif"),
+        ('"fs"', "'Verdana', 'STFangsong', 'Songti SC', serif"),
+        ('"FZ-BYFANGKAN"', '"FZ-BYFANGKAN"'),
+        ('"Menlo", monospace', "'Menlo', 'Songti SC', monospace"),
+    ],
+)
+def test_normalize_stylesheet_maps_book_font_families(raw_family: str, expected_family: str) -> None:
+    """原书仅楷体/仿宋/等宽字体被映射（楷体/仿宋前置 Verdana），其余字体声明原样保留并移除 !important。"""
+    css = f".sample {{ font-family: {raw_family} !important; font-weight: bold; }}"
+    normalized = normalize_stylesheet(css)
+    assert f"font-family: {expected_family}" in normalized
+    assert "!important" not in normalized
+    assert "font-weight: bold" in normalized
+
+
+@pytest.mark.parametrize(
+    ("raw_size", "expected_size"),
+    [
+        ("0.8em", "0.8em"),
+        ("0.8em !important", "0.8em"),
+        ("1.5em", "1.5em"),
+        ("1.2rem", "1.2rem"),
+        ("80%", "0.8em"),
+        ("16px", "1em"),
+        ("20px", "1.25em"),
+        ("12pt", "1em"),
+        ("smaller", "0.85em"),
+        ("larger", "1.2em"),
+        ("0.3em", "0.75em"),
+        ("8px", "0.75em"),
+        ("3em", "1.8em"),
+        ("48px", "1.8em"),
+        ("inherit", "inherit"),
+    ],
+)
+def test_normalize_stylesheet_normalizes_and_clamps_font_sizes(raw_size: str, expected_size: str) -> None:
+    """原书相对与绝对字号应归一为受钳制相对字号，并移除 !important。"""
+    normalized = normalize_stylesheet(f".note {{ font-size: {raw_size}; }}")
+    assert f"font-size: {expected_size}" in normalized
+    assert "!important" not in normalized
+
+
+def test_normalize_stylesheet_strips_line_height_and_invalid_font_size() -> None:
+    """原书 line-height 与无法解析的 font-size 应被移除，@media 嵌套与隐藏规则保持不变。"""
+    css = """
+    @media screen {
+        .note { font-size: calc(1em + 2px); line-height: 1.2em; text-indent: 2em; }
+    }
+    .wr-simplified { display: none !important; }
+    """
+    normalized = normalize_stylesheet(css)
+    assert "line-height" not in normalized
+    assert "font-size" not in normalized
+    assert "text-indent: 2em" in normalized
+    assert "@media screen" in normalized
+    assert "display: none !important" in normalized
+
+
+def test_normalize_inline_style_and_font_shorthand() -> None:
+    """内联样式与 font 简写应拆解并规范化楷体/字号，保留非楷体/仿宋原字体并移除行距。"""
+    inline = 'font: italic bold 0.8em/1.2 "汉仪楷体", serif; color: #268E47; break-before: page'
+    normalized = normalize_inline_style(inline)
+    assert "font-style: italic" in normalized
+    assert "font-weight: bold" in normalized
+    assert "font-size: 0.8em" in normalized
+    assert "font-family: 'Verdana', 'Kaiti SC', 'STKaiti', 'Songti SC', serif" in normalized
+    assert "line-height" not in normalized
+    assert "color: #268E47" in normalized
+    assert "break-before: page" in normalized
+
+    plain = normalize_inline_style('font: 700 1em/1.4 "汉仪旗黑50S", "HYQiHei-50s"')
+    assert "font-weight: 700" in plain
+    assert "font-size: 1em" in plain
+    assert 'font-family: "汉仪旗黑50S", "HYQiHei-50s"' in plain
+    assert "line-height" not in plain
+    assert normalize_inline_style("line-height: 1.4;") == ""
+    assert normalize_inline_style("   ") == ""
+    assert normalize_stylesheet("   ") == ""
+
+
+@pytest.mark.parametrize("invalid_size", ["0px", "-1em", "0%"])
+def test_normalize_stylesheet_drops_non_positive_font_sizes(invalid_size: str) -> None:
+    """零或负数字号声明应被丢弃，避免产生不可见文字。"""
+    normalized = normalize_stylesheet(f".bad {{ font-size: {invalid_size}; font-weight: bold; }}")
+    assert "font-size" not in normalized
+    assert "font-weight: bold" in normalized
