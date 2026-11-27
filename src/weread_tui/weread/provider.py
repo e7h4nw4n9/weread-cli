@@ -16,7 +16,7 @@ from weread_tui.weread.chapter_protocol import ContentError
 from weread_tui.account.credentials import Credentials
 from weread_tui.weread.web_reader import ChapterUnavailable, WebSessionExpired
 from weread_tui.weread.write_client import renew_session
-from weread_tui.core.diagnostics import debug, failure, warning
+from weread_tui.core.diagnostics import debug, failure, info, warning
 from weread_tui.reading.document import parse_content, ImageReference
 from weread_tui.weread.web_reader import fetch_chapter
 from weread_tui.weread.web_reader import fetch_stylesheet
@@ -206,13 +206,18 @@ class WereadProvider:
             self.read_cache.save(("chapters", book.book_id), {"chapters": [asdict(chapter) for chapter in chapters]})
         return chapters
 
-    async def get_chapter(self, book: Book, chapter: Chapter) -> ChapterDocument:
-        """读取当前账号 book 中的 chapter，并保留未经显示转换的原文。"""
+    async def get_chapter(self, book: Book, chapter: Chapter, *, prefer_cache: bool = False) -> ChapterDocument:
+        """读取当前账号 book 中的 chapter，保留原文；prefer_cache 允许优先命中本地缓存。"""
         if book.account_id != self.account_id:
             raise ProviderError("账号已变化，请重新打开书架。")
         if not self.credentials.skey:
             raise ContentError("缺少网页会话，请先扫码登录。")
         key = ("chapter", book.book_id, chapter.uid)
+        if prefer_cache and self.read_cache is not None:
+            cached = self.read_cache.load(key)
+            if cached is not None:
+                debug("cache.hit", resource="chapter", book_id=book.book_id, chapter_uid=chapter.uid)
+                return ChapterDocument(book, chapter, cached["source"], cached["format"], from_cache=False)
         try:
             source, format_name = await self._read_web(
                 lambda client: fetch_chapter(client, book.book_id, chapter.uid), "/web/reader/")
@@ -260,13 +265,18 @@ class WereadProvider:
             references = list(dict.fromkeys(block.src for block in parse_content(document) if isinstance(block, ImageReference)))
             return ImageResources(missing=references, warning=str(error))
 
-    async def get_stylesheet(self, document: ChapterDocument) -> str:
-        """获取 document 的原书排版样式，TXT 不请求 EPUB 样式。"""
+    async def get_stylesheet(self, document: ChapterDocument, *, prefer_cache: bool = False) -> str:
+        """获取 document 的原书排版样式，TXT 不请求 EPUB 样式；prefer_cache 允许优先命中本地缓存。"""
         if document.book.account_id != self.account_id:
             raise ProviderError("账号已变化，请重新打开书架。")
         if document.format == "txt":
             return ""
         key = ("stylesheet", document.book.book_id, document.chapter.uid, document.revision)
+        if prefer_cache and self.read_cache is not None:
+            cached = self.read_cache.load(key)
+            if cached is not None:
+                debug("cache.hit", resource="stylesheet", book_id=document.book.book_id, chapter_uid=document.chapter.uid)
+                return str(cached["stylesheet"])
         try:
             stylesheet = await self._read_web(
                 lambda client: fetch_stylesheet(client, document.book.book_id, document.chapter.uid), "/web/book/chapter/e_2")
@@ -280,3 +290,38 @@ class WereadProvider:
         if self.read_cache is not None:
             self.read_cache.save(key, {"stylesheet": stylesheet})
         return stylesheet
+
+    async def prefetch_chapter(self, book: Book, chapter: Chapter) -> bool:
+        """静默预缓存 book 中 chapter 的正文、原书样式与插图，失败仅记录脱敏日志且不污染离线状态。"""
+        if self.read_cache is None or book.account_id != self.account_id or not self.credentials.skey:
+            return False
+        key = ("chapter", book.book_id, chapter.uid)
+        try:
+            cached = self.read_cache.load(key)
+            if cached is not None:
+                document = ChapterDocument(book, chapter, cached["source"], cached["format"])
+                from_cache = True
+            else:
+                source, format_name = await self._read_web(
+                    lambda client: fetch_chapter(client, book.book_id, chapter.uid), "/web/reader/")
+                self.read_cache.save(key, {"source": source, "format": format_name})
+                document = ChapterDocument(book, chapter, source, format_name)
+                from_cache = False
+            if document.format != "txt":
+                style_key = ("stylesheet", book.book_id, chapter.uid, document.revision)
+                if self.read_cache.load(style_key) is None:
+                    try:
+                        stylesheet = await self._read_web(
+                            lambda client: fetch_stylesheet(client, book.book_id, chapter.uid), "/web/book/chapter/e_2")
+                        self.read_cache.save(style_key, {"stylesheet": stylesheet})
+                    except (WebSessionExpired, ProviderError, ContentError, OSError) as error:
+                        warning("chapter.prefetch.stylesheet_failed", book_id=book.book_id,
+                                chapter_uid=chapter.uid, exception=type(error).__name__)
+            images = await self.get_images(document)
+            info("chapter.prefetch.completed", book_id=book.book_id, chapter_uid=chapter.uid,
+                 from_cache=from_cache, images_cached=len(images.paths))
+            return True
+        except (WebSessionExpired, ProviderError, ContentError, OSError) as error:
+            warning("chapter.prefetch.failed", book_id=book.book_id, chapter_uid=chapter.uid,
+                    exception=type(error).__name__)
+            return False

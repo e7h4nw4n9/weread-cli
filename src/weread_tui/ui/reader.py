@@ -48,6 +48,7 @@ class ReaderScreen(Screen[None]):
     """加载页只显示进度或错误，正文一律交给图形书页。"""
 
     BINDINGS = [*LOADING_BINDINGS]
+    PREFETCH_DELAY_SECONDS = 0.8
     DEFAULT_CSS = """
     ReaderScreen #reading-status { display: none; }
     ReaderScreen #debug-status {
@@ -72,6 +73,8 @@ class ReaderScreen(Screen[None]):
         self.document: ChapterDocument | None = None
         self.load_notice = load_notice
         self.load_version = 0
+        self.force_refresh = False
+        self.prefetch_timer: Timer | None = None
         self.closing = False
         self.close_task: asyncio.Task[None] | None = None
         self.loading = False
@@ -139,32 +142,83 @@ class ReaderScreen(Screen[None]):
     def on_mount(self) -> None:
         """进入后加载当前章节。"""
         self.reading_clock.focus(self.app.app_focus)
-        self.action_reload()
+        self.start_load()
         self.set_interval(1, self.tick_reading_time)
         self.set_interval(30, self.retry_sync)
         if self.sync is not None and self.progress is not None and self.progress.pending_position(self.book.account_id, self.book.book_id):
             self.sync_timer = self.set_timer(5, self.retry_sync)
 
-    def action_reload(self) -> None:
-        """重试当前章节，取消旧请求并使旧结果失效。"""
+    def adjacent_chapter(self, offset: int) -> Chapter | None:
+        """返回当前章节偏移 offset 处的相邻章节，越界或缺失时返回 None。"""
+        try:
+            index = self.chapters.index(self.chapter) + offset
+        except ValueError:
+            return None
+        return self.chapters[index] if 0 <= index < len(self.chapters) else None
+
+    def cancel_prefetch(self) -> None:
+        """立即停止挂起的下一章预取定时器并取消后台预取任务。"""
+        if self.prefetch_timer is not None:
+            self.prefetch_timer.stop()
+            self.prefetch_timer = None
+        self.workers.cancel_group(self, "prefetch")
+
+    def schedule_next_prefetch(self, *, version: int | None = None) -> None:
+        """当前章首帧就绪后按防抖窗口安排下一章预取；version 用于过滤过期回调。"""
+        self.cancel_prefetch()
+        if self.closing or self.transitioning:
+            return
+        if version is not None and version != self.load_version:
+            return
+        next_chapter = self.adjacent_chapter(1)
+        if next_chapter is None:
+            return
+        target_version = self.load_version
+        self.prefetch_timer = self.set_timer(
+            self.PREFETCH_DELAY_SECONDS,
+            partial(self.start_next_prefetch, next_chapter, target_version),
+        )
+
+    def start_next_prefetch(self, chapter: Chapter, version: int) -> None:
+        """防抖窗口到期后启动 chapter 的后台预缓存，version 过期则跳过。"""
+        self.prefetch_timer = None
+        if self.closing or self.transitioning or version != self.load_version:
+            return
+        self.run_worker(self.prefetch_next_chapter(chapter, version), group="prefetch", exclusive=True)
+
+    async def prefetch_next_chapter(self, chapter: Chapter, version: int) -> None:
+        """静默预缓存下一章 chapter 的正文、原书样式与插图，version 用于避免过期预取。"""
+        if self.closing or self.transitioning or version != self.load_version:
+            return
+        await self.provider.prefetch_chapter(self.book, chapter)
+
+    def start_load(self, *, force_refresh: bool = False) -> None:
+        """按 force_refresh 启动当前章节加载，取消旧请求及挂起预取。"""
+        self.cancel_prefetch()
+        self.force_refresh = force_refresh
         self.reading_clock.pause("加载")
         self.load_version += 1
         if self.load_version > 1 or self.load_notice is None:
             from time import monotonic_ns
             self.load_notice = (self.load_notice[0] if self.load_notice else f"chapter-{uuid4().hex}", monotonic_ns())
         self.loading = True
-        self.show_loading("正在加载章节…")
+        self.show_loading("正在刷新章节…" if force_refresh else "正在加载章节…")
         self.run_worker(self.load_chapter(self.load_version), group="chapter", exclusive=True)
+
+    def action_reload(self) -> None:
+        """主动强制联网重试当前章节，取消旧请求并使旧结果失效。"""
+        self.start_load(force_refresh=True)
 
     async def load_chapter(self, version: int) -> None:
         """按 version 读取并验证正文/续读位置，只为仍有效的任务打开图形页。"""
+        prefer_cache = not self.force_refresh
         try:
             plan = self.resume_plan
             point = None
             if plan is not None:
                 document, point, plan = await load_resume(self.provider, self.book, self.chapters, plan)
             else:
-                document = await self.provider.get_chapter(self.book, self.chapter)
+                document = await self.provider.get_chapter(self.book, self.chapter, prefer_cache=prefer_cache)
             if version != self.load_version or self.closing or self.transitioning:
                 return
             if document.from_cache:
@@ -187,9 +241,11 @@ class ReaderScreen(Screen[None]):
                 raise ContentError("图像协议不可用，请退出后运行 weread doctor 检查终端；不提供文字回退。")
             self.graphic_screen = GraphicsScreen(self.provider, document, capabilities, progress=self.progress,
                 resume=point, from_start=point is None, landing=self.chapter_target.landing, chapters=self.chapters, sync=self.sync, record_start=self.record_start, load_notice=self.load_notice,
-                reading_changed=self.reading_changed, reading_clock=self.reading_clock, reading_time_status=self.reading_time_status, retry_sync=partial(self.retry_sync, manual=True), session_expired=self.session_expired, catalogue_closed=self.apply_cloud_resume)
+                reading_changed=self.reading_changed, reading_clock=self.reading_clock, reading_time_status=self.reading_time_status, retry_sync=partial(self.retry_sync, manual=True), session_expired=self.session_expired, catalogue_closed=self.apply_cloud_resume,
+                prefer_cache=prefer_cache, reading_ready=partial(self.schedule_next_prefetch, version=version))
             self.graphic_screen.font_scale, self.graphic_screen.line_height = self.recovery_settings
             self.record_start = False
+            self.recovery_point = None
             self.app.push_screen(self.graphic_screen, partial(self.graphics_closed, screen=self.graphic_screen))
         except (ContentError, ProviderError, PositionError) as error:
             if version == self.load_version and not self.closing:
@@ -201,6 +257,7 @@ class ReaderScreen(Screen[None]):
         finally:
             if version == self.load_version:
                 self.loading = False
+                self.force_refresh = False
 
     def session_expired(self) -> None:
         """当前阅读任务请求应用收口旧会话并重新扫码。"""
@@ -218,13 +275,33 @@ class ReaderScreen(Screen[None]):
         if isinstance(reason, Chapter):
             self.chapter_selected(reason)
             return
+        if reason == "force-refresh":
+            self.cancel_prefetch()
+            graphic = self.graphic_screen
+            if graphic is not None:
+                self.recovery_settings = (graphic.font_scale, graphic.line_height)
+                anchor = graphic.reading_anchor
+                if graphic.has_displayed_content and graphic.pages.session is not None:
+                    lines = graphic.pages.lines_at(graphic.pages.displayed_row)
+                    if lines:
+                        anchor = lines[0].anchor
+                if anchor is not None:
+                    stamp = graphic.saved_progress.updated_at if graphic.saved_progress else None
+                    self.recovery_point = ResumePoint(anchor, stamp, "local", "")
+            self.resume_plan = None
+            self.record_start = False
+            self.close_time_interval()
+            self.graphic_screen = None
+            self.start_load(force_refresh=True)
+            return
         if reason == "sync-cloud":
             self.show_loading("正在切换章节…")
             self.close_time_interval()
             self.graphic_screen = None
-            self.action_reload()
+            self.start_load()
             return
         if reason is None:
+            self.cancel_prefetch()
             self.show_loading("正在返回书架…")
             self.run_worker(self.leave_book(), group="leave")
             return
@@ -234,7 +311,7 @@ class ReaderScreen(Screen[None]):
         if fallback is not None:
             self.show_loading("正在切换章节…")
             self.resume_plan = fallback
-            self.action_reload()
+            self.start_load()
         else:
             self.resume_plan = None
             self.hide_loading("定位失败")
@@ -250,6 +327,7 @@ class ReaderScreen(Screen[None]):
     def chapter_selected(self, chapter: Chapter | None, *, target: ChapterTarget | None = None) -> None:
         """chapter 为明确选择；target 携带连续翻章落点，默认章首，取消不影响任务。"""
         if chapter is not None and self.close_task is None and not self.closing:
+            self.cancel_prefetch()
             chosen = target or ChapterTarget(chapter)
             self.next_target = chosen
             # 在进入结算锁前立即显示切章 loading，消除旧章 1.5-3 秒同步结算造成的空屏。
@@ -275,7 +353,7 @@ class ReaderScreen(Screen[None]):
             self.document = None
             self.graphic_screen = None
             self.resume_plan = None
-            self.action_reload()
+            self.start_load()
         finally:
             self.transitioning = self.close_task is not None
 
@@ -439,6 +517,7 @@ class ReaderScreen(Screen[None]):
 
     async def finish_close(self, *, local_only: bool) -> None:
         """local_only 决定是否仅本地结算，完成前禁止新的阅读和同步任务。"""
+        self.cancel_prefetch()
         self.transitioning = True
         self.next_target = None
         self.pending_cloud_resume = None
@@ -459,6 +538,7 @@ class ReaderScreen(Screen[None]):
 
     def on_unmount(self) -> None:
         """使取消后仍返回的旧任务无法打开新页面。"""
+        self.cancel_prefetch()
         self.reading_clock.pause("离书")
         self.flush_reading_time()
         self.closing = True

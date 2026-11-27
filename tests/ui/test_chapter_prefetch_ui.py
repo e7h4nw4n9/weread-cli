@@ -1,0 +1,269 @@
+"""真实图形阅读界面下的本地缓存优先、后台预取下一章、取消及 r 强刷验证。"""
+
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+import io
+import json
+from pathlib import Path
+import zipfile
+
+import httpx
+from PIL import Image
+import pytest
+from textual.pilot import Pilot
+from textual_image._terminal import CellSize, get_cell_size
+from textual_image.renderable.tgp import Image as TGPRenderable
+
+from weread_tui.account.account import AccountService
+from weread_tui.account.credentials import Credentials, CredentialStore
+from weread_tui.core.models import Book, Chapter, ChapterDocument
+from weread_tui.reading.source_positions import prepare_document
+from weread_tui.storage.progress import ProgressStore
+from weread_tui.terminal import terminal
+from weread_tui.ui.app import WereadApp
+from weread_tui.ui.graphics_screen import GraphicsScreen
+from weread_tui.ui.library import LibraryScreen
+from weread_tui.ui.reader import ReaderScreen
+from weread_tui.weread.chapter_protocol import encode_id
+
+
+def _image_archive() -> bytes:
+    """构造包含 picture-key 有效 PNG 图片的 ZIP 归档。"""
+    image = io.BytesIO()
+    Image.new("RGB", (8, 8), "blue").save(image, format="PNG")
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr("Images/picture-key", image.getvalue())
+    return archive.getvalue()
+
+
+async def wait_for_page(app: WereadApp, pilot: Pilot[None], *, chapter_uid: str | None = None,
+                        exclude: GraphicsScreen | None = None) -> GraphicsScreen:
+    """等待 app/pilot 显示实际完成的图形页，可指定目标 chapter_uid 或排除旧页面 exclude。"""
+    async def ready() -> GraphicsScreen:
+        """轮询直到目标图形页首帧完成且不在排版中。"""
+        while True:
+            screen = app.screen
+            if (isinstance(screen, GraphicsScreen) and screen is not exclude
+                    and screen.picture.image is not None and not screen.rendering
+                    and (chapter_uid is None or screen.document.chapter.uid == chapter_uid)):
+                return screen
+            await pilot.pause(0.02)
+    return await asyncio.wait_for(ready(), 15)
+
+
+class PrefetchScenario:
+    """受控 HTTP 场景：支持插图章节、动态样式切换、请求记录、阻塞取消与故障注入。"""
+
+    def __init__(self, tmp_path: Path, *, ch3_mode: str = "illustrated",
+                 blocked_uid: str | None = None) -> None:
+        """tmp_path 隔离目录，ch3_mode 控制第 3 章行为，blocked_uid 指定挂起阻塞章节。"""
+        fixtures = Path(__file__).parents[1] / "fixtures"
+        self.chapter = json.loads((fixtures / "chapter.json").read_text())
+        self.illustrated = json.loads((fixtures / "illustrated-chapter.json").read_text())
+        self.style = json.loads((fixtures / "hidden-heading-style.json").read_text())
+        self.archive = _image_archive()
+        self.ch3_mode = ch3_mode
+        self.ch2_with_style = False
+        self.blocked_uid = blocked_uid
+        self.blocked_started = asyncio.Event()
+        self.blocked_cancelled = asyncio.Event()
+        self.ch3_done = asyncio.Event()
+        self.ch3_attempted = asyncio.Event()
+        self.requests: list[tuple[str, str]] = []
+        self.uids = {encode_id(str(uid)): str(uid) for uid in (2, 3, 4)}
+        self.store = ProgressStore(tmp_path / "progress.sqlite3")
+        self.credentials = CredentialStore()
+        self.credentials.save(Credentials(vid="reader", skey="session", api_key="wrk-test"))
+
+    async def respond(self, request: httpx.Request) -> httpx.Response:
+        """处理只读 HTTP 请求，记录路径与章节标识并执行故障或阻塞注入。"""
+        path = request.url.path
+        if path == "/api/userInfo":
+            return httpx.Response(200, json={})
+        if path.startswith("/web/reader/"):
+            uid = self.uids[path.rsplit("k", 1)[1]]
+            self.requests.append((path, uid))
+            if uid == "3":
+                self.ch3_attempted.set()
+            if self.blocked_uid == uid:
+                self.blocked_started.set()
+                try:
+                    await asyncio.Future[None]()
+                except asyncio.CancelledError:
+                    self.blocked_cancelled.set()
+                    raise
+            if uid == "3" and self.ch3_mode == "unauthorized":
+                return httpx.Response(401)
+            if uid == "3" and self.ch3_mode == "network-error":
+                raise httpx.ConnectError("offline", request=request)
+            state = {"reader": {"psvts": "state", "bookInfo": {"bookId": "1"}, "currentChapter": {"chapterUid": int(uid)}}}
+            return httpx.Response(200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>")
+        if path.startswith("/web/book/chapter/"):
+            endpoint = path.rsplit("/", 1)[1]
+            uid = self.uids[json.loads(request.content)["c"]]
+            self.requests.append((endpoint, uid))
+            if endpoint == "e_2":
+                if uid == "3" or (uid == "2" and self.ch2_with_style):
+                    return httpx.Response(200, text=self.style["part"])
+                return httpx.Response(200, json={})
+            fixture = self.illustrated if (uid == "3" and self.ch3_mode == "illustrated") else self.chapter
+            return httpx.Response(200, text=fixture["parts"][("e_0", "e_1", "e_3").index(endpoint)])
+        if path == "/web/book/chapterInfos":
+            self.requests.append((path, "3"))
+            return httpx.Response(200, json=[{"bookId": "1", "updated": [
+                {"chapterUid": 3, "tar": "https://res.weread.qq.com/ch3-assets"},
+            ]}])
+        if request.url.host == "res.weread.qq.com":
+            self.requests.append(("image-tar", "3"))
+            self.ch3_done.set()
+            return httpx.Response(200, content=self.archive)
+        if path in ("/web/login/renewal", "/api/skills/apikeyGet"):
+            return httpx.Response(401)
+        assert path == "/api/agent/gateway"
+        api = json.loads(request.content)["api_name"]
+        if api == "/shelf/sync":
+            return httpx.Response(200, json={"books": [{"bookId": "1", "title": "预取测试书"}]})
+        if api == "/book/chapterinfo":
+            return httpx.Response(200, json={"chapters": [
+                {"chapterUid": 2, "title": "第一章", "level": 1},
+                {"chapterUid": 3, "title": "第二章", "level": 1},
+                {"chapterUid": 4, "title": "第三章", "level": 1},
+            ]})
+        if api == "/book/getprogress":
+            return httpx.Response(200, json={"bookId": "1", "book": {}})
+        assert api == "/_list"
+        return httpx.Response(200, json={})
+
+
+@asynccontextmanager
+async def open_book(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: PrefetchScenario,
+                    *, delay: float = 0.05) -> AsyncIterator[tuple[WereadApp, Pilot[None]]]:
+    """隔离主目录与终端能力，按 delay 设定预取防抖并打开测试书籍。"""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(terminal, "Image", TGPRenderable)
+    monkeypatch.setattr(get_cell_size, "_result", CellSize(8, 16), raising=False)
+    monkeypatch.setattr(ReaderScreen, "PREFETCH_DELAY_SECONDS", delay)
+    app = WereadApp(AccountService(scenario.credentials, httpx.MockTransport(scenario.respond)), scenario.store)
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        await pilot.press("enter")
+        yield app, pilot
+
+
+async def test_next_chapter_auto_prefetches_and_switches_from_cache_without_network(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """首帧就绪后自动后台预取下一章正文、样式与插图，按 ] 切章零请求命中且无离线告警。"""
+    scenario = PrefetchScenario(tmp_path, ch3_mode="illustrated")
+    async with open_book(tmp_path, monkeypatch, scenario, delay=0.05) as (app, pilot):
+        first = await wait_for_page(app, pilot, chapter_uid="2")
+        await asyncio.wait_for(scenario.ch3_done.wait(), 5)
+        await pilot.pause(0.1)
+
+        scenario.requests.clear()
+        await pilot.press("]")
+        second = await wait_for_page(app, pilot, chapter_uid="3", exclude=first)
+        ch3_requests = [item for item in scenario.requests if item[1] == "3"]
+        assert ch3_requests == []
+        assert not second.document.from_cache
+        assert not second.provider.using_cache
+        assert second.stylesheet == scenario.style["source"]
+        assert second.resources is not None and not second.resources.missing
+        assert all("本地缓存" not in entry.text for entry in app.task_entries.values())
+
+
+async def test_r_key_in_graphics_screen_force_refreshes_and_preserves_anchor_and_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """图形页按 r 强制联网拉取本章正文与样式、更新缓存，并保留阅读锚点与字号/行距。"""
+    scenario = PrefetchScenario(tmp_path, ch3_mode="illustrated")
+    book = Book("reader", "1", "预取测试书")
+    chapter2 = Chapter("2", "第一章")
+    doc2 = ChapterDocument(book, chapter2, scenario.chapter["source"], "epub")
+    saved_anchor = prepare_document(doc2.source).anchor_from_source(doc2.source.index("你好"))
+    scenario.store.save(doc2, saved_anchor, updated_at=100)
+
+    async with open_book(tmp_path, monkeypatch, scenario, delay=5.0) as (app, pilot):
+        first = await wait_for_page(app, pilot, chapter_uid="2")
+        assert first.stylesheet == ""
+        assert first.reading_anchor == saved_anchor
+
+        await pilot.press("+")
+        await pilot.pause(0.2)
+        first = await wait_for_page(app, pilot, chapter_uid="2")
+        await pilot.press("shift+up")
+        await pilot.pause(0.2)
+        first = await wait_for_page(app, pilot, chapter_uid="2")
+        assert first.font_scale == 1.1 and first.line_height == 1.8
+        expected_anchor = first.reading_anchor
+        assert expected_anchor == saved_anchor
+
+        scenario.ch2_with_style = True
+        scenario.requests.clear()
+        await pilot.press("r")
+        refreshed = await wait_for_page(app, pilot, chapter_uid="2", exclude=first)
+        ch2_endpoints = [endpoint for endpoint, uid in scenario.requests if uid == "2"]
+        assert "e_0" in ch2_endpoints and "e_2" in ch2_endpoints
+        assert refreshed.stylesheet == scenario.style["source"]
+        assert refreshed.font_scale == 1.1 and refreshed.line_height == 1.8
+        assert refreshed.reading_anchor == expected_anchor
+
+        # 切到下一章再切回，应直接命中强刷更新后的新样式缓存
+        await pilot.press("]")
+        ch3 = await wait_for_page(app, pilot, chapter_uid="3", exclude=refreshed)
+        scenario.requests.clear()
+        await pilot.press("[")
+        back = await wait_for_page(app, pilot, chapter_uid="2", exclude=ch3)
+        assert [item for item in scenario.requests if item[1] == "2"] == []
+        assert back.stylesheet == scenario.style["source"]
+
+
+async def test_leaving_book_and_quick_switch_cancel_pending_prefetch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """离书返回书架或快速切章时立即取消挂起与进行中的后台预取任务。"""
+    scenario = PrefetchScenario(tmp_path, blocked_uid="3")
+    async with open_book(tmp_path, monkeypatch, scenario, delay=0.05) as (app, pilot):
+        first = await wait_for_page(app, pilot, chapter_uid="2")
+        await asyncio.wait_for(scenario.blocked_started.wait(), 3)
+        # 快速切到第 3 章后再切第 4 章，阻塞中的预取应被立即取消
+        await pilot.press("escape")
+        await asyncio.wait_for(scenario.blocked_cancelled.wait(), 3)
+        await pilot.pause()
+        assert isinstance(app.screen, LibraryScreen)
+        assert first.picture.image is None
+
+    # 仍在防抖窗口内快速切章，挂起定时器被取消且不会为跳过的预取浪费请求
+    scenario2 = PrefetchScenario(tmp_path / "quick", ch3_mode="illustrated")
+    async with open_book(tmp_path / "quick", monkeypatch, scenario2, delay=5.0) as (app, pilot):
+        first2 = await wait_for_page(app, pilot, chapter_uid="2")
+        reader = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
+        assert reader.prefetch_timer is not None
+        await pilot.press("escape")
+        await pilot.pause()
+        assert isinstance(app.screen, LibraryScreen)
+        assert reader.prefetch_timer is None
+        assert [item for item in scenario2.requests if item[1] == "3"] == []
+        assert first2.picture.image is None
+
+
+@pytest.mark.parametrize("failure_mode", ["unauthorized", "network-error"])
+async def test_prefetch_failure_stays_silent_without_logout_or_offline_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_mode: str,
+) -> None:
+    """后台预取遇 401 或网络故障时保持静默：不登出、不弹新错误/告警、不置离线缓存标记。"""
+    scenario = PrefetchScenario(tmp_path, ch3_mode=failure_mode)
+    async with open_book(tmp_path, monkeypatch, scenario, delay=0.05) as (app, pilot):
+        first = await wait_for_page(app, pilot, chapter_uid="2")
+        before_entries = set(app.task_entries.keys())
+        await asyncio.wait_for(scenario.ch3_attempted.wait(), 3)
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        await pilot.pause()
+        assert app.screen is first
+        assert not first.provider.using_cache
+        new_alerts = [entry for key, entry in app.task_entries.items()
+                      if key not in before_entries and entry.level in ("error", "warning")]
+        assert new_alerts == []
