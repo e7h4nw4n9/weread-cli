@@ -115,25 +115,29 @@ class ReaderScreen(Screen[None]):
 
     def show_loading(self, message: str) -> None:
         """立即显示居中加载态与 message，同步更新底部调试栏。"""
-        if not self.is_mounted:
+        if not self.is_attached:
             return
-        self.query_one("#reader-loading", LoadingState).show(message)
+        for loading in self.query("#reader-loading").results(LoadingState):
+            loading.show(message)
         self.update_debug_status(message)
 
     def hide_loading(self, stage: str = "") -> None:
         """隐藏居中加载态，并按 stage 更新底部调试栏。"""
-        if not self.is_mounted:
+        if not self.is_attached:
             return
-        self.query_one("#reader-loading", LoadingState).hide()
+        for loading in self.query("#reader-loading").results(LoadingState):
+            loading.hide()
         if stage:
             self.update_debug_status(stage)
 
     def update_debug_status(self, stage: str) -> None:
         """在 --debug 模式下向底部状态栏写入章节与阶段 stage 诊断。"""
-        if not self.is_mounted or not self.is_attached:
+        if not self.is_attached:
+            return
+        bar = next(iter(self.query("#debug-status").results(Static)), None)
+        if bar is None:
             return
         debug_mode = bool(getattr(self.app, "debug_mode", False))
-        bar = self.query_one("#debug-status", Static)
         bar.display = debug_mode
         if debug_mode:
             bar.update(f"{self.chapter.title} · {stage} · {self.reading_time_status()}")
@@ -350,6 +354,8 @@ class ReaderScreen(Screen[None]):
             self.document = None
             self.graphic_screen = None
             self.resume_plan = None
+            # 必须在 start_load() 前复位 transitioning，避免 eager_task_factory 下命中缓存的协程同步早退。
+            self.transitioning = False
             self.start_load()
         finally:
             self.transitioning = self.close_task is not None

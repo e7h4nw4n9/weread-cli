@@ -1,8 +1,22 @@
-"""界面测试固定外部系统浏览器查询，不依赖测试主机的桌面会话。"""
+"""界面测试固定外部系统浏览器查询与即时任务调度，不依赖测试主机的桌面会话。"""
+import asyncio
+from collections.abc import AsyncIterator
 import json
 import subprocess
 from typing import Any
 import pytest
+
+
+@pytest.fixture(autouse=True)
+async def eager_task_factory_boundary() -> AsyncIterator[None]:
+    """全局启用 Textual 正式运行使用的 eager_task_factory，并在测试结束后恢复原任务工厂。"""
+    loop = asyncio.get_running_loop()
+    previous = loop.get_task_factory()
+    loop.set_task_factory(asyncio.eager_task_factory)
+    try:
+        yield
+    finally:
+        loop.set_task_factory(previous)
 
 
 @pytest.fixture(autouse=True)

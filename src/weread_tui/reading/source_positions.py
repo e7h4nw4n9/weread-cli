@@ -1,8 +1,10 @@
 """规范化正文片段并保留实体、换行与原始字符坐标的映射。"""
 
+from collections import OrderedDict
 from hashlib import sha256
 from html import escape, unescape
 from html.parser import HTMLParser
+from types import MappingProxyType
 
 from weread_tui.core.positions import LAYOUT_WHITESPACE
 from weread_tui.core.positions import PreparedDocument
@@ -13,6 +15,8 @@ HTML_VOID_ELEMENTS = frozenset({
     "link", "meta", "param", "source", "track", "wbr",
 })
 FOREIGN_ROOT_ELEMENTS = frozenset({"svg", "math"})
+_PREPARED_CACHE_LIMIT = 16
+_PREPARED_CACHE: OrderedDict[tuple[str, str], PreparedDocument] = OrderedDict()
 
 
 def normalize_characters(characters: list[str], spans: list[tuple[int, int]]) -> SourceRun:
@@ -32,7 +36,7 @@ def normalize_characters(characters: list[str], spans: list[tuple[int, int]]) ->
             text.append(character)
             positions.append((start, end))
         index += 1
-    return SourceRun("".join(text), positions)
+    return SourceRun("".join(text), tuple(positions))
 
 
 class SourceParser(HTMLParser):
@@ -105,7 +109,7 @@ class SourceParser(HTMLParser):
         if not self.hidden and tag in ("img", "svg"):
             run_id = f"i{len(self.runs)}"
             start = self.current_source_offset()
-            self.runs[run_id] = SourceRun("\ufffc", [(start, start + len(raw))])
+            self.runs[run_id] = SourceRun("\ufffc", ((start, start + len(raw)),))
             end = raw.rfind("/>") if raw.endswith("/>") else len(raw) - 1
             raw = raw[:end] + f' data-weread-run="{run_id}"' + raw[end:]
         return raw
@@ -155,14 +159,24 @@ class SourceParser(HTMLParser):
 
 
 def prepare_document(source: str, format_name: str = "epub") -> PreparedDocument:
-    """根据 format_name 为 source 建立稳定片段和原始字符坐标。"""
+    """根据正文版本与 format_name 为 source 建立并按有界 LRU 复用不可变源位置映射。"""
     revision = sha256(source.encode()).hexdigest()
+    key = (revision, format_name)
+    cached = _PREPARED_CACHE.get(key)
+    if cached is not None:
+        _PREPARED_CACHE.move_to_end(key)
+        return cached
     if format_name == "txt":
         run = normalize_characters(list(source), [(index, index + 1) for index in range(len(source))])
         html = f'<html><body><div style="white-space:pre-wrap"><weread-text data-weread-run="t0">{escape(run.text)}</weread-text></div></body></html>'
-        return PreparedDocument(html, {"t0": run}, revision, len(source))
-    parser = SourceParser(source)
-    parser.feed(source)
-    parser.close()
-    parser.flush_text()
-    return PreparedDocument("".join(parser.output), parser.runs, revision, len(source))
+        prepared = PreparedDocument(html, MappingProxyType({"t0": run}), revision, len(source))
+    else:
+        parser = SourceParser(source)
+        parser.feed(source)
+        parser.close()
+        parser.flush_text()
+        prepared = PreparedDocument("".join(parser.output), MappingProxyType(parser.runs), revision, len(source))
+    _PREPARED_CACHE[key] = prepared
+    if len(_PREPARED_CACHE) > _PREPARED_CACHE_LIMIT:
+        _PREPARED_CACHE.popitem(last=False)
+    return prepared
