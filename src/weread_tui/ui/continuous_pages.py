@@ -64,6 +64,7 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
         self.tracking = False
         self.user_scroll_pending = False
         self.user_scrolling = False
+        self.viewport_busy = False
 
     def compose(self) -> ComposeResult:
         """固定高度画布代表整章，实际图像以绝对位置按需挂载。"""
@@ -249,12 +250,16 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
 
     async def warm_neighbors(self, session: RenderSession, resident: range, generation: int, version: int) -> None:
         """后台补齐 resident 邻页；generation/version 隔离过期失败，不阻塞可见书页。"""
+        self.viewport_busy = True
         try:
             await self.prefetch(session, resident, generation, version)
         except RenderError as error:
             if generation == self.requested_generation and version == self.view_version:
                 failure("render.prefetch", error)
                 self.notify(f"邻页暂未生成：{error}")
+        finally:
+            if version == self.view_version:
+                self.viewport_busy = False
 
     async def prefetch(self, session: RenderSession, resident: range, generation: int, version: int) -> None:
         """只为 resident 补齐邻页；generation/version 过期后不触碰新图或删除新缓存。"""
@@ -289,6 +294,7 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
         """显示 row；version 防止旧图片任务覆盖快速滚动或重排后的新位置。"""
         session, generation = self.session, self.generation
         assert session is not None
+        self.viewport_busy = True
         try:
             paths = await self.load_visible(session, row, self.page_rows)
             if version != self.view_version or generation != self.requested_generation:
@@ -315,9 +321,14 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
                 warning("render.page.rollback", page=self.displayed_row // self.page_rows if self.page_rows else 0,
                         row=self.displayed_row)
                 self.frame(self.target_row, False, rolled_back=True)
+        finally:
+            if version == self.view_version:
+                self.viewport_busy = False
 
     def move(self, offset: int) -> None:
         """按 offset 终端行滚动，边界由真实虚拟画布尺寸约束。"""
+        if self.session is not None:
+            self.session.cancel_background()
         self.user_scrolling = True
         try:
             self.scroll_to(y=self.target_row + offset, animate=False, immediate=True, force=True)

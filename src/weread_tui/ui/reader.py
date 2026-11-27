@@ -5,8 +5,10 @@ from weread_tui.storage.reading_time import TimeInterval
 import json
 import sqlite3
 from weread_tui.core.diagnostics import failure, info, warning
+from weread_tui.reading.document import ImageReference, parse_content
 from weread_tui.reading.navigation import ChapterTarget
 from weread_tui.reading.source_positions import prepare_document
+from weread_tui.storage.image_cache import ImageCache
 from weread_tui.ui.session_recovery import SessionExpired
 from weread_tui.reading.reading_resume import ResumePoint
 import asyncio
@@ -37,6 +39,7 @@ from weread_tui.weread.provider import ProviderError
 from weread_tui.weread.provider import WereadProvider
 from weread_tui.reading.reading_resume import ResumePlan
 from weread_tui.reading.reading_resume import load_resume
+from weread_tui.rendering.session_render_cache import SessionRenderWorkspace
 from weread_tui.terminal.terminal import terminal_capabilities
 from weread_tui.storage.progress import ProgressStore
 from weread_tui.sync.position_sync import PositionSync
@@ -84,11 +87,14 @@ class ReaderScreen(Screen[None]):
         self.settlement_lock = asyncio.Lock()
         self.transitioning = False
         self.next_target: ChapterTarget | None = None
+        self._settlement_prefetch_task: asyncio.Task[bool] | None = None
+        self._settlement_prefetch_uid: str | None = None
         self.sync_notice_version = 0
         self.manual_notice_requested = False
         self.last_reading_event = 0.0
         self.record_start = resume_plan is None
         self.graphic_screen: GraphicsScreen | None = None
+        self._render_workspace: SessionRenderWorkspace | None = None
         self.pending_cloud_resume: ResumePlan | None = None
         self.reading_clock = ReadingClock()
         self.time_session = uuid4().hex
@@ -142,9 +148,25 @@ class ReaderScreen(Screen[None]):
         if debug_mode:
             bar.update(f"{self.chapter.title} · {stage} · {self.reading_time_status()}")
 
+    @property
+    def render_workspace(self) -> SessionRenderWorkspace:
+        """返回绑定本次阅读生命周期的会话渲染工作区，首次访问时按需初始化并清理遗留临时目录。"""
+        if self._render_workspace is None:
+            self._render_workspace = SessionRenderWorkspace(self.provider.cache_root.parent / "render")
+        return self._render_workspace
+
+    async def _close_render_workspace(self) -> None:
+        """幂等停止预热任务并销毁当前阅读会话的渲染工作区与共享长驻子进程。"""
+        self.workers.cancel_group(self, "render-warmup")
+        workspace = self._render_workspace
+        if workspace is not None:
+            await workspace.close()
+
     def on_mount(self) -> None:
-        """进入后加载当前章节。"""
+        """进入后初始化会话渲染工作区并异步预热长驻渲染子进程，同时加载当前章节。"""
         self.reading_clock.focus(self.app.app_focus)
+        workspace = self.render_workspace
+        self.run_worker(workspace.warm_up(), group="render-warmup", exclusive=True)
         self.start_load()
         self.set_interval(1, self.tick_reading_time)
         self.set_interval(30, self.retry_sync)
@@ -160,10 +182,12 @@ class ReaderScreen(Screen[None]):
         return self.chapters[index] if 0 <= index < len(self.chapters) else None
 
     def cancel_prefetch(self) -> None:
-        """立即停止挂起的下一章预取定时器并取消后台预取任务。"""
+        """立即停止挂起的下一章预取定时器并取消后台预取及预渲染任务。"""
         if self.prefetch_timer is not None:
             self.prefetch_timer.stop()
             self.prefetch_timer = None
+        if self._render_workspace is not None:
+            self._render_workspace.cancel_background()
         self.workers.cancel_group(self, "prefetch")
 
     def schedule_next_prefetch(self, *, version: int | None = None) -> None:
@@ -190,14 +214,101 @@ class ReaderScreen(Screen[None]):
         self.run_worker(self.prefetch_next_chapter(chapter, version), group="prefetch", exclusive=True)
 
     async def prefetch_next_chapter(self, chapter: Chapter, version: int) -> None:
-        """静默预缓存下一章 chapter 的正文、原书样式与插图，version 用于避免过期预取。"""
+        """静默预缓存下一章 chapter 的原始正文、样式与插图，书页空闲时继续低优先级预渲染临时 PDF 与首屏位图。"""
         if self.closing or self.transitioning or version != self.load_version:
             return
-        await self.provider.prefetch_chapter(self.book, chapter)
+        if not await self.provider.prefetch_chapter(self.book, chapter):
+            return
+        await self._prerender_cached_chapter(chapter, version)
+
+    async def _prerender_cached_chapter(self, chapter: Chapter, version: int) -> None:
+        """基于已落盘的原始缓存低优先级预渲染 chapter 至会话缓存，任何前台活跃或异常静默让路。"""
+        if self.closing or self.transitioning or version != self.load_version:
+            return
+        graphic = self.graphic_screen
+        read_cache = self.provider.read_cache
+        if graphic is None or read_cache is None or self._render_workspace is None:
+            return
+        await graphic.wait_until_settled()
+        if self.closing or self.transitioning or version != self.load_version or self.graphic_screen is not graphic:
+            return
+        viewport = graphic.prerender_viewport()
+        if viewport is None:
+            return
+        cached_chapter = read_cache.load(("chapter", self.book.book_id, chapter.uid))
+        if cached_chapter is None:
+            return
+        document = ChapterDocument(self.book, chapter, str(cached_chapter["source"]), str(cached_chapter["format"]))
+        stylesheet = ""
+        if document.format != "txt":
+            cached_style = read_cache.load(("stylesheet", self.book.book_id, chapter.uid, document.revision))
+            if cached_style is None:
+                return
+            stylesheet = str(cached_style["stylesheet"])
+        try:
+            references = list(dict.fromkeys(
+                block.src for block in parse_content(document) if isinstance(block, ImageReference)
+            ))
+            image_cache = ImageCache(self.provider.cache_root, document)
+            images = {
+                reference: path
+                for reference in references
+                if (path := image_cache.get(reference)) is not None
+            }
+            prepared = prepare_document(document.source, document.format)
+        except (ContentError, ValueError, OSError) as error:
+            warning("render.prerender.failed", book_id=self.book.book_id, chapter_uid=chapter.uid,
+                    exception=type(error).__name__)
+            return
+        if (self.closing or self.transitioning or version != self.load_version
+                or self.graphic_screen is not graphic or not graphic.is_idle_for_prerender()):
+            return
+        width, height, font_size, line_height, foreground = viewport
+        await self._render_workspace.prerender_chapter(
+            prepared,
+            book_id=self.book.book_id,
+            chapter_uid=chapter.uid,
+            stylesheet=stylesheet,
+            images=images,
+            width=width,
+            height=height,
+            font_size=font_size,
+            line_height=line_height,
+            foreground=foreground,
+        )
+
+    def _cancel_settlement_prefetch(self) -> None:
+        """立即取消切章结算期间启动的目标新章只读预热任务并清理追踪句柄。"""
+        task = self._settlement_prefetch_task
+        self._settlement_prefetch_task = None
+        self._settlement_prefetch_uid = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _start_settlement_prefetch(self, chapter: Chapter) -> None:
+        """在等待旧章结算期间并行只读预热 chapter 的原始阅读缓存，改选新章时立即终止旧预热。"""
+        if self.closing or self.close_task is not None or self.provider.read_cache is None:
+            self._cancel_settlement_prefetch()
+            return
+        if (
+            self._settlement_prefetch_uid == chapter.uid
+            and self._settlement_prefetch_task is not None
+            and not self._settlement_prefetch_task.done()
+        ):
+            return
+        self._cancel_settlement_prefetch()
+        self._settlement_prefetch_uid = chapter.uid
+        self._settlement_prefetch_task = asyncio.create_task(
+            self.provider.prefetch_chapter(self.book, chapter)
+        )
 
     def start_load(self, *, force_refresh: bool = False) -> None:
-        """按 force_refresh 启动当前章节加载，取消旧请求及挂起预取。"""
+        """按 force_refresh 启动当前章节加载，取消旧请求及挂起预取；强刷时失效当前章会话渲染缓存。"""
         self.cancel_prefetch()
+        if force_refresh or self._settlement_prefetch_uid != self.chapter.uid:
+            self._cancel_settlement_prefetch()
+        if force_refresh and self._render_workspace is not None:
+            self._render_workspace.invalidate_chapter(self.book.book_id, self.chapter.uid)
         self.reading_clock.pause("加载")
         self.load_version += 1
         if self.load_version > 1 or self.load_notice is None:
@@ -220,6 +331,20 @@ class ReaderScreen(Screen[None]):
             if plan is not None:
                 document, point, plan = await load_resume(self.provider, self.book, self.chapters, plan, prefer_cache=prefer_cache)
             else:
+                if (
+                    prefer_cache
+                    and self._settlement_prefetch_task is not None
+                    and self._settlement_prefetch_uid == self.chapter.uid
+                ):
+                    warm_task = self._settlement_prefetch_task
+                    try:
+                        await warm_task
+                    finally:
+                        if self._settlement_prefetch_task is warm_task:
+                            self._settlement_prefetch_task = None
+                            self._settlement_prefetch_uid = None
+                    if version != self.load_version or self.closing or self.transitioning:
+                        return
                 document = await self.provider.get_chapter(self.book, self.chapter, prefer_cache=prefer_cache)
             if version != self.load_version or self.closing or self.transitioning:
                 return
@@ -244,7 +369,8 @@ class ReaderScreen(Screen[None]):
             self.graphic_screen = GraphicsScreen(self.provider, document, capabilities, progress=self.progress,
                 resume=point, from_start=point is None, landing=self.chapter_target.landing, chapters=self.chapters, sync=self.sync, record_start=self.record_start, load_notice=self.load_notice,
                 reading_changed=self.reading_changed, reading_clock=self.reading_clock, reading_time_status=self.reading_time_status, retry_sync=partial(self.retry_sync, manual=True), session_expired=self.session_expired, catalogue_closed=self.apply_cloud_resume,
-                prefer_cache=prefer_cache, reading_ready=partial(self.schedule_next_prefetch, version=version))
+                prefer_cache=prefer_cache, reading_ready=partial(self.schedule_next_prefetch, version=version),
+                workspace=self.render_workspace)
             self.graphic_screen.font_scale, self.graphic_screen.line_height = self.recovery_settings
             self.record_start = False
             self.recovery_point = None
@@ -319,14 +445,14 @@ class ReaderScreen(Screen[None]):
             report(self, "chapter", self.load_version, reason, finished=True, level="error")
 
     def action_catalogue(self) -> None:
-        """错误期间可选其他章节；加载未结束时不叠加会被异步结果覆盖的弹窗。"""
-        if self.loading:
+        """错误期间可选其他章节；加载或切章过渡未结束时不叠加会被异步结果覆盖的弹窗。"""
+        if self.loading or self.transitioning:
             self.notify("正在读取章节，请稍候。")
             return
         self.app.push_screen(CatalogueScreen(self.chapters, self.chapter.uid), self.chapter_selected)
 
     def chapter_selected(self, chapter: Chapter | None, *, target: ChapterTarget | None = None) -> None:
-        """chapter 为明确选择；target 携带连续翻章落点，默认章首，取消不影响任务。"""
+        """chapter 为明确选择；target 携带连续翻章落点，默认章首，结算期间改选时立即切换并行预热目标。"""
         if chapter is not None and self.close_task is None and not self.closing:
             self.cancel_prefetch()
             chosen = target or ChapterTarget(chapter)
@@ -334,17 +460,24 @@ class ReaderScreen(Screen[None]):
             # 在进入结算锁前立即显示切章 loading，消除旧章 1.5-3 秒同步结算造成的空屏。
             self.show_loading("正在切换章节…")
             info("reader.chapter_change", book_id=self.book.book_id, chapter_uid=chosen.chapter.uid, landing=chosen.landing)
-            if not self.transitioning and not self.closing:
+            if self.transitioning:
+                self._start_settlement_prefetch(chosen.chapter)
+            elif not self.closing:
                 self.transitioning = True
                 self.run_worker(self.select_after_settlement(), group="transition")
 
     async def select_after_settlement(self) -> None:
-        """先结算旧正文，再消费等待期间最后一次明确选章。"""
+        """先结算旧正文（期间并行只读预热目标新章原始缓存），再消费等待期间最后一次明确选章。"""
+        handed_off = False
         try:
+            if self.next_target is not None and not self.closing:
+                self._start_settlement_prefetch(self.next_target.chapter)
             await self.settle_before_transition()
             target = self.next_target
             if target is None or self.closing or self.close_task is not None:
                 return
+            if self._settlement_prefetch_uid != target.chapter.uid:
+                self._cancel_settlement_prefetch()
             self.next_target = None
             self.chapter_target = target
             self.pending_cloud_resume = None
@@ -356,8 +489,11 @@ class ReaderScreen(Screen[None]):
             self.resume_plan = None
             # 必须在 start_load() 前复位 transitioning，避免 eager_task_factory 下命中缓存的协程同步早退。
             self.transitioning = False
+            handed_off = True
             self.start_load()
         finally:
+            if not handed_off:
+                self._cancel_settlement_prefetch()
             self.transitioning = self.close_task is not None
 
     def change_chapter(self, offset: int) -> None:
@@ -506,9 +642,11 @@ class ReaderScreen(Screen[None]):
                 except sqlite3.Error as error:
                     self.time_storage_failed(error)
 
-    async def close_reader(self, *, local_only: bool = False) -> None:
-        """冻结当前正文一次；local_only 用于主动登出及会话失效。"""
+    async def close_reader(self, *, local_only: bool = False, close_workspace: bool = True) -> None:
+        """冻结当前正文一次；local_only 用于主动登出及会话失效，close_workspace 控制是否同步等待渲染工作区销毁。"""
         if self.closing:
+            if close_workspace:
+                await self._close_render_workspace()
             return
         if local_only and self.close_task is not None and not self.close_task.done():
             self.close_task.cancel()
@@ -517,10 +655,14 @@ class ReaderScreen(Screen[None]):
         if self.close_task is None:
             self.close_task = asyncio.create_task(self.finish_close(local_only=local_only))
         await asyncio.shield(self.close_task)
+        if close_workspace:
+            await self._close_render_workspace()
 
     async def finish_close(self, *, local_only: bool) -> None:
-        """local_only 决定是否仅本地结算，完成前禁止新的阅读和同步任务。"""
+        """local_only 决定是否仅本地结算，完成前禁止新的阅读、预热和同步任务。"""
         self.cancel_prefetch()
+        self._cancel_settlement_prefetch()
+        self.workers.cancel_group(self, "render-warmup")
         self.transitioning = True
         self.next_target = None
         self.pending_cloud_resume = None
@@ -529,19 +671,21 @@ class ReaderScreen(Screen[None]):
         self.load_version += 1
 
     async def leave_book(self) -> None:
-        """统一结算后返回书架，重复关闭不追加请求。"""
-        await self.close_reader()
+        """统一结算后立即返回书架并彻底销毁会话渲染工作区，重复关闭不追加请求。"""
+        await self.close_reader(close_workspace=False)
         if self in self.app.screen_stack:
             self.app.pop_screen()
+        await self._close_render_workspace()
 
     async def action_back(self) -> None:
         """退出加载页时先展示返回加载态并有界补发，再返回书架。"""
         self.show_loading("正在返回书架…")
         await self.leave_book()
 
-    def on_unmount(self) -> None:
-        """使取消后仍返回的旧任务无法打开新页面。"""
+    async def on_unmount(self) -> None:
+        """使取消后仍返回的旧任务无法打开新页面，并彻底销毁会话渲染工作区与渲染子进程。"""
         self.cancel_prefetch()
+        self._cancel_settlement_prefetch()
         self.reading_clock.pause("离书")
         self.flush_reading_time()
         self.closing = True
@@ -549,6 +693,7 @@ class ReaderScreen(Screen[None]):
         report(self, "chapter", self.load_version, "", cancelled=True)
         report(self, "sync", self.sync_notice_version, "", cancelled=True)
         self.load_version += 1
+        await self._close_render_workspace()
 
     def time_storage_failed(self, error: sqlite3.Error) -> None:
         """记录 error 的安全诊断并明确提示存储失败，不声称时长已经保存。"""

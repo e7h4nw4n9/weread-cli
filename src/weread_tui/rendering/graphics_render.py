@@ -7,16 +7,38 @@ import os
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from weread_tui.core.annotations import Annotation
 from weread_tui.core.diagnostics import LOG_LEVEL_ENV, current_level_name, failure, phase
 from weread_tui.core.positions import ContentAnchor
 from weread_tui.core.positions import PageMap
 from weread_tui.core.positions import PageSpan
+from weread_tui.core.positions import PositionError
 from weread_tui.core.positions import PreparedDocument
 
+if TYPE_CHECKING:
+    from weread_tui.rendering.session_render_cache import CachedRenderEntry
+    from weread_tui.rendering.session_render_cache import RenderFingerprint
+    from weread_tui.rendering.session_render_cache import SessionRenderWorkspace
+
 GRACEFUL_CLOSE_TIMEOUT_SECONDS = 1.0
+_ACTIVE_RENDER_DIRS: set[Path] = set()
+
+
+def register_active_render_dir(directory: Path) -> None:
+    """登记当前进程正在使用的临时渲染目录 directory，避免同进程孤立目录清理误删。"""
+    _ACTIVE_RENDER_DIRS.add(directory.resolve())
+
+
+def unregister_active_render_dir(directory: Path) -> None:
+    """注销已关闭的临时渲染目录 directory。"""
+    _ACTIVE_RENDER_DIRS.discard(directory.resolve())
+
+
+def is_active_render_dir(directory: Path) -> bool:
+    """判断 directory 是否属于当前进程仍在使用的临时渲染目录。"""
+    return directory.resolve() in _ACTIVE_RENDER_DIRS
 
 
 def render_environment() -> dict[str, str]:
@@ -80,6 +102,8 @@ class RenderWorkerProcess:
         self._process: asyncio.subprocess.Process | None = None
         self._creation: asyncio.Task[asyncio.subprocess.Process] | None = None
         self._busy = False
+        self._active_directory: str | None = None
+        self._active_task: asyncio.Task[object] | None = None
 
     @property
     def pid(self) -> int | None:
@@ -182,6 +206,8 @@ class RenderWorkerProcess:
                 failure("render.communication", error)
                 raise error
             self._busy = True
+            self._active_directory = str(job.get("directory", ""))
+            self._active_task = asyncio.current_task()
             try:
                 with phase("render.worker"):
                     stdin.write((json.dumps(job) + "\n").encode())
@@ -245,6 +271,17 @@ class RenderWorkerProcess:
                 raise RenderError("图形渲染通信失败，请重新打开章节。") from communication_error
             finally:
                 self._busy = False
+                self._active_directory = None
+                self._active_task = None
+
+    async def cancel_directory(self, directory: Path) -> None:
+        """若当前长驻子进程正在向 directory 写入渲染产物，立即取消在途请求并终止回收子进程，避免删目录竞态。"""
+        if self._active_directory != str(directory):
+            return
+        task = self._active_task
+        if task is not None and task is not asyncio.current_task() and not task.done():
+            task.cancel()
+        await self._discard_process(force=True)
 
     async def close(self) -> None:
         """停止并回收当前长驻子进程；正在创建句柄时先等待交付再终止回收。"""
@@ -267,18 +304,38 @@ class RenderWorkerProcess:
 
 
 class RenderSession:
-    """一个章节的临时分页目录与位置映射，可独立运行或复用共享长驻渲染子进程。"""
+    """一个章节的临时分页目录与位置映射，可独立运行或复用共享长驻渲染子进程与会话缓存。"""
 
-    def __init__(self, cache_root: Path, *, worker: RenderWorkerProcess | None = None) -> None:
-        """cache_root 保存临时分页文件；worker 可传入共享长驻子进程，未传时创建独立进程。"""
-        cache_root.mkdir(parents=True, exist_ok=True)
-        self._temporary = TemporaryDirectory(prefix="pages-", dir=cache_root)
+    def __init__(
+        self,
+        cache_root: Path,
+        *,
+        worker: RenderWorkerProcess | None = None,
+        workspace: "SessionRenderWorkspace | None" = None,
+    ) -> None:
+        """cache_root 保存临时分页文件；worker/workspace 可传入共享长驻子进程与会话渲染工作区。"""
+        self._workspace = workspace
+        temp_root = workspace.directory if (workspace is not None and not workspace.closed and workspace.directory.is_dir()) else cache_root
+        temp_root.mkdir(parents=True, exist_ok=True)
+        self._temporary = TemporaryDirectory(prefix="pages-", dir=temp_root)
         self.directory = Path(self._temporary.name)
+        register_active_render_dir(self.directory)
         self.page_count = 0
         self.page_map: PageMap | None = None
         self.doc_token: str | None = None
-        self._worker = worker if worker is not None else RenderWorkerProcess()
-        self._owns_worker = worker is None
+        self.cache_hit = False
+        self._fingerprint: "RenderFingerprint | None" = None
+        self._cache_entry: "CachedRenderEntry | None" = None
+        self._cache_generation: int | None = None
+        if worker is not None:
+            self._worker = worker
+            self._owns_worker = False
+        elif workspace is not None:
+            self._worker = workspace.worker
+            self._owns_worker = False
+        else:
+            self._worker = RenderWorkerProcess()
+            self._owns_worker = True
 
     @property
     def has_pdf(self) -> bool:
@@ -290,10 +347,47 @@ class RenderSession:
         (self.directory / "chapter.pdf").unlink(missing_ok=True)
         for path in self.directory.glob("page-*.png"):
             path.unlink(missing_ok=True)
+        self.cache_hit = False
+        self._fingerprint = None
+        self._cache_entry = None
+        self._cache_generation = None
+
+    def cancel_background(self) -> None:
+        """通知关联会话工作区立即取消低优先级后台预渲染，供前台交互让路。"""
+        if self._workspace is not None:
+            self._workspace.cancel_background()
 
     async def _run(self, job: dict[str, Any]) -> dict[str, Any]:
-        """向受控长驻子进程发送带会话目录的渲染任务 job。"""
-        return await self._worker.request({"directory": str(self.directory), **job})
+        """向受控长驻子进程发送带会话目录的渲染任务 job，进入前先抢占取消后台预渲染。"""
+        payload = {"directory": str(self.directory), **job}
+        if self._workspace is not None:
+            async with self._workspace.foreground_operation():
+                return await self._worker.request(payload)
+        return await self._worker.request(payload)
+
+    def _materialize_cached_entry(
+        self,
+        entry: "CachedRenderEntry",
+        *,
+        target_anchor: ContentAnchor | None,
+        landing: Literal["start", "end"],
+        initial_pages: Sequence[int] | None,
+    ) -> None:
+        """将命中工作区缓存的 entry 的临时 PDF 及目标页位图（若存在）链接到当前会话目录。"""
+        assert self._workspace is not None
+        self._workspace.materialize_pdf(entry, self.directory)
+        candidates: list[int] = []
+        if initial_pages is not None:
+            candidates.extend(int(index) for index in initial_pages if 0 <= int(index) < entry.page_count)
+        elif target_anchor is not None and entry.page_map is not None:
+            try:
+                candidates.append(entry.page_map.locate(target_anchor))
+            except PositionError:
+                pass
+        else:
+            candidates.append(entry.page_count - 1 if landing == "end" else 0)
+        for index in dict.fromkeys(candidates):
+            self._workspace.materialize_page(entry, index, self.directory / f"page-{index}.png")
 
     async def paginate(
         self,
@@ -311,11 +405,46 @@ class RenderSession:
         cell_height: int | None = None,
         initial_pages: Sequence[int] | None = None,
         write_pdf: bool = False,
+        book_id: str = "",
+        chapter_uid: str = "",
     ) -> int:
-        """按 source/样式/images/视口排版并切片直出目标可见页，返回总页数并保留位置映射。"""
+        """按 source/样式/images/视口排版并切片直出目标可见页；命中会话渲染缓存时跳过重排。"""
         if self.page_count:
             self._clear_artifacts()
         prepared = source if isinstance(source, PreparedDocument) else None
+        fingerprint: "RenderFingerprint | None" = None
+        generation: int | None = None
+        if self._workspace is not None and prepared is not None:
+            fingerprint = self._workspace.make_fingerprint(
+                revision=prepared.revision,
+                stylesheet=stylesheet,
+                images=images,
+                width=width,
+                height=height,
+                font_size=font_size,
+                line_height=line_height,
+                foreground=foreground,
+                book_id=book_id,
+                chapter_uid=chapter_uid,
+            )
+            entry = self._workspace.get(fingerprint)
+            if entry is not None:
+                self._workspace.cancel_background()
+                self.page_count = entry.page_count
+                self.page_map = entry.page_map
+                self.doc_token = None
+                self.cache_hit = True
+                self._fingerprint = fingerprint
+                self._cache_entry = entry
+                self._cache_generation = self._workspace.chapter_generation(book_id, chapter_uid)
+                self._materialize_cached_entry(
+                    entry,
+                    target_anchor=target_anchor,
+                    landing=landing,
+                    initial_pages=initial_pages,
+                )
+                return self.page_count
+            generation = self._workspace.chapter_generation(book_id, chapter_uid)
         job: dict[str, Any] = {
             "action": "paginate",
             "source": prepared.html if prepared is not None else source,
@@ -352,28 +481,69 @@ class RenderSession:
             annotations,
             cross_chapter_pages,
         ) if prepared is not None else None
+        self._fingerprint = fingerprint
+        self._cache_generation = generation
+        if self._workspace is not None and fingerprint is not None and self.has_pdf:
+            self._cache_entry = self._workspace.store(
+                fingerprint,
+                source_dir=self.directory,
+                page_count=self.page_count,
+                page_map=self.page_map,
+                generation=generation,
+            )
         return self.page_count
 
     async def export_pdf(self) -> Path:
-        """将子进程内存中已排版文档归档为会话临时目录下的完整 chapter.pdf（幂等）。"""
+        """将子进程内存中已排版文档归档为会话临时目录下的完整 chapter.pdf（幂等）并同步至工作区缓存。"""
         path = self.directory / "chapter.pdf"
         if not path.is_file():
             job: dict[str, Any] = {"action": "export_pdf"}
             if self.doc_token is not None:
                 job["doc_token"] = self.doc_token
             await self._run(job)
+        if (
+            path.is_file()
+            and self._workspace is not None
+            and self._fingerprint is not None
+            and self._cache_entry is None
+        ):
+            self._cache_entry = self._workspace.store(
+                self._fingerprint,
+                source_dir=self.directory,
+                page_count=self.page_count,
+                page_map=self.page_map,
+                generation=self._cache_generation,
+            )
         return path
 
     async def page(self, index: int) -> Path:
-        """返回 index 页的已完成图片，优先复用已生成位图，缺失时由长驻进程按需栅格化。"""
+        """返回 index 页的已完成图片，优先复用本会话与工作区缓存位图，缺失时由长驻进程按需栅格化。"""
         if not 0 <= index < self.page_count:
             raise RenderError("页码不在当前章节范围内。")
         path = self.directory / f"page-{index}.png"
-        if not path.is_file():
-            job: dict[str, Any] = {"action": "rasterize", "index": index}
-            if self.doc_token is not None:
-                job["doc_token"] = self.doc_token
-            await self._run(job)
+        if path.is_file():
+            return path
+        if (
+            self._workspace is not None
+            and self._cache_entry is not None
+            and self._workspace.materialize_page(self._cache_entry, index, path)
+        ):
+            return path
+        job: dict[str, Any] = {"action": "rasterize", "index": index}
+        if self.doc_token is not None:
+            job["doc_token"] = self.doc_token
+        await self._run(job)
+        if (
+            path.is_file()
+            and self._workspace is not None
+            and self._fingerprint is not None
+        ):
+            self._workspace.publish_page(
+                self._fingerprint,
+                index,
+                path,
+                generation=self._cache_generation,
+            )
         return path
 
     def keep_pages(self, pages: set[int]) -> None:
@@ -384,7 +554,11 @@ class RenderSession:
                 path.unlink(missing_ok=True)
 
     async def close(self) -> None:
-        """关闭自有子进程（若非共享）并清理该会话的临时目录。"""
+        """终止针对本会话目录的在途子进程写入、关闭自有子进程（若非共享）并清理该会话的临时目录。"""
         if self._owns_worker:
             await self._worker.close()
-        self._temporary.cleanup()
+        else:
+            await self._worker.cancel_directory(self.directory)
+        unregister_active_render_dir(self.directory)
+        if self.directory.exists():
+            self._temporary.cleanup()

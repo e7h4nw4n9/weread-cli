@@ -30,6 +30,7 @@ from weread_tui.reading.reading_clock import ReadingClock
 from weread_tui.rendering.graphics_render import RenderError
 from weread_tui.rendering.graphics_render import RenderSession
 from weread_tui.rendering.graphics_render import RenderWorkerProcess
+from weread_tui.rendering.session_render_cache import SessionRenderWorkspace
 from weread_tui.core.positions import ContentAnchor
 from weread_tui.core.positions import PositionError
 from weread_tui.core.positions import VisibleLine
@@ -84,8 +85,9 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                  landing: Literal["start", "end"] = "start", session_expired: Callable[[], None] | None = None,
                  catalogue_closed: Callable[[], None] | None = None, load_notice: tuple[str, int] | None = None,
                  prefer_cache: bool = True, reading_ready: Callable[[], None] | None = None,
-                 worker: RenderWorkerProcess | None = None) -> None:
-        """provider/document 提供正文，capabilities 描述终端，progress/resume 控制保存及续读，from_start 忽略旧进度，landing 指定无锚点时的首尾落点，chapters 提供目录导航；sync/record_start 控制实际阅读入队，reading_clock/reading_time_status 提供本地计时及状态，prefer_cache 控制原书样式是否优先读取本地缓存，reading_ready 在首帧安装完成后触发一次回调，worker 可注入跨章复用的长驻渲染子进程，阅读及会话回调交由阅读控制器处理，catalogue_closed 通知目录取消。"""
+                 worker: RenderWorkerProcess | None = None,
+                 workspace: SessionRenderWorkspace | None = None) -> None:
+        """provider/document 提供正文，capabilities 描述终端，progress/resume 控制保存及续读，from_start 忽略旧进度，landing 指定无锚点时的首尾落点，chapters 提供目录导航；sync/record_start 控制实际阅读入队，reading_clock/reading_time_status 提供本地计时及状态，prefer_cache 控制原书样式是否优先读取本地缓存，reading_ready 在首帧安装完成后触发一次回调，worker/workspace 可注入跨章复用的长驻子进程与会话渲染工作区，阅读及会话回调交由阅读控制器处理，catalogue_closed 通知目录取消。"""
         super().__init__()
         self.landing = landing
         self.prefer_cache = prefer_cache
@@ -101,10 +103,24 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         self.document = document
         self.chapters = chapters if chapters is not None else [document.chapter]
         self.capabilities = capabilities
-        self.render_worker = worker if worker is not None else RenderWorkerProcess()
-        self._owns_render_worker = worker is None
-        self.session = RenderSession(provider.cache_root.parent / "render", worker=self.render_worker)
+        self.render_workspace = workspace
+        if worker is not None:
+            self.render_worker = worker
+            self._owns_render_worker = False
+        elif workspace is not None:
+            self.render_worker = workspace.worker
+            self._owns_render_worker = False
+        else:
+            self.render_worker = RenderWorkerProcess()
+            self._owns_render_worker = True
+        self.session = RenderSession(
+            provider.cache_root.parent / "render",
+            worker=self.render_worker,
+            workspace=self.render_workspace,
+        )
         self.pending: RenderSession | None = None
+        self._pipeline_busy = False
+        self._settled_event = asyncio.Event()
         self.prepared = prepare_document(document.source, document.format)
         self.resources: ImageResources | None = None
         self.stylesheet: str | None = None
@@ -187,10 +203,45 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         self.ready = True
         self.start_render()
 
+    def _cancel_background_prerender(self) -> None:
+        """前台交互或关闭书页时立即通知工作区取消低优先级后台预渲染。"""
+        if self.render_workspace is not None:
+            self.render_workspace.cancel_background()
+
+    def is_idle_for_prerender(self) -> bool:
+        """判断当前图形书页是否处于稳定可读且无渲染/翻页占用的空闲态，允许低优先级预渲染下一章。"""
+        if not self._can_render() or self.rendering or self._pipeline_busy or not self.has_displayed_content:
+            return False
+        if not self.session.has_pdf or self.pages.viewport_busy or self.pages.user_scroll_pending:
+            return False
+        if self.pages.displayed_row != self.pages.target_row or self.app.screen is not self:
+            return False
+        if self.render_workspace is not None and self.render_workspace.foreground_busy:
+            return False
+        return True
+
+    def prerender_viewport(self) -> tuple[int, int, float, float, str] | None:
+        """当前书页空闲且像素视口有效时，返回下一章预渲染所需的 (宽, 高, 字号, 行距, 前景色)。"""
+        if not self.is_idle_for_prerender():
+            return None
+        area = self.query_one("#graphics-page").content_size
+        width = area.width * self.capabilities.cell_width
+        height = area.height * self.capabilities.cell_height
+        if width < 160 or height < 160:
+            return None
+        return width, height, self.font_size, self.line_height, self.capabilities.foreground
+
+    async def wait_until_settled(self) -> None:
+        """若当前书页已完成首帧展示并正在归档临时 PDF，则等待本次归档收口后再判断空闲态。"""
+        if self._pipeline_busy and not self.rendering and not self.closing:
+            await self._settled_event.wait()
+
     def dismiss(self, result: ChapterTarget | Chapter | str | None = None) -> AwaitComplete:
-        """回传 result 并主动关闭书页前立即标记 closing，避免子树卸载完成前的尺寸回调触发重排。"""
+        """回传 result 并主动关闭书页前立即标记 closing 并取消后台预渲染，避免卸载期竞态。"""
+        self._cancel_background_prerender()
         if self.is_active:
             self.closing = True
+            self._settled_event.set()
         return super().dismiss(result)
 
     def _can_render(self) -> bool:
@@ -227,6 +278,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         """在后台生成当前章节的 PDF 和首张图片。"""
         if not self._can_render():
             return
+        self._cancel_background_prerender()
         self.exit_hint_mode()
         if self.pages.user_scroll_pending and self.pending_scroll_anchor is None:
             lines = self.pages.lines_at(self.pages.target_row)
@@ -236,6 +288,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         if self.reading_clock is not None:
             self.reading_clock.pause("重排")
         self.render_version += 1
+        self._pipeline_busy = True
+        self._settled_event.clear()
         self.render_notice_scope = self.load_notice if not self.has_displayed_content else None
         self.pages.request_layout(self.render_version)
         self.rendering = True
@@ -305,18 +359,23 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
 
     async def render_chapter(self, anchor: ContentAnchor | None, version: int) -> None:
         """按 anchor 排版；首次进入章节免除防抖，重排时通过 version 与 120ms 防抖合并连续输入。"""
-        if self.has_displayed_content or version > 1:
-            await asyncio.sleep(0.12)
-        if version != self.render_version or not self._can_render():
-            return
-        started = monotonic()
-        area = self.query_one("#graphics-page").content_size
-        font_scale, line_height = self.font_scale, self.line_height
-        font_size = self.font_size
-        pending = RenderSession(self.provider.cache_root.parent / "render", worker=self.render_worker)
-        self.pending = pending
+        pending: RenderSession | None = None
         previous: RenderSession | None = None
         try:
+            if self.has_displayed_content or version > 1:
+                await asyncio.sleep(0.12)
+            if version != self.render_version or not self._can_render():
+                return
+            started = monotonic()
+            area = self.query_one("#graphics-page").content_size
+            font_scale, line_height = self.font_scale, self.line_height
+            font_size = self.font_size
+            pending = RenderSession(
+                self.provider.cache_root.parent / "render",
+                worker=self.render_worker,
+                workspace=self.render_workspace,
+            )
+            self.pending = pending
             if not await self._prepare_chapter_assets(version):
                 return
             assert self.resources is not None and self.stylesheet is not None
@@ -329,6 +388,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 target_anchor=anchor,
                 landing=self.landing,
                 cell_height=self.capabilities.cell_height,
+                book_id=self.document.book.book_id,
+                chapter_uid=self.document.chapter.uid,
             )
             if version != self.render_version or self.closing:
                 return
@@ -373,7 +434,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 has_warning = bool(self.resources.missing) or self.stylesheet_failed
                 info("render.completed", book_id=self.document.book.book_id, chapter_uid=self.document.chapter.uid,
                      page_count=pending.page_count, font_scale=font_scale, line_height=line_height,
-                     elapsed_ms=round((monotonic() - started) * 1000))
+                     cache_hit=pending.cache_hit, elapsed_ms=round((monotonic() - started) * 1000))
                 if has_warning:
                     report(self, "render", version, "部分图片或原书样式不可用。", finished=True, level="warning")
                 # 首帧已完整上屏：立刻释放旧会话并恢复交互；先归档完整临时 PDF 再补齐邻页，
@@ -409,13 +470,16 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         finally:
             if previous is not None:
                 await previous.close()
-            if pending is not self.session:
+            if pending is not None and pending is not self.session:
                 await pending.close()
             if self.pending is pending:
                 self.pending = None
-            if version == self.render_version and not self.closing and self.rendering:
-                self.rendering = False
-                self.pages.activate()
+            if version == self.render_version:
+                self._pipeline_busy = False
+                self._settled_event.set()
+                if not self.closing and self.rendering:
+                    self.rendering = False
+                    self.pages.activate()
 
     async def _archive_session_pdf(self, session: RenderSession, version: int) -> None:
         """首帧上屏后在后台将当前已排版文档归档为会话临时 chapter.pdf，保障后续翻页稳定可用。"""
@@ -624,6 +688,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             self.notify("当前没有可继续移动的文字。")
             return
         self.pending_scroll_anchor = None
+        self._cancel_background_prerender()
         self.cursor_anchor = self.reading_anchor = self.pending_cursor_anchor = target.anchor
         if self.pages.cursor_to(target, self.capabilities.foreground):
             self.save_position()
@@ -636,6 +701,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         if self.rendering or not self.pages.page_rows:
             self.notify("正在排版，请稍候。")
             return
+        self._cancel_background_prerender()
         target = self.pages.target_row // self.pages.page_rows + offset
         if 0 <= target < self.session.page_count:
             self.pending_cursor_anchor = None
@@ -803,6 +869,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
 
     def _dispatch_jump(self, target_row: int, *, return_anchor: ContentAnchor | None = None) -> None:
         """跳转到 target_row 并同步状态栏，return_anchor 保留返回时的重排基准锚点。"""
+        self._cancel_background_prerender()
         self.displayed_frame = None
         self._pending_jump_display = True
         self._pending_return_anchor = return_anchor
@@ -888,11 +955,14 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
 
     async def on_unmount(self) -> None:
         """清理终端图像、原生子进程及当前会话的临时文件。"""
+        self._cancel_background_prerender()
         self.exit_hint_mode(refresh_status=False)
         self.jump_stack.clear()
         if self.reading_clock is not None:
             self.reading_clock.pause("加载")
         self.closing = True
+        self._pipeline_busy = False
+        self._settled_event.set()
         report(self, "render", self.render_version, "", cancelled=True)
         self.render_version += 1
         self.workers.cancel_group(self, "graphics")
