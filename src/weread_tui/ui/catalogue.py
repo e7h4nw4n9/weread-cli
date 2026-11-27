@@ -3,19 +3,19 @@
 from collections.abc import Callable
 from textual.app import ComposeResult
 from weread_tui.ui.task_messages import MessageHost, TaskNotice
-from textual.binding import Binding
 from textual.containers import CenterMiddle, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Label, ListItem, ListView, Static
 
 from weread_tui.core.models import Chapter
-from weread_tui.ui.navigation import NavigationList
+from weread_tui.ui.help_screen import HelpScreen
+from weread_tui.ui.navigation import CATALOGUE_BINDINGS, NavigationList
 
 
 class CatalogueScreen(ModalScreen[Chapter | None]):
     """仅返回明确选中的章节；下层阅读操作由模态屏隔离。"""
 
-    BINDINGS = [Binding("escape,q", "cancel", "取消目录", priority=True)]
+    BINDINGS = [*CATALOGUE_BINDINGS]
     DEFAULT_CSS = """
     CatalogueScreen { align: center middle; }
     CatalogueScreen CenterMiddle { width: 100%; height: 100%; }
@@ -65,6 +65,12 @@ class CatalogueScreen(ModalScreen[Chapter | None]):
         if self.activity is not None:
             self.activity()
         self.dismiss(None)
+
+    def action_help(self) -> None:
+        """打开居中模块化帮助弹窗并将目录模块置顶。"""
+        if self.activity is not None:
+            self.activity()
+        self.app.push_screen(HelpScreen(current_module="catalogue", activity=self.activity))
 
     def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
         """目录高亮操作刷新活动时间，继续使用打开前正文的内容量。"""

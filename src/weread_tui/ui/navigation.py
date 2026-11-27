@@ -1,6 +1,7 @@
 """阅读与列表导航键位及帮助，提供统一的 Vim 列表移动与滚动能力。"""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 
 from textual import events
 from textual.binding import Binding
@@ -210,6 +211,44 @@ class VimScroll(VerticalScroll):
             self._double_g.reset()
 
 
+@dataclass(frozen=True)
+class HelpEntry:
+    """单条快捷键帮助项，记录展示按键 key 与中文说明 description。"""
+
+    key: str
+    description: str
+
+
+@dataclass(frozen=True)
+class HelpSection:
+    """按功能模块分组的快捷键帮助节。"""
+
+    module_id: str
+    title: str
+    entries: tuple[HelpEntry, ...]
+
+
+LIST_NAVIGATION_ENTRIES: tuple[HelpEntry, ...] = (
+    HelpEntry("j/k 或 ↑/↓", "向下/向上移动"),
+    HelpEntry("Ctrl+f / Ctrl+b", "向下/向上翻整页（兼容 PageDown/PageUp）"),
+    HelpEntry("Ctrl+d / Ctrl+u", "向下/向上翻半页"),
+    HelpEntry("gg / Home", "跳至顶部"),
+    HelpEntry("G / End", "跳至底部"),
+)
+
+LIBRARY_BINDINGS = [
+    Binding("escape", "back", "退出", key_display="Esc", priority=True),
+    Binding("q", "back", "退出", key_display="q"),
+    Binding("slash", "search", "搜索书名", key_display="/"),
+    Binding("r", "refresh", "刷新书架"),
+    Binding("question_mark", "help", "帮助", key_display="?"),
+]
+
+CATALOGUE_BINDINGS = [
+    Binding("escape,q", "cancel", "取消目录", key_display="Esc/q", priority=True),
+    Binding("question_mark", "help", "帮助", key_display="?"),
+]
+
 READING_BINDINGS = [
     Binding("escape,q", "back", "返回书架", key_display="Esc/q"),
     Binding("t", "catalogue", "目录"),
@@ -231,7 +270,62 @@ GRAPHICS_BINDINGS = [
     Binding("shift+down", "spacing(-0.2)", "缩小行距", key_display="Shift+↓"),
 ]
 
+SEARCH_AND_MODAL_ENTRIES: tuple[HelpEntry, ...] = (
+    HelpEntry("/", "在书架或帮助弹窗顶部展开搜索框"),
+    HelpEntry("Enter / ↓", "搜索框内切回结果列表或帮助内容区"),
+    HelpEntry("Esc", "搜索展开时清空并关闭搜索；否则关闭当前弹窗"),
+    HelpEntry("q / ?", "非输入状态下关闭帮助弹窗"),
+    HelpEntry("j/k · Ctrl+f/b · gg/G", "帮助弹窗内容区 Vim 滚动（支持 Ctrl+d/u）"),
+)
 
-def key_help(bindings: list[Binding]) -> str:
-    """用实际注册的 bindings 生成帮助，避免宣称未交付的功能可用。"""
-    return "\n".join(f"{binding.key_display or binding.key}：{binding.description}" for binding in bindings if binding.show) + "\nCtrl+p：命令面板（退出登录）"
+GLOBAL_HELP_ENTRIES: tuple[HelpEntry, ...] = (
+    HelpEntry("?", "打开居中快捷键帮助弹窗"),
+    HelpEntry("Ctrl+p", "命令面板（书架或阅读页可退出登录）"),
+    HelpEntry("q", "退出应用（非弹窗与非输入状态）"),
+)
+
+
+def _binding_key_display(binding: Binding) -> str:
+    """返回单个绑定 binding 用于帮助展示的按键文案。"""
+    if binding.key_display:
+        return binding.key_display
+    return "Esc" if binding.key == "escape" else binding.key
+
+
+def _entries_from_bindings(bindings: Sequence[Binding]) -> tuple[HelpEntry, ...]:
+    """从真实注册的 bindings 生成帮助条目，并合并同动作同说明的按键展示。"""
+    grouped: dict[tuple[str, str], list[str]] = {}
+    for binding in bindings:
+        if not binding.show:
+            continue
+        identity = (binding.action, binding.description)
+        display = _binding_key_display(binding)
+        keys = grouped.setdefault(identity, [])
+        if display not in keys:
+            keys.append(display)
+    return tuple(HelpEntry("/".join(keys), description) for (_, description), keys in grouped.items())
+
+
+def build_help_sections(current_module: str | None = None) -> list[HelpSection]:
+    """从各界面真实快捷键定义生成全部 6 个帮助模块；若提供 current_module 则将其置顶。"""
+    sections = [
+        HelpSection(
+            "library",
+            "书架",
+            (*LIST_NAVIGATION_ENTRIES, HelpEntry("Enter", "打开选中书籍"), *_entries_from_bindings(LIBRARY_BINDINGS)),
+        ),
+        HelpSection(
+            "catalogue",
+            "目录",
+            (*LIST_NAVIGATION_ENTRIES, HelpEntry("Enter", "从选中章节起点阅读"), *_entries_from_bindings(CATALOGUE_BINDINGS)),
+        ),
+        HelpSection("graphics", "图形阅读", _entries_from_bindings(GRAPHICS_BINDINGS)),
+        HelpSection("loading", "章节加载页", _entries_from_bindings(LOADING_BINDINGS)),
+        HelpSection("search_modal", "搜索与弹窗", SEARCH_AND_MODAL_ENTRIES),
+        HelpSection("global", "通用", GLOBAL_HELP_ENTRIES),
+    ]
+    if current_module is None:
+        return sections
+    pinned = [section for section in sections if section.module_id == current_module]
+    others = [section for section in sections if section.module_id != current_module]
+    return [*pinned, *others]

@@ -36,8 +36,8 @@ from weread_tui.weread.resources import ImageResources
 from weread_tui.core.models import Chapter
 from weread_tui.core.models import ChapterDocument
 from weread_tui.ui.catalogue import CatalogueScreen
+from weread_tui.ui.help_screen import HelpScreen
 from weread_tui.ui.navigation import GRAPHICS_BINDINGS
-from weread_tui.ui.navigation import key_help
 from weread_tui.weread.provider import ProviderError
 from weread_tui.weread.provider import WereadProvider
 from weread_tui.storage.progress import ProgressStore
@@ -561,8 +561,11 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             self.notify("当前未启用云端同步。")
 
     def action_help(self) -> None:
-        """显示与实际图形键位一致的帮助。"""
-        self.notify(key_help(GRAPHICS_BINDINGS), timeout=8)
+        """打开居中模块化帮助弹窗并将图形阅读模块置顶。"""
+        self.app.push_screen(HelpScreen(
+            current_module="graphics",
+            activity=self.reading_clock.activity if self.reading_clock else None,
+        ))
 
     def action_back(self) -> None:
         """关闭书页，由调用者返回书架。"""

@@ -27,8 +27,8 @@ from weread_tui.account.account import AccountService
 from weread_tui.weread.chapter_protocol import ContentError
 from weread_tui.ui.graphics_screen import GraphicsScreen
 from weread_tui.ui.catalogue import CatalogueScreen
+from weread_tui.ui.help_screen import HelpScreen
 from weread_tui.ui.navigation import LOADING_BINDINGS
-from weread_tui.ui.navigation import key_help
 from weread_tui.core.models import Book
 from weread_tui.core.models import Chapter
 from weread_tui.core.models import ChapterDocument
@@ -297,8 +297,8 @@ class ReaderScreen(Screen[None]):
         self.change_chapter(1)
 
     def action_help(self) -> None:
-        """显示加载状态下真正支持的键位。"""
-        self.notify(key_help(LOADING_BINDINGS), timeout=8)
+        """打开居中模块化帮助弹窗并将章节加载页模块置顶。"""
+        self.app.push_screen(HelpScreen(current_module="loading"))
 
     def reading_changed(self) -> None:
         """真实阅读已落盘，重新计算 5 秒停稳窗口。"""

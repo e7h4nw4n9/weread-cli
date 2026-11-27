@@ -5,6 +5,7 @@ import httpx
 import pytest
 from textual.widgets import Header, Footer, Label, Static
 from weread_tui.ui.app import WereadApp
+from weread_tui.ui.help_screen import HelpScreen
 from weread_tui.ui.library import LibraryScreen
 from weread_tui.account.account import AccountService
 from weread_tui.account.credentials import Credentials, CredentialStore
@@ -41,7 +42,11 @@ async def test_minimal_bookshelf_filters_and_aligns_titles(debug: bool) -> None:
         assert not app.screen.query_one('#library-state', Static).display
         await pilot.press('?')
         await pilot.pause()
-        assert any("j/k" in str(widget.content) for widget in app.screen.query("MessageHost Static").results(Static))
+        assert isinstance(app.screen, HelpScreen)
+        assert not app.screen.query(Header) and not app.screen.query(Footer)
+        await pilot.press('escape')
+        await pilot.pause()
+        assert isinstance(app.screen, LibraryScreen)
 
 
 async def test_bookshelf_shows_loading_then_displays_list_at_top_without_shift() -> None:
