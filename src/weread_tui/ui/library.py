@@ -26,7 +26,7 @@ from weread_tui.ui.reader import ReaderScreen
 from weread_tui.ui.navigation import LIBRARY_BINDINGS, NavigationList
 from weread_tui.ui.search import SearchBar, matches_query
 from weread_tui.storage.progress import ProgressStore
-from weread_tui.reading.reading_resume import select_resume
+from weread_tui.reading.reading_resume import ResumePlan, select_resume
 from weread_tui.sync.position_sync import PositionSync
 
 
@@ -140,9 +140,10 @@ class LibraryScreen(Screen[None]):
         loading.styles.offset = (0, 0)
 
     def action_refresh(self) -> None:
-        """刷新前取消旧目录请求，避免已清空的书籍被旧响应填回。"""
+        """刷新前取消旧目录请求并清空会话目录缓存，避免返回陈旧目录或已清空书籍被旧响应填回。"""
         self.notice_version += 1
         self.workers.cancel_group(self, "catalogue")
+        self.provider.clear_session_cache()
         self.run_worker(self.load_books(), group="shelf", exclusive=True)
 
     async def load_books(self) -> None:
@@ -282,7 +283,7 @@ class LibraryScreen(Screen[None]):
             self.run_worker(self.load_chapters(self.books[event.index]), group="catalogue", exclusive=True)
 
     async def load_chapters(self, book: Book) -> None:
-        """获取 book 目录后直接阅读；后一次选书取消前次请求，不在首页渲染章节。"""
+        """并发获取 book 目录与续读决策后直接阅读；后一次选书取消前次请求，不在首页渲染章节。"""
         self.chapters = []
         self.selected_book = None
         version = self.notice_version
@@ -290,20 +291,33 @@ class LibraryScreen(Screen[None]):
         self.show_catalogue_loading()
         self.show_status()
         try:
-            self.chapters = await self.provider.get_chapters(book)
+            resume_result: ResumePlan | BaseException | None = None
+            if self.progress is not None and book.kind == "book" and book.account_id == self.provider.account_id:
+                chapters_result, resume_result = await asyncio.gather(
+                    self.provider.get_chapters(book),
+                    select_resume(self.provider, self.progress, book),
+                    return_exceptions=True,
+                )
+                if isinstance(chapters_result, BaseException):
+                    raise chapters_result
+                self.chapters = chapters_result
+            else:
+                self.chapters = await self.provider.get_chapters(book)
             self.selected_book = book
             if not self.chapters:
                 report(self, "open", version, f"《{book.title}》暂无可读章节。", finished=True, level="warning")
                 return
             if self.progress is not None:
-                try:
-                    plan = await select_resume(self.provider, self.progress, book)
-                except AuthenticationExpired:
-                    raise
-                except ProviderError as error:
-                    warning("library.resume", book_id=book.book_id, exception=type(error).__name__, fallback="start")
+                if isinstance(resume_result, AuthenticationExpired):
+                    raise resume_result
+                if isinstance(resume_result, ProviderError):
+                    warning("library.resume", book_id=book.book_id, exception=type(resume_result).__name__, fallback="start")
                     self.notify("云端进度暂不可用，且没有本地位置；从首章开始。")
-                    plan = None
+                    plan: ResumePlan | None = None
+                elif isinstance(resume_result, BaseException):
+                    raise resume_result
+                else:
+                    plan = resume_result
                 if self.selected_book != book:
                     return
                 if plan is not None:
@@ -418,6 +432,7 @@ class LibraryScreen(Screen[None]):
                 self.query_one("#books", ListView).focus()
             return
         if self.home:
+            await self.provider.aclose()
             self.app.exit()
         else:
             self.app.pop_screen()

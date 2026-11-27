@@ -18,6 +18,7 @@ from weread_tui.weread.chapter_protocol import encode_id
 from weread_tui.account.credentials import Credentials
 from weread_tui.account.credentials import CredentialStore
 from weread_tui.ui.graphics_screen import GraphicsScreen
+from weread_tui.ui.reader import ReaderScreen
 from weread_tui.core.models import Book
 from weread_tui.core.models import Chapter
 from weread_tui.core.models import ChapterDocument
@@ -44,6 +45,7 @@ class CloudScenario:
             self.store.save(document, self.local_anchor, updated_at=local_time)
         self.credentials = CredentialStore()
         self.credentials.save(Credentials(vid="reader", skey="session", api_key="wrk-test"))
+        self.requests: list[str] = []
 
     def app(self) -> WereadApp:
         """为本次启动创建新账号服务，数据库和外部 HTTP 场景保持不变。"""
@@ -51,6 +53,7 @@ class CloudScenario:
 
     def respond(self, request: httpx.Request) -> httpx.Response:
         """request 仅可调用白名单中的读取业务，不允许进度写入或时长上报。"""
+        self.requests.append(request.url.path)
         if self.mode == "offline-all":
             raise httpx.ConnectError("offline", request=request)
         path = request.url.path
@@ -181,3 +184,45 @@ async def test_reopening_graphics_uses_latest_local_position(
         assert isinstance(reopened, GraphicsScreen)
         assert reopened.reading_anchor == latest.anchor
         assert scenario.store.load("reader", "1") == latest
+
+
+async def test_online_local_reopen_hits_raw_cache_while_offline_preserves_local_time_accounting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """在线重开本地续读书籍零正文/样式请求、无离线告警且正常累计在线时长；完全断网仍标记离线并记入本地保留时长。"""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(terminal, "Image", TGPRenderable)
+    monkeypatch.setattr(ReaderScreen, "PREFETCH_DELAY_SECONDS", 5.0)
+    scenario = CloudScenario(tmp_path, "local-new", 200, 150)
+
+    # 首次在线打开填充原始缓存（书架、目录、第 2 章正文与样式）。
+    async with selected_book(scenario):
+        pass
+
+    # 在线重开：本地记录更新，零正文与样式网络请求、不弹离线告警、阅读时长保持在线 current 状态。
+    scenario.requests.clear()
+    async with selected_book(scenario) as (app, pilot, screen):
+        web_chapter_reqs = [path for path in scenario.requests if path.startswith(("/web/reader/", "/web/book/chapter/"))]
+        assert web_chapter_reqs == []
+        assert not screen.document.from_cache
+        assert not screen.provider.using_cache
+        assert all("本地缓存" not in entry.text for entry in app.task_entries.values())
+        reader = next(item for item in app.screen_stack if isinstance(item, ReaderScreen))
+        reader.reading_clock.total += 10.0
+        assert reader.flush_reading_time()
+        online_intervals = scenario.store.time_intervals("reader", "1")
+        assert any(item.interval_id == reader.time_interval and item.status == "current" for item in online_intervals)
+        await pilot.pause()
+
+    # 完全断网重开：保持 from_cache=True、弹出本地缓存提示且阅读时长归入本地保留时长（local）。
+    scenario.mode = "offline-all"
+    async with selected_book(scenario) as (app, pilot, screen):
+        assert screen.document.from_cache is True
+        assert screen.provider.using_cache is True
+        await pilot.pause()
+        assert any("本地缓存" in entry.text for entry in app.task_entries.values())
+        reader = next(item for item in app.screen_stack if isinstance(item, ReaderScreen))
+        reader.reading_clock.total += 5.0
+        assert reader.flush_reading_time()
+        offline_intervals = scenario.store.time_intervals("reader", "1")
+        assert any(item.interval_id == reader.time_interval and item.status == "local" for item in offline_intervals)

@@ -23,11 +23,12 @@ from weread_tui.weread.provider import WereadProvider
 
 @dataclass(frozen=True)
 class ResumePlan:
-    """position 是选中的记录，fallback 保留云端恢复失败时可用的本地记录。"""
+    """position 是选中的记录，fallback 保留云端恢复失败时可用的本地记录，offline_fallback 标记云端查询断网回退。"""
 
     position: ReadingProgress | CloudProgress
     fallback: ReadingProgress | None
     notice: str
+    offline_fallback: bool = False
 
     def local_fallback(self, reason: str) -> "ResumePlan | None":
         """仅在当前来源是云端时按 reason 回退一次，避免循环或覆盖旧记录。"""
@@ -55,7 +56,7 @@ async def select_resume(provider: WereadProvider, store: ProgressStore, book: Bo
         if local is None:
             raise
         warning("library.resume", book_id=book.book_id, exception=type(error).__name__, fallback="local")
-        return ResumePlan(local, None, f"云端位置读取失败：{error} 采用本地阅读位置。")
+        return ResumePlan(local, None, f"云端位置读取失败：{error} 采用本地阅读位置。", offline_fallback=True)
     now = time()
     if cloud is not None and cloud.updated_at is not None and cloud.updated_at > now:
         cloud = replace(cloud, updated_at=None)
@@ -77,13 +78,19 @@ async def select_resume(provider: WereadProvider, store: ProgressStore, book: Bo
 
 
 async def load_resume(provider: WereadProvider, book: Book, chapters: list[Chapter],
-                      plan: ResumePlan) -> tuple[ChapterDocument, ResumePoint, ResumePlan]:
-    """加载 plan 的章节并转换锚点，读取或映射云端失败时只回退一次本地记录。"""
+                      plan: ResumePlan, *, prefer_cache: bool = False) -> tuple[ChapterDocument, ResumePoint, ResumePlan]:
+    """加载 plan 的章节并转换锚点；仅在线正常且采用本地记录时允许 prefer_cache 直通原始缓存。"""
     try:
         chapter = next((chapter for chapter in chapters if chapter.uid == plan.position.chapter_uid), None)
         if chapter is None:
             raise PositionError("保存的章节已不在目录中，旧记录已保留。")
-        document = await provider.get_chapter(book, chapter)
+        use_cache = (
+            prefer_cache
+            and isinstance(plan.position, ReadingProgress)
+            and not plan.offline_fallback
+            and not provider.using_cache
+        )
+        document = await provider.get_chapter(book, chapter, prefer_cache=use_cache)
         position = plan.position
         if isinstance(position, CloudProgress):
             if document.from_cache:
