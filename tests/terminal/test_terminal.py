@@ -32,3 +32,19 @@ def test_unknown_pixel_size_keeps_existing_image_cache(monkeypatch: pytest.Monke
     monkeypatch.setattr(terminal, "get_tiocgwinsz", lambda: (30, 80, 0, 0))
     assert terminal.refresh_terminal_capabilities(Size(80, 30), Size(0, 0)) is None
     assert _terminal.get_cell_size() == _terminal.CellSize(8, 16)
+
+
+def test_tgp_cleanup_sends_spec_compliant_delete_and_frees_image_data(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kitty 图像清理必须发送 a=d,d=I,i=<id>,q=2 以真正释放终端图像存储，避免泄漏淘汰书页。"""
+    from PIL import Image as PillowImage
+    from textual_image.renderable import tgp
+
+    sent: list[dict[str, Any]] = []
+    monkeypatch.setattr(tgp, "_send_tgp_message", lambda **kwargs: sent.append(kwargs))
+
+    renderable = tgp.Image(PillowImage.new("RGBA", (8, 8), (0, 0, 0, 0)))
+    renderable.terminal_image_id = 123456
+    renderable.cleanup()
+
+    assert renderable.terminal_image_id is None
+    assert sent == [{"a": "d", "d": "I", "i": 123456, "q": 2}]

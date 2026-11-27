@@ -6,8 +6,24 @@ from textual.geometry import Size
 from textual_image._terminal import CellSize, get_cell_size
 from textual_image._terminal import get_tiocgwinsz  # type: ignore[attr-defined]  # 平台函数未显式导出。
 from textual_image.renderable import Image
+from textual_image.renderable import tgp as _tgp_module
 from textual_image.renderable.sixel import Image as SixelRenderable
 from textual_image.renderable.tgp import Image as TGPRenderable
+
+
+def _tgp_cleanup_compat(self: TGPRenderable) -> None:
+    """修复 textual-image 0.13.2 误发 a=d,I=<id> 导致 Ghostty 不释放显存的协议缺陷。"""
+    if self.terminal_image_id:
+        _tgp_module._send_tgp_message(a="d", d="I", i=self.terminal_image_id, q=2)
+        self.terminal_image_id = None
+
+
+def patch_tgp_cleanup() -> None:
+    """将 Kitty 图像释放统一适配为标准 a=d,d=I,i=<id>,q=2，集中隔离在终端适配器中。"""
+    TGPRenderable.cleanup = _tgp_cleanup_compat  # type: ignore[method-assign]
+
+
+patch_tgp_cleanup()
 
 
 _terminal_colors = ("#000000", "#ffffff")

@@ -3,8 +3,10 @@
 import asyncio
 import json
 from pathlib import Path
+from typing import Any
 
 import httpx
+import pytest
 from textual.app import App
 from textual.pilot import Pilot
 from textual.widgets import Static
@@ -295,3 +297,73 @@ def test_help_sections_include_annotation_select_and_jump_back() -> None:
     entries = {(entry.key, entry.description) for entry in graphics.entries}
     assert ("c", "选取注释") in entries
     assert ("Ctrl+o/Backspace", "返回原位置") in entries
+
+
+async def test_repeated_annotation_popups_do_not_leak_kitty_storage_or_evict_book_page(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """按 Ghostty graphics_command.zig 语义模拟有界图像存储；反复开关双字母弹窗不得泄漏或淘汰当前书页。"""
+    from textual_image._terminal import CellSize, get_cell_size
+    from textual_image.renderable import tgp as tgp_mod
+    from textual_image.widget import TGPImage
+    from weread_tui.ui import annotation_overlay as ao_mod
+    from weread_tui.ui import continuous_pages as cp_mod
+    from weread_tui.ui import cursor_overlay as co_mod
+
+    monkeypatch.setattr(cp_mod, "Image", TGPImage)
+    monkeypatch.setattr(ao_mod, "Image", TGPImage)
+    monkeypatch.setattr(co_mod, "Image", TGPImage)
+    monkeypatch.setattr(get_cell_size, "_result", CellSize(8, 16), raising=False)
+
+    # 严格复现 Ghostty 解析逻辑：仅 d='I' 且携带小写 i=<image_id> 才释放图像存储；超限按 FIFO 淘汰最老图像。
+    storage_limit = 6
+    live_store: dict[int, bool] = {}
+
+    def ghostty_receive(*, payload: str | None = None, **kwargs: Any) -> None:
+        action = kwargs.get("a")
+        if action == "d":
+            what = kwargs.get("d", "a")
+            if what == "I" and "i" in kwargs:
+                live_store.pop(int(kwargs["i"]), None)
+            return
+        if "i" in kwargs and kwargs.get("m", 0) == 0 and action is None:
+            image_id = int(kwargs["i"])
+            live_store[image_id] = True
+            while len(live_store) > storage_limit:
+                oldest = next(iter(live_store))
+                live_store.pop(oldest)
+
+    monkeypatch.setattr(tgp_mod, "_send_tgp_message", ghostty_receive)
+
+    provider = _make_provider(tmp_path)
+    markers = "".join(
+        f'字<img alt="弹窗-{index}" class="qqreader-footnote" src="../Images/note.png"/>'
+        for index in range(1, 49)
+    )
+    document = ChapterDocument(Book("reader", "1", "测试书"), Chapter("2", "第一章"), f"<p>{markers}</p>", "epub")
+    app = App[None]()
+    async with app.run_test(size=(120, 42)) as pilot:
+        screen = GraphicsScreen(provider, document, TerminalCapabilities(8, 16, True, "#ffffff", "#1e1e2e"))
+        await app.push_screen(screen)
+        await _wait_for_ready(screen, pilot)
+
+        page_widget = screen.pages.images[0]
+        page_image_id = getattr(getattr(page_widget, "_renderable", None), "terminal_image_id", None)
+        assert isinstance(page_image_id, int)
+        assert page_image_id in live_store
+
+        for cycle in range(1, 8):
+            second = chr(ord("a") + (cycle - 1))
+            await pilot.press("c")
+            await pilot.pause(0.03)
+            await pilot.press("a")
+            await pilot.pause(0.03)
+            await pilot.press(second)
+            await pilot.pause(0.03)
+            assert isinstance(app.screen, AnnotationModal)
+            await pilot.press("escape")
+            await pilot.pause(0.03)
+            assert app.screen_stack[-1] is screen
+            assert page_image_id in live_store, f"第 {cycle} 轮关闭弹窗后当前书页图像 {page_image_id} 被终端缓存淘汰"
+            assert len(live_store) <= 3, f"第 {cycle} 轮存在未释放的角标图像泄漏：{live_store}"

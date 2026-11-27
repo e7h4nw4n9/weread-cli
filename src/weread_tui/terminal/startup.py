@@ -134,6 +134,7 @@ def initialize_graphics(terminal: TerminalProbe) -> None:
     setattr(get_cell_size, "_result", CellSize(terminal.cell_width, terminal.cell_height))
     renderable.Image = renderable.TGPImage if terminal.protocol == "kitty" else renderable.SixelImage
 
-    from weread_tui.terminal.terminal import set_terminal_colors
+    from weread_tui.terminal.terminal import patch_tgp_cleanup, set_terminal_colors
 
+    patch_tgp_cleanup()
     set_terminal_colors(terminal.foreground, terminal.background)
