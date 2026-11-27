@@ -84,6 +84,8 @@ class LibraryScreen(Screen[None]):
         self.selected_book: Book | None = None
         self.notice_version = 0
         self.loading_books = False
+        self._refresh_on_resume = False
+        self._rendered_books: list[tuple[str, str, bool]] = []
 
     def compose(self) -> ComposeResult:
         """生成顶部隐藏搜索框、单栏书籍列表、居中加载态与底部调试状态栏。"""
@@ -209,25 +211,28 @@ class LibraryScreen(Screen[None]):
         self.show_status()
 
     async def apply_book_filter(self) -> None:
-        """按当前搜索关键字忽略大小写过滤书架并保持原排序，一次性批量挂载列表项。"""
+        """按当前搜索关键字忽略大小写过滤书架并保持原排序，仅在展示内容变化时批量重建列表。"""
         async with self._filter_lock:
             if not self.is_attached or not self.app.is_running:
                 return
             shelf = self.query_one("#books", ListView)
             selected = self.books[shelf.index] if shelf.index is not None and shelf.index < len(self.books) else None
             self.books = [book for book in self.all_books if matches_query(book.title, self.search_query)]
-            items = [ListItem(Horizontal(
-                Static("📌" if book.pinned else "", classes="book-pin"),
-                Label(book.title, classes="book-title", markup=False), classes="book-row"))
-                for book in self.books]
-            await shelf.clear()
-            if not self.is_attached or not self.app.is_running:
-                return
-            if items:
-                await shelf.extend(items)
+            signature = [(book.book_id, book.title, book.pinned) for book in self.books]
+            if signature != self._rendered_books:
+                items = [ListItem(Horizontal(
+                    Static("📌" if book.pinned else "", classes="book-pin"),
+                    Label(book.title, classes="book-title", markup=False), classes="book-row"))
+                    for book in self.books]
+                await shelf.clear()
                 if not self.is_attached or not self.app.is_running:
                     return
-                shelf.index = next((index for index, book in enumerate(self.books) if selected is not None and book.book_id == selected.book_id), 0)
+                if items:
+                    await shelf.extend(items)
+                    if not self.is_attached or not self.app.is_running:
+                        return
+                    shelf.index = next((index for index, book in enumerate(self.books) if selected is not None and book.book_id == selected.book_id), 0)
+                self._rendered_books = signature
             state = self.query_one("#library-state", Static)
             if not self.all_books:
                 state.update("暂无支持阅读的电子书。")
@@ -240,10 +245,13 @@ class LibraryScreen(Screen[None]):
                 shelf.display = bool(self.books)
 
     def on_screen_resume(self) -> None:
-        """阅读页关闭后重新排序，保留当前高亮书籍和目录；初次进入仍由加载任务负责。"""
+        """仅在阅读页关闭返回书架后重新排序与补传；关闭帮助弹窗不触发书架刷新闪烁。"""
         if self.home and "已失效" in (self.account.web_status, self.account.key_status):
             self.post_message(self.KeyRequired())
             return
+        if not self._refresh_on_resume:
+            return
+        self._refresh_on_resume = False
         if self.all_books and not self.loading_books:
             self.retry_pending_books()
             self.run_worker(self.render_books(), group="shelf", exclusive=True)
@@ -309,10 +317,12 @@ class LibraryScreen(Screen[None]):
                         self.notify("保存的章节已不在目录中；旧记录保留，从首章开始。")
                     else:
                         info("library.open_book", book_id=book.book_id, chapter_uid=saved_chapter.uid, chapters=len(self.chapters))
+                        self._refresh_on_resume = True
                         self.app.push_screen(ReaderScreen(self.provider, self.account, book, saved_chapter, self.chapters,
                                                          progress=self.progress, resume_plan=plan, load_notice=self.load_notice))
                         return
             info("library.open_book", book_id=book.book_id, chapter_uid=self.chapters[0].uid, chapters=len(self.chapters))
+            self._refresh_on_resume = True
             self.app.push_screen(ReaderScreen(self.provider, self.account, book, self.chapters[0], self.chapters,
                                              progress=self.progress, load_notice=self.load_notice))
         except sqlite3.Error as error:

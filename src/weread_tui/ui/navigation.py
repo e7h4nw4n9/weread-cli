@@ -273,19 +273,17 @@ GRAPHICS_BINDINGS = [
     Binding("shift+down", "spacing(-0.2)", "缩小行距", key_display="Shift+↓"),
 ]
 
-SEARCH_AND_MODAL_ENTRIES: tuple[HelpEntry, ...] = (
+GLOBAL_HELP_ENTRIES: tuple[HelpEntry, ...] = (
+    *LIST_NAVIGATION_ENTRIES,
     HelpEntry("/", "在书架、目录或帮助弹窗顶部展开搜索框"),
     HelpEntry("Enter / ↓", "搜索框内切回结果列表或帮助内容区"),
-    HelpEntry("Esc", "搜索展开时清空并关闭搜索；否则关闭当前弹窗"),
-    HelpEntry("q / ?", "非输入状态下关闭帮助弹窗"),
-    HelpEntry("j/k · Ctrl+f/b · gg/G", "帮助弹窗内容区 Vim 滚动（支持 Ctrl+d/u）"),
+    HelpEntry("?", "打开或关闭居中快捷键帮助弹窗"),
+    HelpEntry("Esc", "搜索展开时清空并关闭搜索；否则返回或关闭当前弹窗"),
+    HelpEntry("q", "退出应用、返回书架或关闭当前弹窗（非输入状态）"),
+    HelpEntry("Ctrl+p", "命令面板（书架或阅读页可退出登录）"),
 )
 
-GLOBAL_HELP_ENTRIES: tuple[HelpEntry, ...] = (
-    HelpEntry("?", "打开居中快捷键帮助弹窗"),
-    HelpEntry("Ctrl+p", "命令面板（书架或阅读页可退出登录）"),
-    HelpEntry("q", "退出应用（非弹窗与非输入状态）"),
-)
+_COMMON_HELP_ACTIONS = frozenset({"back", "cancel", "search", "help"})
 
 
 def _binding_key_display(binding: Binding) -> str:
@@ -295,11 +293,15 @@ def _binding_key_display(binding: Binding) -> str:
     return "Esc" if binding.key == "escape" else binding.key
 
 
-def _entries_from_bindings(bindings: Sequence[Binding]) -> tuple[HelpEntry, ...]:
-    """从真实注册的 bindings 生成帮助条目，并合并同动作同说明的按键展示。"""
+def _entries_from_bindings(
+    bindings: Sequence[Binding],
+    *,
+    exclude_actions: frozenset[str] = frozenset(),
+) -> tuple[HelpEntry, ...]:
+    """从真实注册的 bindings 生成帮助条目，排除已归入通用模块的 exclude_actions 并合并同动作按键。"""
     grouped: dict[tuple[str, str], list[str]] = {}
     for binding in bindings:
-        if not binding.show:
+        if not binding.show or binding.action in exclude_actions:
             continue
         identity = (binding.action, binding.description)
         display = _binding_key_display(binding)
@@ -310,21 +312,23 @@ def _entries_from_bindings(bindings: Sequence[Binding]) -> tuple[HelpEntry, ...]
 
 
 def build_help_sections(current_module: str | None = None) -> list[HelpSection]:
-    """从各界面真实快捷键定义生成全部 6 个帮助模块；若提供 current_module 则将其置顶。"""
+    """从各界面真实快捷键定义生成全部帮助模块；若提供 current_module 则将其置顶。"""
     sections = [
         HelpSection(
             "library",
             "书架",
-            (*LIST_NAVIGATION_ENTRIES, HelpEntry("Enter", "打开选中书籍"), *_entries_from_bindings(LIBRARY_BINDINGS)),
+            (HelpEntry("Enter", "打开选中书籍"), *_entries_from_bindings(LIBRARY_BINDINGS, exclude_actions=_COMMON_HELP_ACTIONS)),
         ),
         HelpSection(
             "catalogue",
             "目录",
-            (*LIST_NAVIGATION_ENTRIES, HelpEntry("Enter", "从选中章节起点阅读"), *_entries_from_bindings(CATALOGUE_BINDINGS)),
+            (HelpEntry("Enter", "从选中章节起点阅读"), *_entries_from_bindings(CATALOGUE_BINDINGS, exclude_actions=_COMMON_HELP_ACTIONS)),
         ),
-        HelpSection("graphics", "图形阅读", _entries_from_bindings(GRAPHICS_BINDINGS)),
-        HelpSection("loading", "章节加载页", _entries_from_bindings(LOADING_BINDINGS)),
-        HelpSection("search_modal", "搜索与弹窗", SEARCH_AND_MODAL_ENTRIES),
+        HelpSection(
+            "graphics",
+            "图形阅读",
+            _entries_from_bindings(GRAPHICS_BINDINGS, exclude_actions=_COMMON_HELP_ACTIONS),
+        ),
         HelpSection("global", "通用", GLOBAL_HELP_ENTRIES),
     ]
     if current_module is None:

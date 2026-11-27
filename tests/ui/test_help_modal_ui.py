@@ -27,7 +27,6 @@ from weread_tui.ui.navigation import (
     CATALOGUE_BINDINGS,
     GRAPHICS_BINDINGS,
     LIBRARY_BINDINGS,
-    LOADING_BINDINGS,
     VimScroll,
     build_help_sections,
 )
@@ -97,15 +96,13 @@ async def _reading_app(
         yield app, pilot, store
 
 
-def test_build_help_sections_groups_six_modules_and_pins_current_module() -> None:
-    """帮助数据包含全部 6 个模块，从真实绑定生成，并按当前模块置顶。"""
+def test_build_help_sections_groups_four_modules_and_pins_current_module() -> None:
+    """帮助数据按书架/目录/图形阅读/通用分组，共用键位集中于通用且不含章节加载页模块。"""
     default_sections = build_help_sections()
     assert [section.title for section in default_sections] == [
         "书架",
         "目录",
         "图形阅读",
-        "章节加载页",
-        "搜索与弹窗",
         "通用",
     ]
 
@@ -113,24 +110,27 @@ def test_build_help_sections_groups_six_modules_and_pins_current_module() -> Non
         ("library", "书架"),
         ("catalogue", "目录"),
         ("graphics", "图形阅读"),
-        ("loading", "章节加载页"),
     ):
         pinned = build_help_sections(current_module=module_id)
         assert pinned[0].module_id == module_id
         assert pinned[0].title == expected_title
-        assert len(pinned) == 6
+        assert len(pinned) == 4
 
     sections_by_id = {section.module_id: section for section in default_sections}
+    common_actions = {"back", "cancel", "search", "help"}
     for module_id, bindings in (
         ("library", LIBRARY_BINDINGS),
         ("catalogue", CATALOGUE_BINDINGS),
         ("graphics", GRAPHICS_BINDINGS),
-        ("loading", LOADING_BINDINGS),
     ):
         descriptions = {entry.description for entry in sections_by_id[module_id].entries}
         for binding in bindings:
-            if binding.show:
+            if binding.show and binding.action not in common_actions:
                 assert binding.description in descriptions
+
+    global_keys = " ".join(entry.key for entry in sections_by_id["global"].entries)
+    for token in ("j/k", "Ctrl+f", "Ctrl+b", "Ctrl+d", "Ctrl+u", "gg", "G", "/", "?", "Esc", "q"):
+        assert token in global_keys
 
 
 @pytest.mark.parametrize("size", [(120, 40), (50, 22)])
@@ -155,8 +155,6 @@ async def test_help_modal_centers_fits_parent_and_pins_current_module_badge(size
             "图形阅读 (当前页面)",
             "书架",
             "目录",
-            "章节加载页",
-            "搜索与弹窗",
             "通用",
         ]
 
@@ -250,7 +248,7 @@ async def test_help_modal_debounced_search_focus_return_and_close_shortcuts() ->
 
         # 按模块名匹配：保留该模块全部条目（防抖前不变，防抖后生效）
         await pilot.press(*"图形阅读")
-        assert len(modal.query(".help-section-title")) == 6
+        assert len(modal.query(".help-section-title")) == 4
         await pilot.pause(SearchBar.DEBOUNCE_SECONDS + 0.12)
         section_titles = [str(w.content) for w in modal.query(".help-section-title").results(Static)]
         assert section_titles == ["图形阅读"]
@@ -306,7 +304,7 @@ async def test_help_modal_debounced_search_focus_return_and_close_shortcuts() ->
         assert empty.display
         assert str(empty.content) == "未找到匹配的快捷键。"
 
-        # 搜索展开时按 Esc 先清空并关闭搜索，恢复全部 6 个模块并聚焦内容区，不关闭弹窗
+        # 搜索展开时按 Esc 先清空并关闭搜索，恢复全部 4 个模块并聚焦内容区，不关闭弹窗
         await pilot.press("escape")
         await pilot.pause()
         assert app.screen is modal
@@ -314,7 +312,7 @@ async def test_help_modal_debounced_search_focus_return_and_close_shortcuts() ->
         assert search.value == ""
         assert body.display and not empty.display
         assert app.focused is body
-        assert len(modal.query(".help-section-title")) == 6
+        assert len(modal.query(".help-section-title")) == 4
 
         # 搜索关闭时按 Esc、q、? 均可关闭弹窗
         for close_key in ("escape", "q", "?"):
@@ -352,7 +350,8 @@ async def test_help_modal_opens_from_library_and_loading_screens_with_pinned_mod
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=5)
         assert isinstance(app.screen, LibraryScreen)
 
-        # 书架页按 ? 打开帮助，书架模块置顶标注
+        # 书架页按 ? 打开帮助，书架模块置顶标注；关闭帮助后书架列表不重建闪烁
+        items_before = list(app.screen.query("#books ListItem"))
         await pilot.press("?")
         await pilot.pause()
         assert isinstance(app.screen, HelpScreen)
@@ -360,9 +359,11 @@ async def test_help_modal_opens_from_library_and_loading_screens_with_pinned_mod
         assert titles[0] == "书架 (当前页面)"
         await pilot.press("q")
         await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=5)
         assert isinstance(app.screen, LibraryScreen)
+        assert list(app.screen.query("#books ListItem")) == items_before
 
-        # 打开书籍停留在章节加载页，按 ? 打开帮助，章节加载页模块置顶标注
+        # 打开书籍停留在加载页，按 ? 打开帮助，图形阅读模块置顶标注
         await pilot.press("enter")
         await pilot.pause()
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=5)
@@ -372,7 +373,7 @@ async def test_help_modal_opens_from_library_and_loading_screens_with_pinned_mod
         await pilot.pause()
         assert isinstance(app.screen, HelpScreen)
         titles = [str(w.content) for w in app.screen.query(".help-section-title").results(Static)]
-        assert titles[0] == "章节加载页 (当前页面)"
+        assert titles[0] == "图形阅读 (当前页面)"
         await pilot.press("?")
         await pilot.pause()
         assert isinstance(app.screen, ReaderScreen)

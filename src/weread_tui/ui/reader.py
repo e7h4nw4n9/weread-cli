@@ -372,8 +372,8 @@ class ReaderScreen(Screen[None]):
         self.change_chapter(1)
 
     def action_help(self) -> None:
-        """打开居中模块化帮助弹窗并将章节加载页模块置顶。"""
-        self.app.push_screen(HelpScreen(current_module="loading"))
+        """打开居中模块化帮助弹窗并将图形阅读模块置顶。"""
+        self.app.push_screen(HelpScreen(current_module="graphics"))
 
     def reading_changed(self) -> None:
         """真实阅读已落盘，重新计算 5 秒停稳窗口。"""
