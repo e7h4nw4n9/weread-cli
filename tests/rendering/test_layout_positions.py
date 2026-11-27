@@ -26,7 +26,7 @@ async def test_long_paragraph_anchor_matches_actual_pdf_page(tmp_path: Path, fon
         assert session.page_map is not None
         mapped_page = session.page_map.locate(anchor)
         actual_pages = []
-        with pdfium.PdfDocument(session.directory / "chapter.pdf") as document:
+        with pdfium.PdfDocument(await session.export_pdf()) as document:
             for index in range(len(document)):
                 page = document[index]
                 text = page.get_textpage()
@@ -114,7 +114,7 @@ async def test_missing_image_has_short_placeholder_and_stable_following_anchor(t
             assert not session.page_map.readable_images(0, 0, 400)
             assert session.page_map.locate(anchor) == 0
             assert prepared.source_offset(anchor) == source.index("后续正文")
-        with pdfium.PdfDocument(session.directory / "chapter.pdf") as document:
+        with pdfium.PdfDocument(await session.export_pdf()) as document:
             page = document[0]
             text = page.get_textpage()
             try:
@@ -202,7 +202,7 @@ async def test_qqreader_footnote_renders_compact_marker_and_preserves_anchors(tm
         assert prepared.source_offset(before_anchor) == source.index("前句正文")
         assert prepared.source_offset(after_anchor) == source.index("后句正文")
         assert not session.page_map.readable_images(0, 0, 400)
-        with pdfium.PdfDocument(session.directory / "chapter.pdf") as document:
+        with pdfium.PdfDocument(await session.export_pdf()) as document:
             page = document[0]
             text = page.get_textpage()
             try:

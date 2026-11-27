@@ -98,23 +98,29 @@ async def test_pixel_size_poll_detects_changes_without_resize_event(
 async def test_rapid_settings_only_launch_final_render(
     reading_view: tuple[App[None], Pilot[None], GraphicsScreen], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """reading_view 连续调整字号；monkeypatch 统计真实外部进程，验证防抖效果。"""
+    """reading_view 连续调整字号；monkeypatch 统计真实外部进程，验证防抖效果与长驻复用。"""
     app, pilot, screen = reading_view
+    await screen.render_worker.close()
     spawn = asyncio.create_subprocess_exec
     children: list[asyncio.subprocess.Process] = []
     actions: list[str] = []
 
     async def tracked_spawn(*command: str, **options: Any) -> asyncio.subprocess.Process:
-        """按 command/options 启动真实子进程并记录其退出状态。"""
+        """按 command/options 启动真实长驻子进程并在管道边界记录逐行任务动作。"""
         process = await spawn(*command, **options)
         children.append(process)
-        communicate = process.communicate
-        async def receive(input: bytes | None = None) -> tuple[bytes, bytes]:
+        stdin = process.stdin
+        assert stdin is not None
+        original_write = stdin.write
+
+        def record_write(data: bytes) -> None:
             """在真实进程输入边界区分分页与按需邻页任务，不限制合法的栅格化数量。"""
-            assert input is not None
-            actions.append(json.loads(input)["action"])
-            return await communicate(input)
-        monkeypatch.setattr(process, "communicate", receive)
+            for raw in data.splitlines():
+                if raw.strip():
+                    actions.append(json.loads(raw)["action"])
+            original_write(data)
+
+        monkeypatch.setattr(stdin, "write", record_write)
         return process
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", tracked_spawn)
@@ -124,8 +130,10 @@ async def test_rapid_settings_only_launch_final_render(
     await asyncio.wait_for(app.workers.wait_for_complete(), 15)
     assert screen.rendered_settings == (1.2, 1.6)
     assert actions.count("paginate") == 1
+    assert len(children) == 1
+    await pilot.press("escape")
+    await pilot.pause()
     assert all(child.returncode == 0 for child in children)
-    assert children[0].returncode == 0
 
 
 @pytest.mark.parametrize("partial_output", [False, True])
@@ -135,6 +143,7 @@ async def test_native_crash_keeps_current_page_and_next_attempt_recovers(
 ) -> None:
     """reading_view 保留可读页；monkeypatch 模拟崩溃，partial_output 决定是否输出半截结果。"""
     app, pilot, screen = reading_view
+    await screen.render_worker.close()
     spawn = asyncio.create_subprocess_exec
     children: list[asyncio.subprocess.Process] = []
     previous = screen.session
@@ -142,7 +151,11 @@ async def test_native_crash_keeps_current_page_and_next_attempt_recovers(
     async def crash_once(*command: str, **options: Any) -> asyncio.subprocess.Process:
         """第一次 command 用异常退出进程代替，后续 options 交给真实渲染器。"""
         if not children:
-            program = 'print("{"); raise SystemExit(1)' if partial_output else "raise SystemExit(1)"
+            program = (
+                'import sys; sys.stdin.readline(); print("{", end="", flush=True); raise SystemExit(1)'
+                if partial_output
+                else "import sys; sys.stdin.readline(); raise SystemExit(1)"
+            )
             process = await spawn(sys.executable, "-c", program, **options)
         else:
             process = await spawn(*command, **options)
@@ -161,6 +174,8 @@ async def test_native_crash_keeps_current_page_and_next_attempt_recovers(
     assert screen.rendered_settings == (1.1, 1.6)
     assert screen.session is not previous
     assert not previous.directory.exists()
+    await pilot.press("escape")
+    await pilot.pause()
     assert all(child.returncode is not None for child in children)
 
 
@@ -168,38 +183,36 @@ async def test_native_crash_keeps_current_page_and_next_attempt_recovers(
 async def test_late_result_cannot_replace_new_settings(
     reading_view: tuple[App[None], Pilot[None], GraphicsScreen], monkeypatch: pytest.MonkeyPatch, old_error: bool,
 ) -> None:
-    """reading_view 启动新排版；monkeypatch 延迟旧外部响应，old_error 区分旧结果与旧错误。"""
+    """reading_view 启动新排版；延迟旧外部响应交付，old_error 区分旧结果与旧错误。"""
+    from weread_tui.rendering.graphics_render import RenderError
+
     app, pilot, screen = reading_view
-    spawn = asyncio.create_subprocess_exec
     old_ready, release_old, latest_ready = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    children: list[asyncio.subprocess.Process] = []
+    original_request = screen.render_worker.request
+    paginate_calls = 0
 
-    async def delayed_output(*command: str, **options: Any) -> asyncio.subprocess.Process:
-        """command/options 交给真实进程，仅模拟外部完成通知在取消后才到达。"""
-        process = await spawn(*command, **options)
-        first = not children
-        children.append(process)
-        communicate = process.communicate
-
-        async def receive(input: bytes | None = None) -> tuple[bytes, bytes]:
-            """向原生进程发送 input，旧响应延迟到新版页面已经显示之后。"""
-            result = await communicate(input)
-            if first:
-                old_ready.set()
+    async def delayed_request(job: dict[str, Any]) -> dict[str, Any]:
+        """将 job 交给真实长驻进程，仅模拟首个分页完成结果在新版显示后才迟到返回。"""
+        nonlocal paginate_calls
+        is_first_paginate = False
+        if job.get("action") == "paginate":
+            paginate_calls += 1
+            is_first_paginate = paginate_calls == 1
+        result = await original_request(job)
+        if is_first_paginate:
+            old_ready.set()
+            while not release_old.is_set():
                 try:
                     await release_old.wait()
                 except asyncio.CancelledError:
-                    await release_old.wait()
-                if old_error:
-                    return b'{"error":"late failure"}', b""
-            else:
-                latest_ready.set()
-            return result
+                    pass
+            if old_error:
+                raise RenderError("late failure")
+        elif job.get("action") == "paginate":
+            latest_ready.set()
+        return result
 
-        monkeypatch.setattr(process, "communicate", receive)
-        return process
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", delayed_output)
+    monkeypatch.setattr(screen.render_worker, "request", delayed_request)
     try:
         await pilot.press("plus")
         await asyncio.wait_for(old_ready.wait(), 10)
@@ -218,7 +231,6 @@ async def test_late_result_cannot_replace_new_settings(
         assert screen.session is latest
         assert screen.pending is None
         assert list((screen.provider.cache_root.parent / "render").iterdir()) == [latest.directory]
-        assert all(child.returncode is not None for child in children)
     finally:
         release_old.set()
 
@@ -245,42 +257,36 @@ async def test_close_during_debounce_does_not_launch_process(
 async def test_late_neighbour_page_cannot_delete_current_image(
     reading_view: tuple[App[None], Pilot[None], GraphicsScreen], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """reading_view 已翻到新位置时，monkeypatch 延迟的旧邻页完成不能清理新图像。"""
+    """reading_view 已翻到新位置时，延迟的旧邻页完成不能清理新图像。"""
     app, pilot, screen = reading_view
-    spawn = asyncio.create_subprocess_exec
     old_ready, release_old = asyncio.Event(), asyncio.Event()
-    first = True
+    original_request = screen.render_worker.request
+    delayed_once = False
 
-    async def delay_first_output(*command: str, **options: Any) -> asyncio.subprocess.Process:
-        """只延迟首个 command 的输出交付，后续 options 保持正常渲染。"""
-        nonlocal first
-        process = await spawn(*command, **options)
-        if first:
-            first = False
-            communicate = process.communicate
+    async def delay_first_rasterize(job: dict[str, Any]) -> dict[str, Any]:
+        """仅延迟首个邻页 rasterize 完成通知，其余任务由真实长驻进程正常返回。"""
+        nonlocal delayed_once
+        delay_this = not delayed_once and job.get("action") == "rasterize"
+        if delay_this:
+            delayed_once = True
+        result = await original_request(job)
+        if delay_this:
+            old_ready.set()
+            while not release_old.is_set():
+                try:
+                    await release_old.wait()
+                except asyncio.CancelledError:
+                    pass
+        return result
 
-            async def receive(input: bytes | None = None) -> tuple[bytes, bytes]:
-                """input 交给旧邻页进程，完成结果在新页面显示后交付。"""
-                result = await communicate(input)
-                old_ready.set()
-                while not release_old.is_set():
-                    try:
-                        await release_old.wait()
-                    except asyncio.CancelledError:
-                        pass
-                return result
-
-            monkeypatch.setattr(process, "communicate", receive)
-        return process
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", delay_first_output)
+    monkeypatch.setattr(screen.render_worker, "request", delay_first_rasterize)
     try:
         await pilot.press("l")
         await asyncio.wait_for(old_ready.wait(), 10)
         await pilot.press("plus")
 
         async def wait_for_reflow() -> None:
-            """新排版使用独立会话，不等待旧邻页的延迟响应。"""
+            """新排版完成重排，不等待旧邻页的延迟通知。"""
             while screen.rendered_settings != (1.1, 1.6):
                 await asyncio.sleep(0.01)
 

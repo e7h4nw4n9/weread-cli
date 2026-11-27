@@ -29,6 +29,7 @@ from weread_tui.weread.chapter_protocol import ContentError
 from weread_tui.reading.reading_clock import ReadingClock
 from weread_tui.rendering.graphics_render import RenderError
 from weread_tui.rendering.graphics_render import RenderSession
+from weread_tui.rendering.graphics_render import RenderWorkerProcess
 from weread_tui.core.positions import ContentAnchor
 from weread_tui.core.positions import PositionError
 from weread_tui.core.positions import VisibleLine
@@ -82,8 +83,9 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                  reading_time_status: Callable[[], str] | None = None, retry_sync: Callable[[], None] | None = None,
                  landing: Literal["start", "end"] = "start", session_expired: Callable[[], None] | None = None,
                  catalogue_closed: Callable[[], None] | None = None, load_notice: tuple[str, int] | None = None,
-                 prefer_cache: bool = True, reading_ready: Callable[[], None] | None = None) -> None:
-        """provider/document 提供正文，capabilities 描述终端，progress/resume 控制保存及续读，from_start 忽略旧进度，landing 指定无锚点时的首尾落点，chapters 提供目录导航；sync/record_start 控制实际阅读入队，reading_clock/reading_time_status 提供本地计时及状态，prefer_cache 控制原书样式是否优先读取本地缓存，reading_ready 在首帧安装完成后触发一次回调，阅读及会话回调交由阅读控制器处理，catalogue_closed 通知目录取消。"""
+                 prefer_cache: bool = True, reading_ready: Callable[[], None] | None = None,
+                 worker: RenderWorkerProcess | None = None) -> None:
+        """provider/document 提供正文，capabilities 描述终端，progress/resume 控制保存及续读，from_start 忽略旧进度，landing 指定无锚点时的首尾落点，chapters 提供目录导航；sync/record_start 控制实际阅读入队，reading_clock/reading_time_status 提供本地计时及状态，prefer_cache 控制原书样式是否优先读取本地缓存，reading_ready 在首帧安装完成后触发一次回调，worker 可注入跨章复用的长驻渲染子进程，阅读及会话回调交由阅读控制器处理，catalogue_closed 通知目录取消。"""
         super().__init__()
         self.landing = landing
         self.prefer_cache = prefer_cache
@@ -99,7 +101,9 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         self.document = document
         self.chapters = chapters if chapters is not None else [document.chapter]
         self.capabilities = capabilities
-        self.session = RenderSession(provider.cache_root.parent / "render")
+        self.render_worker = worker if worker is not None else RenderWorkerProcess()
+        self._owns_render_worker = worker is None
+        self.session = RenderSession(provider.cache_root.parent / "render", worker=self.render_worker)
         self.pending: RenderSession | None = None
         self.prepared = prepare_document(document.source, document.format)
         self.resources: ImageResources | None = None
@@ -172,10 +176,16 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         yield debug_bar
 
     def on_mount(self) -> None:
-        """等待首次布局完成，再测量可用阅读区域。"""
-        self.ready = True
+        """等待首次布局完成，再测量可用阅读区域并启动首代次排版。"""
         self.set_interval(0.5, self.check_terminal_size)
-        self.call_after_refresh(self.start_render)
+        self.call_after_refresh(self._begin_initial_render)
+
+    def _begin_initial_render(self) -> None:
+        """首次布局刷新完成后启用尺寸重排监听并立即启动首代次排版，避免挂载初始 Resize 重复触发。"""
+        if not self._can_render():
+            return
+        self.ready = True
+        self.start_render()
 
     def dismiss(self, result: ChapterTarget | Chapter | str | None = None) -> AwaitComplete:
         """回传 result 并主动关闭书页前立即标记 closing，避免子树卸载完成前的尺寸回调触发重排。"""
@@ -235,44 +245,90 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         work: WorkType[None] = partial(self.render_chapter, self.reading_anchor, self.render_version)
         self.run_worker(work, group="graphics", exclusive=True)
 
+    async def _prepare_chapter_assets(self, version: int) -> bool:
+        """并发准备当前章的正文插图与原书样式，保持单边失败降级语义；过期或关闭时返回 False。"""
+        images_task: asyncio.Task[ImageResources] | None = (
+            asyncio.create_task(self.provider.get_images(self.document))
+            if self.resources is None else None
+        )
+        stylesheet_task: asyncio.Task[str] | None = (
+            asyncio.create_task(self.provider.get_stylesheet(self.document, prefer_cache=self.prefer_cache))
+            if self.stylesheet is None else None
+        )
+        tasks: list[asyncio.Task[object]] = [
+            task for task in (images_task, stylesheet_task) if task is not None
+        ]
+        if not tasks:
+            return True
+        try:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        for task in tasks:
+            if task.cancelled():
+                raise asyncio.CancelledError()
+            error = task.exception()
+            if isinstance(error, BaseException) and not isinstance(error, Exception):
+                raise error
+        if version != self.render_version or self.closing:
+            return False
+        for task in tasks:
+            error = task.exception()
+            if isinstance(error, WebSessionExpired):
+                raise error
+        if images_task is not None:
+            image_error = images_task.exception()
+            if image_error is not None:
+                raise image_error
+            self.resources = images_task.result()
+            if self.resources.missing:
+                warning("render.images", book_id=self.document.book.book_id, chapter_uid=self.document.chapter.uid,
+                        missing_count=len(self.resources.missing),
+                        total_count=len(self.resources.paths) + len(self.resources.missing))
+                report(self, "render", version, f"{len(self.resources.missing)} 张图片不可用，继续排版…", level="warning")
+        if stylesheet_task is not None:
+            style_error = stylesheet_task.exception()
+            if style_error is None:
+                self.stylesheet = stylesheet_task.result()
+            elif isinstance(style_error, ContentError):
+                failure("render.stylesheet", style_error)
+                self.stylesheet = ""
+                self.stylesheet_failed = True
+                report(self, "render", version, "原书样式暂不可用，采用默认排版…", level="warning")
+            else:
+                raise style_error
+        return True
+
     async def render_chapter(self, anchor: ContentAnchor | None, version: int) -> None:
-        """按 anchor 重排；version 隔离过期结果，短暂等待合并连续输入。"""
-        await asyncio.sleep(0.12)
+        """按 anchor 排版；首次进入章节免除防抖，重排时通过 version 与 120ms 防抖合并连续输入。"""
+        if self.has_displayed_content or version > 1:
+            await asyncio.sleep(0.12)
         if version != self.render_version or not self._can_render():
             return
         started = monotonic()
         area = self.query_one("#graphics-page").content_size
         font_scale, line_height = self.font_scale, self.line_height
         font_size = self.font_size
-        pending = RenderSession(self.provider.cache_root.parent / "render")
+        pending = RenderSession(self.provider.cache_root.parent / "render", worker=self.render_worker)
         self.pending = pending
         previous: RenderSession | None = None
         try:
-            if self.resources is None:
-                self.resources = await self.provider.get_images(self.document)
-                if self.resources.missing:
-                    warning("render.images", book_id=self.document.book.book_id, chapter_uid=self.document.chapter.uid,
-                            missing_count=len(self.resources.missing),
-                            total_count=len(self.resources.paths) + len(self.resources.missing))
-                    report(self, "render", version, f"{len(self.resources.missing)} 张图片不可用，继续排版…", level="warning")
-            if self.stylesheet is None:
-                try:
-                    self.stylesheet = await self.provider.get_stylesheet(self.document, prefer_cache=self.prefer_cache)
-                except WebSessionExpired:
-                    raise
-                except ContentError as error:
-                    if version != self.render_version or self.closing:
-                        return
-                    failure("render.stylesheet", error)
-                    self.stylesheet = ""
-                    self.stylesheet_failed = True
-                    report(self, "render", version, "原书样式暂不可用，采用默认排版…", level="warning")
+            if not await self._prepare_chapter_assets(version):
+                return
+            assert self.resources is not None and self.stylesheet is not None
             await pending.paginate(
                 self.prepared, stylesheet=self.stylesheet, images=self.resources.paths,
                 width=area.width * self.capabilities.cell_width,
                 height=area.height * self.capabilities.cell_height,
                 font_size=font_size, line_height=line_height,
                 foreground=self.capabilities.foreground,
+                target_anchor=anchor,
+                landing=self.landing,
+                cell_height=self.capabilities.cell_height,
             )
             if version != self.render_version or self.closing:
                 return
@@ -300,7 +356,9 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             self.session = pending
             self.current_page = self.target_page = row // area.height
             self.reading_anchor = anchor if anchor is not None else pending.page_map.first_anchor(index)
-            await self.pages.install(pending, area.height, self.capabilities.cell_height, version, row, paths)
+            resident = await self.pages.install(
+                pending, area.height, self.capabilities.cell_height, version, row, paths, start_neighbors=False
+            )
             if version == self.render_version and self._can_render():
                 for loading in self.query("#graphics-loading").results(LoadingState):
                     loading.hide()
@@ -318,6 +376,20 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                      elapsed_ms=round((monotonic() - started) * 1000))
                 if has_warning:
                     report(self, "render", version, "部分图片或原书样式不可用。", finished=True, level="warning")
+                # 首帧已完整上屏：立刻释放旧会话并恢复交互；先归档完整临时 PDF 再补齐邻页，
+                # 避免邻页任务被快速翻页取消时连带销毁尚未归档的内存文档。
+                if previous is not None:
+                    await previous.close()
+                    previous = None
+                if self.pending is pending:
+                    self.pending = None
+                self.rendering = False
+                self.pages.activate()
+                view_version = self.pages.view_version
+                await self._archive_session_pdf(pending, version)
+                if (version == self.render_version and not self.closing
+                        and pending is self.session and view_version == self.pages.view_version):
+                    await self.pages.warm_neighbors(pending, resident, version, view_version)
         except WebSessionExpired as error:
             if version == self.render_version and not self.closing:
                 for loading in self.query("#graphics-loading").results(LoadingState):
@@ -341,9 +413,19 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 await pending.close()
             if self.pending is pending:
                 self.pending = None
-            if version == self.render_version and not self.closing:
+            if version == self.render_version and not self.closing and self.rendering:
                 self.rendering = False
                 self.pages.activate()
+
+    async def _archive_session_pdf(self, session: RenderSession, version: int) -> None:
+        """首帧上屏后在后台将当前已排版文档归档为会话临时 chapter.pdf，保障后续翻页稳定可用。"""
+        if self.closing or version != self.render_version or session is not self.session or session.has_pdf:
+            return
+        try:
+            await session.export_pdf()
+        except RenderError as error:
+            if version == self.render_version and not self.closing and session is self.session:
+                failure("render.export_pdf", error)
 
     def update_status(self) -> None:
         """顶部只显示当前章节、页码与轻量注释状态，--debug 模式下将阅读时长写入底部状态栏。"""
@@ -818,3 +900,5 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         if self.pending is not None:
             await self.pending.close()
         await self.session.close()
+        if self._owns_render_worker:
+            await self.render_worker.close()

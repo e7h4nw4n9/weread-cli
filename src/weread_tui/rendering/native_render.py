@@ -1,8 +1,10 @@
-"""仅由子进程加载的 XHTML/CSS 分页实现。"""
+"""仅由子进程加载的 XHTML/CSS 分页实现与目标页切片栅格化。"""
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote, urljoin
+from uuid import uuid4
 
 from PIL import Image
 from weasyprint import CSS, HTML  # type: ignore[import-untyped]
@@ -15,6 +17,19 @@ from weread_tui.rendering.book_style import normalize_stylesheet
 from weread_tui.rendering.layout_positions import page_annotations, page_spans
 
 BASE_URL = "https://weread.invalid/"
+PNG_COMPRESS_LEVEL = 1
+
+
+@dataclass
+class _RenderedDocument:
+    """长驻子进程内存中保留的最近一次已排版文档，用于切片栅格化与延迟归档完整 PDF。"""
+
+    token: str
+    directory: Path
+    document: Any
+
+
+_cached_document: _RenderedDocument | None = None
 
 
 def resource_url(reference: str) -> str:
@@ -151,8 +166,111 @@ def _normalize_document_styles(element: Any) -> None:
         _normalize_document_styles(child)
 
 
-def paginate(job: dict[str, Any]) -> tuple[int, list[dict[str, Any]], list[dict[str, Any]], list[int]]:
-    """按 job 中的源文档、缓存资源和像素视口生成分页 PDF、字符区间、可交互注释与跨章链接页码。"""
+def _select_target_pages(page_count: int, spans: list[dict[str, Any]], job: dict[str, Any]) -> list[int]:
+    """根据 job 的显式初始页、目标阅读锚点或首尾落点提示计算首帧需要栅格化的页码列表。"""
+    initial = job.get("initial_pages")
+    if isinstance(initial, list):
+        selected = list(dict.fromkeys(int(item) for item in initial if type(item) is int and 0 <= item < page_count))
+        if selected:
+            return selected
+
+    fallback = [page_count - 1] if job.get("landing") == "end" else [0]
+    raw_anchor = job.get("target_anchor")
+    if not isinstance(raw_anchor, dict):
+        return fallback
+    run_id = raw_anchor.get("run_id")
+    text_offset = raw_anchor.get("text_offset")
+    if not isinstance(run_id, str) or type(text_offset) is not int:
+        return fallback
+
+    matched = next(
+        (span for span in spans if span["run_id"] == run_id and int(span["start"]) <= text_offset < int(span["end"])),
+        None,
+    )
+    if matched is None:
+        return fallback
+
+    page = int(matched["page"])
+    line_id = int(matched.get("line", -1))
+    if line_id >= 0:
+        line_top = min(
+            float(span.get("top", 0.0))
+            for span in spans
+            if int(span["page"]) == page and int(span.get("line", -1)) == line_id
+        )
+    else:
+        line_top = float(matched.get("top", 0.0))
+
+    cell_height = job.get("cell_height")
+    height = int(job["height"])
+    if type(cell_height) is int and cell_height > 0 and height >= cell_height:
+        page_rows = height // cell_height
+        row = max(0, min(page * page_rows + int(line_top // cell_height), (page_count - 1) * page_rows))
+        first = min(row // page_rows, page_count - 1)
+        last = min((row + page_rows - 1) // page_rows, page_count - 1)
+        return list(range(first, last + 1))
+
+    if line_top > 0 and page + 1 < page_count:
+        return [page, page + 1]
+    return [page]
+
+
+def rasterize_pdf_pages(source: Path | bytes, directory: Path, page_indices: list[int], *, sliced: bool = False) -> None:
+    """将 PDF source 中的 page_indices 页栅格化保存到 directory；sliced 表示 source 仅含切片后的目标页。"""
+    import pypdfium2 as pdfium  # type: ignore[import-untyped]
+
+    with pdfium.PdfDocument(source) as pdf:
+        for position, target_index in enumerate(page_indices):
+            pdf_index = position if sliced else target_index
+            page = pdf[pdf_index]
+            bitmap = page.render(scale=4 / 3, fill_color=(0, 0, 0, 0))
+            image = bitmap.to_pil()
+            try:
+                path = directory / f"page-{target_index}.png"
+                temporary = path.with_suffix(".tmp")
+                image.save(temporary, format="PNG", compress_level=PNG_COMPRESS_LEVEL)
+                temporary.replace(path)
+            finally:
+                image.close()
+                bitmap.close()
+                page.close()
+
+
+def _require_cached_document(directory: Path, doc_token: str | None) -> _RenderedDocument:
+    """校验并返回与 directory 和 doc_token 匹配的内存已排版文档。"""
+    cached = _cached_document
+    if cached is None or cached.directory != directory:
+        raise ValueError("当前内存排版文档不可用，无法执行切片或归档。")
+    if doc_token is not None and cached.token != doc_token:
+        raise ValueError("内存排版文档令牌不匹配，无法执行切片或归档。")
+    return cached
+
+
+def export_pdf(directory: Path, doc_token: str | None = None) -> bool:
+    """将内存中与 directory/doc_token 对应的已排版文档原子归档为完整临时 chapter.pdf。"""
+    path = directory / "chapter.pdf"
+    if path.is_file():
+        return True
+    cached = _require_cached_document(directory, doc_token)
+    temporary = path.with_suffix(".tmp")
+    cached.document.write_pdf(temporary)
+    temporary.replace(path)
+    return True
+
+
+def rasterize_cached_page(directory: Path, index: int, doc_token: str | None = None) -> None:
+    """在 chapter.pdf 尚未写盘前，直接对内存中已排版文档的第 index 页切片并即时栅格化。"""
+    cached = _require_cached_document(directory, doc_token)
+    if not 0 <= index < len(cached.document.pages):
+        raise ValueError("页码超出当前内存排版文档范围。")
+    sliced_pdf: bytes = cached.document.copy([cached.document.pages[index]]).write_pdf()
+    rasterize_pdf_pages(sliced_pdf, directory, [index], sliced=True)
+
+
+def paginate(job: dict[str, Any], *, write_full_pdf: bool = False) -> dict[str, Any]:
+    """按 job 中的源文档、缓存资源和视口排版并切片栅格化目标页；write_full_pdf 控制是否同步写出完整 PDF。"""
+    global _cached_document
+
     width, height = int(job["width"]), int(job["height"])
     if width < 160 or height < 160:
         raise ValueError("阅读区域太小，请扩大终端窗口后重试。")
@@ -187,8 +305,7 @@ def paginate(job: dict[str, Any]) -> tuple[int, list[dict[str, Any]], list[dict[
         stylesheets=[CSS(string=book_stylesheet, base_url=BASE_URL, url_fetcher=fetcher), CSS(string=css)],
         presentational_hints=True,
     )
-    path = Path(job["directory"]) / "chapter.pdf"
-    temporary = path.with_suffix(".tmp")
+    directory = Path(job["directory"])
     # 从最终布局读取区间，首字下沉也按实际字符参与映射。
     spans = page_spans(document, job["runs"]) if job.get("runs") is not None else []
     annotations, cross_chapter_pages = page_annotations(document, candidates)
@@ -202,6 +319,24 @@ def paginate(job: dict[str, Any]) -> tuple[int, list[dict[str, Any]], list[dict[
             cross_chapter_pages=len(cross_chapter_pages),
             **stats,
         )
-    document.write_pdf(temporary)
-    temporary.replace(path)
-    return len(document.pages), spans, annotations, cross_chapter_pages
+    page_count = len(document.pages)
+    target_pages = _select_target_pages(page_count, spans, job)
+    doc_token = uuid4().hex
+    _cached_document = _RenderedDocument(doc_token, directory, document)
+    if write_full_pdf:
+        path = directory / "chapter.pdf"
+        temporary = path.with_suffix(".tmp")
+        document.write_pdf(temporary)
+        temporary.replace(path)
+        rasterize_pdf_pages(path, directory, target_pages, sliced=False)
+    else:
+        sliced_pdf: bytes = document.copy([document.pages[index] for index in target_pages]).write_pdf()
+        rasterize_pdf_pages(sliced_pdf, directory, target_pages, sliced=True)
+    return {
+        "page_count": page_count,
+        "spans": spans,
+        "annotations": annotations,
+        "cross_chapter_pages": cross_chapter_pages,
+        "doc_token": doc_token,
+        "rasterized_pages": target_pages,
+    }

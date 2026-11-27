@@ -218,8 +218,9 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
                                             self.readable_images_at(row) if available else []))
 
     async def install(self, session: RenderSession, page_rows: int, cell_height: int,
-                      generation: int, row: int, paths: dict[int, Path]) -> None:
-        """安装已验证的 session/paths；page_rows/cell_height 决定比例，generation/row 指定布局与恢复点。"""
+                      generation: int, row: int, paths: dict[int, Path], *,
+                      start_neighbors: bool = True) -> range:
+        """安装已验证的 session/paths；page_rows/cell_height 决定比例，generation/row 指定布局与恢复点，start_neighbors 控制是否立即后台补齐邻页。"""
         self.release_images()
         self.session, self.page_rows, self.cell_height = session, page_rows, cell_height
         self.generation, self.target_row = generation, row
@@ -241,8 +242,10 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
         await processed.wait()
         if generation == self.requested_generation:
             session.keep_pages(set(resident))
-            work: WorkType[None] = partial(self.warm_neighbors, session, resident, generation, self.view_version)
-            self.run_worker(work, group="viewport", exclusive=True)
+            if start_neighbors:
+                work: WorkType[None] = partial(self.warm_neighbors, session, resident, generation, self.view_version)
+                self.run_worker(work, group="viewport", exclusive=True)
+        return resident
 
     async def warm_neighbors(self, session: RenderSession, resident: range, generation: int, version: int) -> None:
         """后台补齐 resident 邻页；generation/version 隔离过期失败，不阻塞可见书页。"""
