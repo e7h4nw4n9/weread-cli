@@ -172,13 +172,13 @@ class PositionSync:
             await self.adopt_remote(event, cloud, allow_no_pending=interval is not None and original is None)
             return
         document = self.documents.get(event.position.chapter_uid)
-        if document is None or document.from_cache:
+        if document is None or not document.verified_online:
             chapters = await self.provider.get_chapters(self.book)
             chapter = next((item for item in chapters if item.uid == event.position.chapter_uid), None)
             if chapter is None:
                 raise PositionError("待同步章节不在当前目录中。")
             document = await self.provider.get_chapter(self.book, chapter)
-        if document.from_cache or document.revision != event.position.anchor.revision:
+        if not document.verified_online or document.revision != event.position.anchor.revision:
             raise PositionError("正文版本未确认，旧位置保留。")
         if cloud is None or cloud.percentage is None:
             raise ValueError("云端缺少可沿用的实际百分比，未猜测写入。")
@@ -245,13 +245,13 @@ class PositionSync:
     async def adopt_remote(self, event: PendingPosition, cloud: CloudProgress, *, allow_no_pending: bool = False) -> None:
         """核实 cloud 正文后恢复，event 在网络等待后已过期则不修改本地。"""
         document = self.documents.get(cloud.chapter_uid)
-        if document is None or document.from_cache:
+        if document is None or not document.verified_online:
             chapters = await self.provider.get_chapters(self.book)
             chapter = next((item for item in chapters if item.uid == cloud.chapter_uid), None)
             if chapter is None:
                 raise PositionError("云端章节不在当前目录，保留本地待同步位置。")
             document = await self.provider.get_chapter(self.book, chapter)
-        if document.from_cache or cloud.updated_at is None:
+        if not document.verified_online or cloud.updated_at is None:
             raise PositionError("不能以缓存正文核实新云端位置。")
         anchor = cloud_anchor(document, cloud)
         if self.store.adopt_cloud(event, document, anchor, cloud.updated_at, allow_no_pending=allow_no_pending):

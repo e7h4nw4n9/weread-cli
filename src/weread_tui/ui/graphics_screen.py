@@ -579,10 +579,18 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
 
     def action_help(self) -> None:
         """打开居中模块化帮助弹窗并将图形阅读模块置顶。"""
-        self.app.push_screen(HelpScreen(
-            current_module="graphics",
-            activity=self.reading_clock.activity if self.reading_clock else None,
-        ))
+        self.app.push_screen(
+            HelpScreen(
+                current_module="graphics",
+                activity=self.reading_clock.activity if self.reading_clock else None,
+            ),
+            self._help_closed,
+        )
+
+    def _help_closed(self, _: None) -> None:
+        """帮助弹窗关闭后通知控制器处理等待中的云端恢复。"""
+        if self.catalogue_closed is not None:
+            self.catalogue_closed()
 
     def action_back(self) -> None:
         """关闭书页，由调用者返回书架。"""

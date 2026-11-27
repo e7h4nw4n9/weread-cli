@@ -11,6 +11,7 @@ from weread_tui.account.credentials import Credentials, CredentialStore
 from weread_tui.ui.app import WereadApp
 from weread_tui.ui.library import LibraryScreen
 from weread_tui.ui.reader import ReaderScreen
+from weread_tui.ui.search import SearchBar
 
 
 def _make_bookshelf_app(
@@ -115,7 +116,6 @@ async def test_bookshelf_vim_paging_half_paging_and_top_bottom_navigation() -> N
 async def test_vim_scroll_supports_vim_paging_half_paging_and_top_bottom() -> None:
     """可复用滚动容器 VimScroll 支持 j/k、整页/半页与 G/gg 滚动。"""
     from textual.app import App, ComposeResult
-    from textual.widgets import Static
     from weread_tui.ui.navigation import VimScroll
 
     class _ScrollHarness(App[None]):
@@ -182,8 +182,6 @@ async def test_vim_scroll_supports_vim_paging_half_paging_and_top_bottom() -> No
 
 async def test_bookshelf_debounced_case_insensitive_search_and_key_isolation() -> None:
     """书架顶部防抖搜索忽略大小写、保持排序、屏蔽外层快捷键、支持空态提示与 Esc 恢复。"""
-    from weread_tui.ui.search import SearchBar
-
     shelf_calls: list[int] = []
     books: list[dict[str, object]] = [
         {"bookId": "1", "title": "Rust 实战", "readUpdateTime": 500},
@@ -266,8 +264,6 @@ async def test_bookshelf_debounced_case_insensitive_search_and_key_isolation() -
 
 async def test_bookshelf_search_enter_and_down_focus_filtered_list_to_open_book() -> None:
     """搜索框按 ↓ 或 Enter 立即冲刷过滤并切回列表焦点，回车打开对应过滤书籍。"""
-    from weread_tui.ui.search import SearchBar
-
     opened_book_ids: list[str] = []
 
     def respond(request: httpx.Request) -> httpx.Response:

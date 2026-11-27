@@ -28,13 +28,14 @@ class Chapter:
 
 @dataclass(frozen=True)
 class ChapterDocument:
-    """保留 book/chapter 的 source/format；from_cache 只标记来源，不改变内容身份。"""
+    """保留 book/chapter 的 source/format；from_cache 标记离线降级回退，verified_online 标记是否经在线核实，均不改变内容身份。"""
 
     book: Book
     chapter: Chapter
     source: str
     format: str
     from_cache: bool = field(default=False, compare=False)
+    verified_online: bool = field(default=True, compare=False)
 
     @property
     def revision(self) -> str:

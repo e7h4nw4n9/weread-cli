@@ -42,9 +42,11 @@ async def test_previous_chapter_first_frame_and_saved_progress_are_at_last_page(
     """长章从末页直接显示并落盘，显式方括号切章仍从章首显示。"""
     original = WereadProvider.get_chapter
 
-    async def long_chapter(provider: WereadProvider, book: Book, chapter: Chapter) -> ChapterDocument:
+    async def long_chapter(
+        provider: WereadProvider, book: Book, chapter: Chapter, *, prefer_cache: bool = False,
+    ) -> ChapterDocument:
         """复用正式读取，再为首章提供足以分页的测试正文。"""
-        document = await original(provider, book, chapter)
+        document = await original(provider, book, chapter, prefer_cache=prefer_cache)
         if chapter.uid == "2":
             return ChapterDocument(book, chapter, "连续翻章测试正文。" * 1000, "txt")
         return document
@@ -74,9 +76,11 @@ async def test_page_request_cannot_cross_before_boundary_frame_is_displayed(
     """同一事件内连续输入只到达目标末页，下一次实际输入才跨章。"""
     original = WereadProvider.get_chapter
 
-    async def long_chapter(provider: WereadProvider, book: Book, chapter: Chapter) -> ChapterDocument:
+    async def long_chapter(
+        provider: WereadProvider, book: Book, chapter: Chapter, *, prefer_cache: bool = False,
+    ) -> ChapterDocument:
         """book/chapter 沿用真实目录，为每章提供多页正文。"""
-        await original(provider, book, chapter)
+        await original(provider, book, chapter, prefer_cache=prefer_cache)
         return ChapterDocument(book, chapter, "等待真实边界画面。" * 500, "txt")
 
     monkeypatch.setattr(WereadProvider, "get_chapter", long_chapter)
@@ -104,7 +108,9 @@ async def test_loading_discards_page_keys_and_failure_retry_keeps_target(
     entered, release = asyncio.Event(), asyncio.Event()
     attempts = 0
 
-    async def failing_chapter(provider: WereadProvider, book: Book, chapter: Chapter) -> ChapterDocument:
+    async def failing_chapter(
+        provider: WereadProvider, book: Book, chapter: Chapter, *, prefer_cache: bool = False,
+    ) -> ChapterDocument:
         """目标章首次等待后失败，下一次明确重试才成功。"""
         nonlocal attempts
         if chapter.uid == "3":
@@ -113,7 +119,7 @@ async def test_loading_discards_page_keys_and_failure_retry_keeps_target(
                 entered.set()
                 await release.wait()
                 raise ContentError("测试章节加载失败")
-        return await original(provider, book, chapter)
+        return await original(provider, book, chapter, prefer_cache=prefer_cache)
 
     monkeypatch.setattr(WereadProvider, "get_chapter", failing_chapter)
     async with reading_app(tmp_path, monkeypatch) as (app, pilot, store):

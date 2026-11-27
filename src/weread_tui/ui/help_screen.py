@@ -169,10 +169,14 @@ class HelpScreen(ModalScreen[None]):
             body.display = False
             empty.display = True
 
-    def action_search(self) -> None:
-        """在帮助弹窗顶部展开并聚焦防抖搜索框。"""
+    def _record_activity(self) -> None:
+        """帮助弹窗交互时通知外部刷新阅读活动时间。"""
         if self.activity is not None:
             self.activity()
+
+    def action_search(self) -> None:
+        """在帮助弹窗顶部展开并聚焦防抖搜索框。"""
+        self._record_activity()
         self.query_one("#help-search", SearchBar).open()
 
     async def on_search_bar_changed(self, event: SearchBar.Changed) -> None:
@@ -190,13 +194,11 @@ class HelpScreen(ModalScreen[None]):
 
     async def action_cancel(self) -> None:
         """搜索框展开时先清空并关闭搜索恢复全部模块；否则关闭帮助弹窗。"""
-        if self.activity is not None:
-            self.activity()
+        self._record_activity()
         search = self.query_one("#help-search", SearchBar)
         if search.active:
-            had_query = bool(self._query)
-            search.close()
-            if had_query:
+            had_query = search.close(emit=False)
+            if had_query or self._query:
                 self._query = ""
                 await self._render_sections()
             self.query_one("#help-body", VimScroll).focus()
@@ -205,6 +207,5 @@ class HelpScreen(ModalScreen[None]):
 
     def action_close_help(self) -> None:
         """在非搜索输入状态下直接关闭帮助弹窗。"""
-        if self.activity is not None:
-            self.activity()
+        self._record_activity()
         self.dismiss(None)

@@ -84,16 +84,19 @@ class SearchBar(Vertical):
         self.display = True
         self.focus()
 
-    def close(self) -> None:
-        """取消挂起防抖、清空输入并隐藏；若此前存在非空过滤则立即同步发出空关键字。"""
+    def close(self, *, emit: bool = True) -> bool:
+        """取消挂起防抖、清空输入并隐藏，返回是否清除了已生效的非空过滤；emit 为 True 时投递空关键字消息。"""
         self._cancel_debounce()
         field = self._input()
         with field.prevent(Input.Changed):
             field.value = ""
         self.display = False
-        if self._emitted_query:
+        had_query = bool(self._emitted_query)
+        if had_query:
             self._emitted_query = ""
-            self.post_message(self.Changed(""))
+            if emit:
+                self.post_message(self.Changed(""))
+        return had_query
 
     def _cancel_debounce(self) -> None:
         """停止尚未触发的防抖定时器。"""

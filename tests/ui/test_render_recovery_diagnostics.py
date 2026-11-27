@@ -27,8 +27,8 @@ async def test_recoverable_render_errors_log_only_current_failures(
         page.session_expired = lambda: expired.append(True)
         page.stylesheet = None
 
-        async def fail_stylesheet(document: ChapterDocument) -> str:
-            """document 通过正式样式入口；异常文本故意携带敏感标记以检查脱敏。"""
+        async def fail_stylesheet(document: ChapterDocument, *, prefer_cache: bool = False) -> str:
+            """document 通过正式样式入口，prefer_cache 与正式签名保持一致；异常文本故意携带敏感标记以检查脱敏。"""
             if scenario == "cancelled":
                 raise asyncio.CancelledError()
             if scenario == "stale":

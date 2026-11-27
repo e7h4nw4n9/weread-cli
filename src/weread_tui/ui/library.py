@@ -1,5 +1,6 @@
 """书架首页：选书后直接进入阅读，目录数据交给阅读页。"""
 
+import asyncio
 import sqlite3
 
 from weread_tui.core.diagnostics import failure, info, warning
@@ -77,6 +78,7 @@ class LibraryScreen(Screen[None]):
         self.all_books: list[Book] = []
         self.books: list[Book] = []
         self.search_query = ""
+        self._filter_lock = asyncio.Lock()
         self.source_books: list[Book] = []
         self.chapters: list[Chapter] = []
         self.selected_book: Book | None = None
@@ -202,37 +204,40 @@ class LibraryScreen(Screen[None]):
             not book.pinned, -max(book.read_updated_at, times.get(book.book_id, 0))
         ))
         await self.apply_book_filter()
+        if not self.is_attached or not self.app.is_running:
+            return
         self.show_status()
 
     async def apply_book_filter(self) -> None:
         """按当前搜索关键字忽略大小写过滤书架并保持原排序，一次性批量挂载列表项。"""
-        if not self.is_attached or not self.app.is_running:
-            return
-        shelf = self.query_one("#books", ListView)
-        selected = self.books[shelf.index] if shelf.index is not None and shelf.index < len(self.books) else None
-        self.books = [book for book in self.all_books if matches_query(book.title, self.search_query)]
-        items = [ListItem(Horizontal(
-            Static("📌" if book.pinned else "", classes="book-pin"),
-            Label(book.title, classes="book-title", markup=False), classes="book-row"))
-            for book in self.books]
-        await shelf.clear()
-        if not self.is_attached or not self.app.is_running:
-            return
-        if items:
-            await shelf.extend(items)
+        async with self._filter_lock:
             if not self.is_attached or not self.app.is_running:
                 return
-            shelf.index = next((index for index, book in enumerate(self.books) if selected is not None and book.book_id == selected.book_id), 0)
-        state = self.query_one("#library-state", Static)
-        if not self.all_books:
-            state.update("暂无支持阅读的电子书。")
-        elif not self.books:
-            state.update("未找到匹配的书籍。")
-        else:
-            state.update("")
-        if not self.loading_books:
-            state.display = not self.books
-            shelf.display = bool(self.books)
+            shelf = self.query_one("#books", ListView)
+            selected = self.books[shelf.index] if shelf.index is not None and shelf.index < len(self.books) else None
+            self.books = [book for book in self.all_books if matches_query(book.title, self.search_query)]
+            items = [ListItem(Horizontal(
+                Static("📌" if book.pinned else "", classes="book-pin"),
+                Label(book.title, classes="book-title", markup=False), classes="book-row"))
+                for book in self.books]
+            await shelf.clear()
+            if not self.is_attached or not self.app.is_running:
+                return
+            if items:
+                await shelf.extend(items)
+                if not self.is_attached or not self.app.is_running:
+                    return
+                shelf.index = next((index for index, book in enumerate(self.books) if selected is not None and book.book_id == selected.book_id), 0)
+            state = self.query_one("#library-state", Static)
+            if not self.all_books:
+                state.update("暂无支持阅读的电子书。")
+            elif not self.books:
+                state.update("未找到匹配的书籍。")
+            else:
+                state.update("")
+            if not self.loading_books:
+                state.display = not self.books
+                shelf.display = bool(self.books)
 
     def on_screen_resume(self) -> None:
         """阅读页关闭后重新排序，保留当前高亮书籍和目录；初次进入仍由加载任务负责。"""
@@ -362,6 +367,8 @@ class LibraryScreen(Screen[None]):
 
     def show_status(self) -> None:
         """在调试模式更新底部账号与缓存诊断信息。"""
+        if not self.is_attached or not self.is_mounted:
+            return
         summary = f"网页会话：{self.account.web_status} · 官方 API Key：{self.account.key_status}"
         if "待验证" in (self.account.web_status, self.account.key_status):
             summary += " 离线或服务暂不可用，保留本地缓存入口。"
@@ -390,12 +397,12 @@ class LibraryScreen(Screen[None]):
         """搜索框展开时先清空过滤并关闭搜索框；否则按首页退出或子页返回。"""
         search = self.query_one("#library-search", SearchBar)
         if search.active:
-            had_query = bool(self.search_query)
-            search.close()
-            if had_query:
+            had_query = search.close(emit=False)
+            if had_query or self.search_query:
                 self.search_query = ""
-                await self.apply_book_filter()
-            if self.books:
+                if not self.loading_books:
+                    await self.apply_book_filter()
+            if not self.loading_books and self.books:
                 self.query_one("#books", ListView).focus()
             return
         if self.home:

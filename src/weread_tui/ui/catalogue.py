@@ -134,9 +134,8 @@ class CatalogueScreen(ModalScreen[Chapter | None]):
         self._record_activity()
         search = self.query_one("#catalogue-search", SearchBar)
         if search.active:
-            had_query = bool(self.search_query)
-            search.close()
-            if had_query:
+            had_query = search.close(emit=False)
+            if had_query or self.search_query:
                 self.search_query = ""
                 await self.apply_chapter_filter()
             if self.visible_chapters:

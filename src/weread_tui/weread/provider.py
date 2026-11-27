@@ -217,7 +217,7 @@ class WereadProvider:
             cached = self.read_cache.load(key)
             if cached is not None:
                 debug("cache.hit", resource="chapter", book_id=book.book_id, chapter_uid=chapter.uid)
-                return ChapterDocument(book, chapter, cached["source"], cached["format"], from_cache=False)
+                return ChapterDocument(book, chapter, cached["source"], cached["format"], from_cache=False, verified_online=False)
         try:
             source, format_name = await self._read_web(
                 lambda client: fetch_chapter(client, book.book_id, chapter.uid), "/web/reader/")
@@ -227,7 +227,7 @@ class WereadProvider:
                 raise
             self.using_cache = True
             warning("cache.fallback", resource="chapter", book_id=book.book_id, chapter_uid=chapter.uid)
-            return ChapterDocument(book, chapter, cached["source"], cached["format"], from_cache=True)
+            return ChapterDocument(book, chapter, cached["source"], cached["format"], from_cache=True, verified_online=False)
         if self.read_cache is not None:
             self.read_cache.save(key, {"source": source, "format": format_name})
         return ChapterDocument(book, chapter, source, format_name)

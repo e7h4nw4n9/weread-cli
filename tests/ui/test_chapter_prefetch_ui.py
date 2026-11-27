@@ -225,20 +225,20 @@ async def test_leaving_book_and_quick_switch_cancel_pending_prefetch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """离书返回书架或快速切章时立即取消挂起与进行中的后台预取任务。"""
+    # 1. 离书返回书架：进行中且阻塞的第 3 章预取任务应被立即取消
     scenario = PrefetchScenario(tmp_path, blocked_uid="3")
     async with open_book(tmp_path, monkeypatch, scenario, delay=0.05) as (app, pilot):
         first = await wait_for_page(app, pilot, chapter_uid="2")
         await asyncio.wait_for(scenario.blocked_started.wait(), 3)
-        # 快速切到第 3 章后再切第 4 章，阻塞中的预取应被立即取消
         await pilot.press("escape")
         await asyncio.wait_for(scenario.blocked_cancelled.wait(), 3)
         await pilot.pause()
         assert isinstance(app.screen, LibraryScreen)
         assert first.picture.image is None
 
-    # 仍在防抖窗口内快速切章，挂起定时器被取消且不会为跳过的预取浪费请求
-    scenario2 = PrefetchScenario(tmp_path / "quick", ch3_mode="illustrated")
-    async with open_book(tmp_path / "quick", monkeypatch, scenario2, delay=5.0) as (app, pilot):
+    # 2. 仍在防抖窗口内按 Esc 离书：挂起定时器被取消且不会为第 3 章发起请求
+    scenario2 = PrefetchScenario(tmp_path / "leave-debounce", ch3_mode="illustrated")
+    async with open_book(tmp_path / "leave-debounce", monkeypatch, scenario2, delay=5.0) as (app, pilot):
         first2 = await wait_for_page(app, pilot, chapter_uid="2")
         reader = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
         assert reader.prefetch_timer is not None
@@ -248,6 +248,34 @@ async def test_leaving_book_and_quick_switch_cancel_pending_prefetch(
         assert reader.prefetch_timer is None
         assert [item for item in scenario2.requests if item[1] == "3"] == []
         assert first2.picture.image is None
+
+    # 3. 阻塞中的第 3 章预取期间按 ] 快速切章：旧预取被立即取消并顺利切入目标章
+    scenario3 = PrefetchScenario(tmp_path / "switch-blocked", blocked_uid="3")
+    async with open_book(tmp_path / "switch-blocked", monkeypatch, scenario3, delay=0.05) as (app, pilot):
+        first3 = await wait_for_page(app, pilot, chapter_uid="2")
+        await asyncio.wait_for(scenario3.blocked_started.wait(), 3)
+        scenario3.blocked_uid = None
+        await pilot.press("]")
+        await asyncio.wait_for(scenario3.blocked_cancelled.wait(), 3)
+        second3 = await wait_for_page(app, pilot, chapter_uid="3", exclude=first3)
+        assert second3.document.chapter.uid == "3"
+
+    # 4. 防抖窗口内按 ] / [ 快速切章：挂起预取定时器被取消且不为跳过的后续章浪费请求
+    scenario4 = PrefetchScenario(tmp_path / "switch-debounce", ch3_mode="illustrated")
+    async with open_book(tmp_path / "switch-debounce", monkeypatch, scenario4, delay=0.25) as (app, pilot):
+        first4 = await wait_for_page(app, pilot, chapter_uid="2")
+        reader4 = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
+        assert reader4.prefetch_timer is not None
+        scenario4.requests.clear()
+        await pilot.press("]")
+        second4 = await wait_for_page(app, pilot, chapter_uid="3", exclude=first4)
+        ch3_body_requests = [endpoint for endpoint, uid in scenario4.requests if uid == "3" and endpoint == "e_0"]
+        assert ch3_body_requests == ["e_0"]
+        assert reader4.prefetch_timer is not None
+        await pilot.press("[")
+        await wait_for_page(app, pilot, chapter_uid="2", exclude=second4)
+        await pilot.pause(0.35)
+        assert [item for item in scenario4.requests if item[1] == "4"] == []
 
 
 @pytest.mark.parametrize("failure_mode", ["unauthorized", "network-error"])

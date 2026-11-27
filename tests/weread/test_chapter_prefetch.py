@@ -3,6 +3,7 @@
 import io
 import json
 from pathlib import Path
+from time import time
 import zipfile
 
 import httpx
@@ -11,9 +12,13 @@ import pytest
 
 from weread_tui.account.credentials import Credentials
 from weread_tui.core import diagnostics
-from weread_tui.core.models import Book, Chapter
+from weread_tui.core.models import Book, Chapter, ChapterDocument
+from weread_tui.reading.source_positions import prepare_document
+from weread_tui.storage.progress import ProgressStore
+from weread_tui.sync.position_sync import PositionSync
 from weread_tui.weread.chapter_protocol import ContentError
 from weread_tui.weread.provider import WereadProvider
+from weread_tui.weread.write_protocol import utf16_length
 
 
 def _chapter_fixture(name: str = "chapter.json") -> dict[str, object]:
@@ -62,7 +67,9 @@ async def test_prefer_cache_reads_chapter_and_stylesheet_without_network(tmp_pat
     cached_doc = await provider.get_chapter(book, chapter, prefer_cache=True)
     cached_style = await provider.get_stylesheet(cached_doc, prefer_cache=True)
     assert cached_doc == document
+    assert document.verified_online
     assert not cached_doc.from_cache
+    assert not cached_doc.verified_online
     assert cached_style == style["source"]
     assert not provider.using_cache
     assert requests == []
@@ -320,3 +327,99 @@ async def test_prefetch_chapter_skips_when_disabled_or_unauthenticated(tmp_path:
     assert await no_skey.prefetch_chapter(book, chapter) is False
 
     assert not called
+
+
+async def test_position_sync_verifies_online_after_prefer_cache_hit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """prefer_cache=True 命中缓存后，PositionSync 上传核对与采纳远端仍必须走 prefer_cache=False 联网核实。"""
+    chapter_data = _chapter_fixture()
+    parts = chapter_data["parts"]
+    assert isinstance(parts, list)
+    source = str(chapter_data["source"])
+    requests: list[str] = []
+    cloud: dict[str, int | float] = {
+        "chapterUid": 2,
+        "chapterOffset": 0,
+        "updateTime": time() - 100,
+        "progress": 20,
+    }
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """响应章节、鉴权、续期、读写位置与只读网关请求并记录路径。"""
+        path = request.url.path
+        requests.append(path)
+        if path == "/api/skills/apikeyGet":
+            return httpx.Response(200, json={"apikey": "wrk-test"})
+        if path == "/web/login/renewal":
+            return httpx.Response(200, json={"succ": 1})
+        if path.startswith("/web/reader/"):
+            state = {"reader": {
+                "psvts": "state",
+                "bookInfo": {"bookId": "1", "version": 1},
+                "currentChapter": {"chapterUid": 2, "chapterIdx": 1},
+            }}
+            return httpx.Response(200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>")
+        if path.startswith("/web/book/chapter/"):
+            endpoint = path.rsplit("/", 1)[1]
+            return httpx.Response(200, text=str(parts[("e_0", "e_1", "e_3").index(endpoint)]))
+        if path == "/web/book/read":
+            body = json.loads(request.content)
+            cloud.update(chapterUid=2, chapterOffset=body["co"], updateTime=time())
+            return httpx.Response(200, json={"succ": 1})
+        assert path == "/api/agent/gateway"
+        api = json.loads(request.content)["api_name"]
+        if api == "/book/chapterinfo":
+            return httpx.Response(200, json={"chapters": [{"chapterUid": 2, "title": "第一章", "level": 1}]})
+        assert api == "/book/getprogress"
+        return httpx.Response(200, json={"bookId": "1", "book": cloud})
+
+    credentials = Credentials(vid="reader", skey="session", api_key="wrk-test")
+    book = Book("reader", "1", "测试书")
+    chapter = Chapter("2", "第一章")
+    provider = WereadProvider(credentials, httpx.MockTransport(respond), tmp_path / "resources", cache_reads=True)
+
+    await provider.get_chapter(book, chapter)
+    requests.clear()
+    cached_doc = await provider.get_chapter(book, chapter, prefer_cache=True)
+    assert not cached_doc.from_cache
+    assert not cached_doc.verified_online
+    assert requests == []
+
+    get_chapter_calls: list[tuple[str, bool]] = []
+    original_get_chapter = WereadProvider.get_chapter
+
+    async def spy_get_chapter(
+        self: WereadProvider, target_book: Book, target_chapter: Chapter, *, prefer_cache: bool = False,
+    ) -> ChapterDocument:
+        """记录 PositionSync 发起的章节读取参数并转发真实实现。"""
+        get_chapter_calls.append((target_chapter.uid, prefer_cache))
+        return await original_get_chapter(self, target_book, target_chapter, prefer_cache=prefer_cache)
+
+    monkeypatch.setattr(WereadProvider, "get_chapter", spy_get_chapter)
+
+    prepared = prepare_document(cached_doc.source, cached_doc.format)
+    target_offset = cached_doc.source.index("你好")
+    anchor = prepared.anchor_from_source(target_offset)
+
+    # 1. 上传本地位置时，尽管已附着 prefer_cache=True 缓存正文，仍必须在线核实正文版本
+    upload_sync = PositionSync(provider, ProgressStore(tmp_path / "upload.sqlite3"), book)
+    upload_sync.record(cached_doc, anchor, updated_at=time() - 10)
+    requests.clear()
+    get_chapter_calls.clear()
+    await upload_sync.sync()
+    assert upload_sync.status == "同步成功"
+    assert ("2", False) in get_chapter_calls
+    assert "/web/book/chapter/e_0" in requests
+
+    # 2. 采纳较新云端位置时，同样不得信任未在线核实的缓存正文，必须走 prefer_cache=False
+    cloud.update(chapterUid=2, chapterOffset=utf16_length(source[:target_offset]), updateTime=time() - 5, progress=30)
+    adopt_sync = PositionSync(provider, ProgressStore(tmp_path / "adopt.sqlite3"), book)
+    adopt_sync.record(cached_doc, prepared.anchor_from_source(0), updated_at=time() - 200)
+    requests.clear()
+    get_chapter_calls.clear()
+    await adopt_sync.sync()
+    assert adopt_sync.remote is not None
+    assert adopt_sync.status == "已采用较新云端位置"
+    assert ("2", False) in get_chapter_calls
+    assert "/web/book/chapter/e_0" in requests

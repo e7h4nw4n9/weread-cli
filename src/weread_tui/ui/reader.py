@@ -73,7 +73,6 @@ class ReaderScreen(Screen[None]):
         self.document: ChapterDocument | None = None
         self.load_notice = load_notice
         self.load_version = 0
-        self.force_refresh = False
         self.prefetch_timer: Timer | None = None
         self.closing = False
         self.close_task: asyncio.Task[None] | None = None
@@ -195,7 +194,6 @@ class ReaderScreen(Screen[None]):
     def start_load(self, *, force_refresh: bool = False) -> None:
         """按 force_refresh 启动当前章节加载，取消旧请求及挂起预取。"""
         self.cancel_prefetch()
-        self.force_refresh = force_refresh
         self.reading_clock.pause("加载")
         self.load_version += 1
         if self.load_version > 1 or self.load_notice is None:
@@ -203,15 +201,15 @@ class ReaderScreen(Screen[None]):
             self.load_notice = (self.load_notice[0] if self.load_notice else f"chapter-{uuid4().hex}", monotonic_ns())
         self.loading = True
         self.show_loading("正在刷新章节…" if force_refresh else "正在加载章节…")
-        self.run_worker(self.load_chapter(self.load_version), group="chapter", exclusive=True)
+        self.run_worker(self.load_chapter(self.load_version, force_refresh=force_refresh), group="chapter", exclusive=True)
 
     def action_reload(self) -> None:
         """主动强制联网重试当前章节，取消旧请求并使旧结果失效。"""
         self.start_load(force_refresh=True)
 
-    async def load_chapter(self, version: int) -> None:
-        """按 version 读取并验证正文/续读位置，只为仍有效的任务打开图形页。"""
-        prefer_cache = not self.force_refresh
+    async def load_chapter(self, version: int, *, force_refresh: bool = False) -> None:
+        """按 version 读取并验证正文/续读位置，force_refresh 强制联网绕过缓存，只为仍有效的任务打开图形页。"""
+        prefer_cache = not force_refresh
         try:
             plan = self.resume_plan
             point = None
@@ -257,7 +255,6 @@ class ReaderScreen(Screen[None]):
         finally:
             if version == self.load_version:
                 self.loading = False
-                self.force_refresh = False
 
     def session_expired(self) -> None:
         """当前阅读任务请求应用收口旧会话并重新扫码。"""
