@@ -19,6 +19,7 @@ from weread_tui.weread.chapter_protocol import encode_id
 from weread_tui.account.credentials import Credentials
 from weread_tui.account.credentials import CredentialStore
 from weread_tui.ui.graphics_screen import GraphicsScreen
+from weread_tui.ui.help_screen import HelpScreen
 from weread_tui.ui.library import LibraryScreen
 from weread_tui.storage.progress import ProgressStore
 
@@ -102,7 +103,13 @@ async def test_book_opens_graphic_page_and_escape_returns_directly_to_shelf(tmp_
         assert store.load("reader", "1") is not None
         directory = screen.session.directory
         previous = store.load("reader", "1")
-        await pilot.press("g", "a", "/", "comma", "s", "?")
+        await pilot.press("g", "a", "/", "comma", "s")
+        assert app.screen is screen and store.load("reader", "1") == previous
+        await pilot.press("?")
+        await pilot.pause()
+        assert isinstance(app.screen, HelpScreen)
+        await pilot.press("escape")
+        await pilot.pause()
         assert app.screen is screen and store.load("reader", "1") == previous
         await pilot.press("escape")
         await pilot.pause()

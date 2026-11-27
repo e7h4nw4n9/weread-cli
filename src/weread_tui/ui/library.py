@@ -9,7 +9,6 @@ from weread_tui.ui.loading import LoadingState
 from weread_tui.ui.task_messages import report
 from weread_tui.ui.task_messages import MessageHost, TaskNotice
 from weread_tui.ui.sync_notice import SyncNotice
-from textual.binding import Binding
 from textual.message import Message
 from textual.containers import Horizontal
 from textual.screen import Screen
@@ -21,8 +20,9 @@ from weread_tui.weread.provider import Book
 from weread_tui.weread.provider import Chapter
 from weread_tui.weread.provider import ProviderError
 from weread_tui.weread.provider import WereadProvider
+from weread_tui.ui.help_screen import HelpScreen
 from weread_tui.ui.reader import ReaderScreen
-from weread_tui.ui.navigation import NavigationList
+from weread_tui.ui.navigation import LIBRARY_BINDINGS, NavigationList
 from weread_tui.ui.search import SearchBar, matches_query
 from weread_tui.storage.progress import ProgressStore
 from weread_tui.reading.reading_resume import select_resume
@@ -35,13 +35,7 @@ class LibraryScreen(Screen[None]):
     class KeyRequired(Message):
         """首页收到明确密钥拒绝，通知应用提供补充入口。"""
 
-    BINDINGS = [
-        Binding("escape", "back", "退出", priority=True),
-        Binding("q", "back", "退出"),
-        Binding("slash", "search", "搜索", key_display="/"),
-        Binding("r", "refresh", "刷新书架"),
-        Binding("question_mark", "help", "帮助", key_display="?"),
-    ]
+    BINDINGS = [*LIBRARY_BINDINGS]
     CATALOGUE_LOADING_WIDTH = 28
     CATALOGUE_LOADING_HEIGHT = 7
 
@@ -410,5 +404,5 @@ class LibraryScreen(Screen[None]):
             self.app.pop_screen()
 
     def action_help(self) -> None:
-        """显示当前界面的导航键位。"""
-        self.notify("j/k、Ctrl+f/b、Ctrl+d/u、gg/G 移动，/ 搜索书名，Enter 直接阅读，r 刷新，Esc 或 q 退出书架；Ctrl+p 命令面板可退出登录。")
+        """打开居中模块化帮助弹窗并将书架模块置顶。"""
+        self.app.push_screen(HelpScreen(current_module="library"))

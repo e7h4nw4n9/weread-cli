@@ -3,13 +3,13 @@
 from collections.abc import Callable
 
 from textual.app import ComposeResult
-from textual.binding import Binding
 from textual.containers import CenterMiddle, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Label, ListItem, ListView, Static
 
 from weread_tui.core.models import Chapter
-from weread_tui.ui.navigation import NavigationList
+from weread_tui.ui.help_screen import HelpScreen
+from weread_tui.ui.navigation import CATALOGUE_BINDINGS, NavigationList
 from weread_tui.ui.search import SearchBar, matches_query
 from weread_tui.ui.task_messages import MessageHost
 
@@ -17,11 +17,7 @@ from weread_tui.ui.task_messages import MessageHost
 class CatalogueScreen(ModalScreen[Chapter | None]):
     """仅返回明确选中的章节；下层阅读操作由模态屏隔离。"""
 
-    BINDINGS = [
-        Binding("escape", "cancel", "取消目录", priority=True),
-        Binding("q", "cancel", "取消目录"),
-        Binding("slash", "search", "搜索章节", key_display="/"),
-    ]
+    BINDINGS = [*CATALOGUE_BINDINGS]
     DEFAULT_CSS = """
     CatalogueScreen { align: center middle; }
     CatalogueScreen CenterMiddle { width: 100%; height: 100%; }
@@ -147,6 +143,11 @@ class CatalogueScreen(ModalScreen[Chapter | None]):
                 self.query_one("#toc-chapters", ListView).focus()
             return
         self.dismiss(None)
+
+    def action_help(self) -> None:
+        """打开居中模块化帮助弹窗并将目录模块置顶。"""
+        self._record_activity()
+        self.app.push_screen(HelpScreen(current_module="catalogue", activity=self.activity))
 
     def on_list_view_highlighted(self) -> None:
         """目录高亮操作刷新活动时间，继续使用打开前正文的内容量。"""

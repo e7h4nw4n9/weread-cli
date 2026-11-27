@@ -2,6 +2,7 @@
 
 from weread_tui.ui.session_recovery import SessionExpired, ReadingReady, ReadingRecovery
 from weread_tui.ui.catalogue import CatalogueScreen
+from weread_tui.ui.help_screen import HelpScreen
 from weread_tui.ui.reader import ReaderScreen
 from weread_tui.reading.reading_resume import ResumePoint
 from weread_tui.weread.provider import WereadProvider, ProviderError
@@ -395,8 +396,8 @@ class WereadApp(App[None]):
                 screen.reading_clock.focus(focused)
 
     def on_key(self, event: events.Key) -> None:
-        """阅读页及目录中的按键刷新活动时间，沿用此前实际内容量。"""
-        if isinstance(self.screen, (GraphicsScreen, CatalogueScreen)):
+        """阅读页、目录及帮助弹窗中的按键刷新活动时间，沿用此前实际内容量。"""
+        if isinstance(self.screen, (GraphicsScreen, CatalogueScreen, HelpScreen)):
             for screen in self.screen_stack:
                 if isinstance(screen, ReaderScreen):
                     screen.reading_clock.activity()
