@@ -101,3 +101,29 @@ async def test_anchor_links_resolve_jump_hidden_popup_and_filter_non_interactive
         assert [item.text for item in popups] == ["这是隐藏的 EPUB3 脚注正文。", "嵌套弹窗"]
     finally:
         await session.close()
+
+
+async def test_relative_xhtml_href_targeting_same_chapter_resolves_as_jump(tmp_path: Path) -> None:
+    """带自身相对路径前缀的同章锚点（如 ../Text/ch01.xhtml#b1）应识别为章内跳转，跨章链接记录为跨章页。"""
+    source = (
+        '<p>正文'
+        '<a href="../Text/03-4-Section007.xhtml#b1" id="a1"><sup>[1]</sup></a>'
+        '<a href="../Text/page_1_split_7.xhtml#other-chap-id"><sup>[2]</sup></a>'
+        '</p>'
+        '<div style="page-break-before: always;"></div>'
+        '<p><a id="b1"></a>1. 本章尾注内容。</p>'
+    )
+    prepared = prepare_document(source)
+    session = RenderSession(tmp_path)
+    try:
+        count = await session.paginate(prepared, stylesheet="", images={}, width=320, height=300)
+        assert count >= 2
+        assert session.page_map is not None
+        assert len(session.page_map.annotations) == 1
+        jump = session.page_map.annotations[0]
+        assert jump.kind == "jump"
+        assert jump.page == 0
+        assert jump.target_page == 1
+        assert 0 in session.page_map.cross_chapter_pages
+    finally:
+        await session.close()

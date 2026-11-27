@@ -114,6 +114,7 @@ class PageMap:
     revision: str
     spans: list[PageSpan]
     annotations: tuple[Annotation, ...] = ()
+    cross_chapter_pages: tuple[int, ...] = ()
 
     def visible_annotations(self, page: int, top: float, bottom: float) -> list[Annotation]:
         """返回 page 内与像素区间 top/bottom 相交的可交互注释，保持阅读顺序。"""

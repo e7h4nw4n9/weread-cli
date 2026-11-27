@@ -19,9 +19,8 @@ def _draw_badges(
     cell_height: int,
     foreground: str,
     background: str,
-    prefix: str = "",
 ) -> None:
-    """在 bitmap 上按 cell_height、foreground/background 绘制 items 反色角标，prefix 非空时高亮匹配前缀。"""
+    """在 bitmap 上按 cell_height、foreground/background 绘制 items 终端反色角标。"""
     draw = ImageDraw.Draw(bitmap)
     font_size = max(12, min(20, round(cell_height * 0.9)))
     font = ImageFont.load_default(size=font_size)
@@ -37,23 +36,16 @@ def _draw_badges(
         # 优先贴靠注释标记左上角，避免遮挡后方正文，并严格限制在页面像素范围内。
         x = max(0, min(round(annotation.x) - 2, max(0, page_width - badge_width - 1)))
         y = max(0, min(round(annotation.top) - 2, max(0, page_height - badge_height - 1)))
-        highlighted = bool(prefix and label.startswith(prefix))
         draw.rounded_rectangle(
             (x, y, x + badge_width, y + badge_height),
             radius=3,
             fill=foreground,
             outline=background,
-            width=2 if highlighted else 1,
+            width=1,
         )
         text_x = x + pad_x - left_box
         text_y = y + pad_y - top_box
         draw.text((text_x, text_y), label, fill=background, font=font)
-        if highlighted:
-            # 为已输入的前缀字符绘制底线高亮，提示剩余待输入按键。
-            prefix_box = font.getbbox(prefix)
-            underline_y = min(y + badge_height - 2, text_y + bottom_box + 1)
-            draw.line((x + pad_x, underline_y, x + pad_x + (prefix_box[2] - prefix_box[0]), underline_y),
-                      fill=background, width=2)
 
 
 class AnnotationOverlay:
@@ -83,9 +75,8 @@ class AnnotationOverlay:
         cell_height: int,
         foreground: str,
         background: str,
-        prefix: str = "",
     ) -> None:
-        """按 hints_by_page 与 page_paths，在 page_rows/cell_height 及 foreground/background 下绘制角标；prefix 高亮已输入前缀。"""
+        """按 hints_by_page 与 page_paths，在 page_rows/cell_height 及 foreground/background 下绘制角标。"""
         self.clear()
         for slot, (page_index, items) in zip(self.slots, sorted(hints_by_page.items())):
             path = page_paths.get(page_index)
@@ -99,7 +90,6 @@ class AnnotationOverlay:
                 cell_height=cell_height,
                 foreground=foreground,
                 background=background,
-                prefix=prefix,
             )
             if Image is SixelImage:
                 composed = composite_sixel_edges(bitmap, background)

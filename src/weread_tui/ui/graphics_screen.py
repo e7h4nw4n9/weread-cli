@@ -638,17 +638,11 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         return self.reading_anchor
 
     def _paint_active_hints(self) -> None:
-        """按当前输入前缀 hint_buffer 筛选并绘制匹配注释角标。"""
-        matched = [
-            (label, item)
-            for label, item in self.hint_targets.items()
-            if label.startswith(self.hint_buffer)
-        ]
+        """进入选取模式时一次性在当前可见页绘制全部注释角标。"""
         self.pages.show_hints(
-            matched,
+            list(self.hint_targets.items()),
             foreground=self.capabilities.foreground,
             background=self.capabilities.background,
-            prefix=self.hint_buffer,
         )
 
     def exit_hint_mode(self, *, refresh_status: bool = True) -> None:
@@ -670,8 +664,25 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         if self.hint_active:
             return
         visible = self.pages.annotations_at(self.pages.displayed_row)
+        visible_page_indices = set(self.pages.visible_pages(
+            self.pages.displayed_row, self.pages.page_rows, self.session.page_count
+        ))
+        has_cross_chapter = bool(visible_page_indices.intersection(self.session.page_map.cross_chapter_pages))
+        debug(
+            "annotations.select",
+            book_id=self.document.book.book_id,
+            chapter_uid=self.document.chapter.uid,
+            page=self.current_page,
+            visible_count=len(visible),
+            popup_count=sum(1 for item in visible if item.kind == "popup"),
+            jump_count=sum(1 for item in visible if item.kind == "jump"),
+            has_cross_chapter=has_cross_chapter,
+        )
         if not visible:
-            self.notify("当前页没有可查看或跳转的注释。")
+            if has_cross_chapter:
+                self.notify("当前页注释为跨章链接，暂不支持跨章跳转。")
+            else:
+                self.notify("当前页没有可查看或跳转的注释。")
             return
         labels = assign_hint_labels(len(visible))
         self.hint_targets = dict(zip(labels, visible, strict=True))
@@ -750,7 +761,6 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         if event.key == "backspace":
             if self.hint_buffer:
                 self.hint_buffer = self.hint_buffer[:-1]
-                self._paint_active_hints()
                 self.update_status()
             return
         if event.character and event.character.isprintable() and not event.character.isspace():
@@ -760,8 +770,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 self.exit_hint_mode()
                 self._activate_annotation(chosen)
             elif any(label.startswith(candidate) for label in self.hint_targets):
+                # 双字母模式首按仅更新顶部状态行前缀回显，避免删图重传造成整页闪烁。
                 self.hint_buffer = candidate
-                self._paint_active_hints()
                 self.update_status()
 
     def action_back(self) -> None:

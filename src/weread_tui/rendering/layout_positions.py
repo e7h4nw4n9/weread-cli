@@ -84,12 +84,11 @@ class _MarkerBox:
     height: float
 
 
-def page_annotations(document: Any, candidates: dict[str, dict[str, str]]) -> list[dict[str, Any]]:
-    """从 WeasyPrint 70 布局树提取 candidates 中可见注释的像素矩形与章内目标位置。"""
-    if not candidates:
-        return []
+def page_annotations(document: Any, candidates: dict[str, dict[str, str]]) -> tuple[list[dict[str, Any]], list[int]]:
+    """从 WeasyPrint 70 布局树提取 candidates 中可见注释的像素矩形、目标位置及含跨章链接的页码。"""
     markers: dict[str, _MarkerBox] = {}
     targets: dict[str, tuple[int, float]] = {}
+    cross_chapter_pages: set[int] = set()
     for page_index, page in enumerate(document.pages):
         for box, _line, visible in layout_boxes(page._page_box):
             if not visible or box.element is None:
@@ -97,6 +96,10 @@ def page_annotations(document: Any, candidates: dict[str, dict[str, str]]) -> li
             if any(pseudo in (box.element_tag or "") for pseudo in ("::before", "::after")):
                 continue
             element = box.element
+            if element.get("data-weread-cross-chapter") == "1" and (box.width > 0 or box.height > 0):
+                cross_chapter_pages.add(page_index)
+            if not candidates:
+                continue
             element_id = element.get("id")
             if element_id and element_id not in targets:
                 targets[element_id] = (page_index, float(box.position_y))
@@ -138,4 +141,4 @@ def page_annotations(document: Any, candidates: dict[str, dict[str, str]]) -> li
                 resolved.append((marker.order, {**base, "kind": "popup", "text": candidate["fallback_text"]}))
     # 沿用最终布局树的阅读遍历顺序，避免同行上下标像素高度差导致顺序颠倒。
     resolved.sort(key=lambda item: item[0])
-    return [item for _, item in resolved]
+    return [item for _, item in resolved], sorted(cross_chapter_pages)

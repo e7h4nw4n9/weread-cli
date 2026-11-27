@@ -8,6 +8,7 @@ from PIL import Image
 from weasyprint import CSS, HTML  # type: ignore[import-untyped]
 from weasyprint.urls import URLFetcher, URLFetcherResponse  # type: ignore[import-untyped]
 
+from weread_tui.core.diagnostics import debug
 from weread_tui.reading.document import is_footnote_marker
 from weread_tui.rendering.layout_positions import page_annotations, page_spans
 
@@ -50,9 +51,10 @@ def _is_inline_hidden(element: Any) -> bool:
     return "display:none" in style or "visibility:hidden" in style
 
 
-def _prepare_annotations(root: Any) -> dict[str, dict[str, str]]:
-    """预处理 root 中的脚注标记与章内锚点链接，返回可交互注释候选映射。"""
+def _prepare_annotations(root: Any) -> tuple[dict[str, dict[str, str]], dict[str, int]]:
+    """预处理 root 中的脚注标记与章内锚点链接，返回可交互候选映射及脱敏统计计数。"""
     candidates: dict[str, dict[str, str]] = {}
+    stats = {"empty_alt": 0, "cross_chapter": 0, "missing_target": 0, "external": 0}
     targets_by_id: dict[str, Any] = {}
     for element in root.iter():
         element_id = element.get("id")
@@ -76,24 +78,45 @@ def _prepare_annotations(root: Any) -> dict[str, dict[str, str]]:
                 annotation_id = f"a{len(candidates)}"
                 element.set("data-weread-annotation-id", annotation_id)
                 candidates[annotation_id] = {"kind": "popup", "text": note_text}
+            else:
+                stats["empty_alt"] += 1
             element.text = "[注]"
         else:
             element.set("alt", "图片未加载")
 
     for element in list(root.iter("a")):
         href = (element.get("href") or "").strip()
-        if not href.startswith("#") or len(href) <= 1:
+        if not href:
             continue
-        raw_fragment = href[1:]
+        lowered = href.lower()
+        if lowered.startswith(("http://", "https://", "mailto:", "javascript:")):
+            stats["external"] += 1
+            continue
+        if "#" not in href:
+            stats["cross_chapter"] += 1
+            element.set("data-weread-cross-chapter", "1")
+            continue
+        path_part, raw_fragment = href.split("#", 1)
+        if not raw_fragment:
+            if path_part:
+                stats["cross_chapter"] += 1
+                element.set("data-weread-cross-chapter", "1")
+            continue
         target_id = raw_fragment if raw_fragment in targets_by_id else unquote(raw_fragment)
         target_element = targets_by_id.get(target_id)
         if target_element is None:
+            if path_part:
+                stats["cross_chapter"] += 1
+                element.set("data-weread-cross-chapter", "1")
+            else:
+                stats["missing_target"] += 1
             continue
         # 若链接内部已包含有效的 qqreader-footnote 弹窗标记，避免为同一位置重复登记角标。
         if any(child.get("data-weread-annotation-id") for child in element.iter()):
             continue
         fallback_text = _normalize_note_text("".join(target_element.itertext()))
         if not fallback_text and _is_inline_hidden(target_element):
+            stats["missing_target"] += 1
             continue
         annotation_id = f"a{len(candidates)}"
         element.set("data-weread-annotation-id", annotation_id)
@@ -104,11 +127,11 @@ def _prepare_annotations(root: Any) -> dict[str, dict[str, str]]:
             "target_id": target_id,
             "fallback_text": fallback_text,
         }
-    return candidates
+    return candidates, stats
 
 
-def paginate(job: dict[str, Any]) -> tuple[int, list[dict[str, Any]], list[dict[str, Any]]]:
-    """按 job 中的源文档、缓存资源和像素视口生成分页 PDF、字符区间与可交互注释。"""
+def paginate(job: dict[str, Any]) -> tuple[int, list[dict[str, Any]], list[dict[str, Any]], list[int]]:
+    """按 job 中的源文档、缓存资源和像素视口生成分页 PDF、字符区间、可交互注释与跨章链接页码。"""
     width, height = int(job["width"]), int(job["height"])
     if width < 160 or height < 160:
         raise ValueError("阅读区域太小，请扩大终端窗口后重试。")
@@ -137,7 +160,7 @@ def paginate(job: dict[str, Any]) -> tuple[int, list[dict[str, Any]], list[dict[
         css += f"weread-text {{ font-size: {font_size}px !important; line-height: {line_height} !important; }}"
     html = HTML(string=job["source"], base_url=BASE_URL, url_fetcher=fetcher)
     # 只改变排版输入，不改原文、对象身份或源偏移；脚注标记原地改为紧凑角标，普通缺图保留固定占位。
-    candidates = _prepare_annotations(html.etree_element)
+    candidates, stats = _prepare_annotations(html.etree_element)
     document = html.render(
         stylesheets=[CSS(string=job["stylesheet"], base_url=BASE_URL, url_fetcher=fetcher), CSS(string=css)],
         presentational_hints=True,
@@ -146,7 +169,17 @@ def paginate(job: dict[str, Any]) -> tuple[int, list[dict[str, Any]], list[dict[
     temporary = path.with_suffix(".tmp")
     # 从最终布局读取区间，首字下沉也按实际字符参与映射。
     spans = page_spans(document, job["runs"]) if job.get("runs") is not None else []
-    annotations = page_annotations(document, candidates)
+    annotations, cross_chapter_pages = page_annotations(document, candidates)
+    popup_count = sum(1 for item in annotations if item["kind"] == "popup")
+    jump_count = sum(1 for item in annotations if item["kind"] == "jump")
+    if annotations or any(stats.values()):
+        debug(
+            "annotations.extracted",
+            popup_count=popup_count,
+            jump_count=jump_count,
+            cross_chapter_pages=len(cross_chapter_pages),
+            **stats,
+        )
     document.write_pdf(temporary)
     temporary.replace(path)
-    return len(document.pages), spans, annotations
+    return len(document.pages), spans, annotations, cross_chapter_pages

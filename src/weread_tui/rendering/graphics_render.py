@@ -120,6 +120,9 @@ class RenderSession:
                             raise ValueError("annotations")
                         for annotation in raw_annotations:
                             Annotation(**annotation)
+                        raw_cross = result.get("cross_chapter_pages", [])
+                        if not isinstance(raw_cross, list) or not all(type(page) is int for page in raw_cross):
+                            raise ValueError("cross_chapter_pages")
                 except (ValueError, TypeError, KeyError) as result_error:
                     failure("render.result", result_error)
                     raise RenderError("图形渲染进程返回了无效结果，请重试。") from result_error
@@ -146,10 +149,12 @@ class RenderSession:
         result = await self._run(job)
         self.page_count = int(result["page_count"])
         annotations = tuple(Annotation(**item) for item in result.get("annotations", []))
+        cross_chapter_pages = tuple(int(page) for page in result.get("cross_chapter_pages", []))
         self.page_map = PageMap(
             prepared.revision,
             [PageSpan(**span) for span in result["spans"]],
             annotations,
+            cross_chapter_pages,
         ) if prepared is not None else None
         return self.page_count
 

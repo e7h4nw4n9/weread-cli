@@ -83,6 +83,25 @@ async def test_no_annotations_shows_notice_without_entering_hint_mode(tmp_path: 
         assert app.screen is screen
 
 
+async def test_cross_chapter_only_page_notifies_explicit_reason(tmp_path: Path) -> None:
+    """当前页仅含跨章 .xhtml#id 链接时，按 c 不进入选取模式并给出明确跨章提示。"""
+    provider = _make_provider(tmp_path)
+    source = '<p>正文<a href="../Text/page_1_split_7.xhtml#c31077"><sup>[1]</sup></a></p>'
+    document = ChapterDocument(Book("reader", "1", "测试书"), Chapter("2", "第一章"), source, "epub")
+    notices: list[str] = []
+    app = App[None]()
+    async with app.run_test(size=(100, 32)) as pilot:
+        screen = GraphicsScreen(provider, document, TerminalCapabilities(8, 16, True))
+        screen.notify = lambda message, **_kwargs: notices.append(str(message))  # type: ignore[method-assign]
+        await app.push_screen(screen)
+        await _wait_for_ready(screen, pilot)
+
+        await pilot.press("c")
+        await pilot.pause()
+        assert screen.hint_active is False
+        assert notices == ["当前页注释为跨章链接，暂不支持跨章跳转。"]
+
+
 async def test_c_key_hint_mode_escape_cancels_and_opens_scrollable_popup_modal(tmp_path: Path) -> None:
     """按 c 显示角标，拦截误按键，Esc 仅取消选取；输入角标可打开居中可滚动注释弹窗。"""
     provider = _make_provider(tmp_path)
@@ -357,8 +376,20 @@ async def test_repeated_annotation_popups_do_not_leak_kitty_storage_or_evict_boo
             second = chr(ord("a") + (cycle - 1))
             await pilot.press("c")
             await pilot.pause(0.03)
+            # 核实双字母模式按第 1 键 a 不触发删图或整页重传（零闪烁）。
+            tgp_during_prefix: list[dict[str, Any]] = []
+            orig_receive = ghostty_receive
+
+            def spy_prefix(*, payload: str | None = None, **kwargs: Any) -> None:
+                if kwargs.get("m") != 1:
+                    tgp_during_prefix.append(dict(kwargs))
+                orig_receive(payload=payload, **kwargs)
+
+            monkeypatch.setattr(tgp_mod, "_send_tgp_message", spy_prefix)
             await pilot.press("a")
             await pilot.pause(0.03)
+            monkeypatch.setattr(tgp_mod, "_send_tgp_message", orig_receive)
+            assert tgp_during_prefix == [], f"第 {cycle} 轮双字母首按触发了图像删改/重传：{tgp_during_prefix}"
             await pilot.press(second)
             await pilot.pause(0.03)
             assert isinstance(app.screen, AnnotationModal)

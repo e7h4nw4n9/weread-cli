@@ -173,9 +173,8 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
         *,
         foreground: str,
         background: str,
-        prefix: str = "",
     ) -> None:
-        """按 foreground/background 与已输入前缀 prefix 在当前可见页上绘制 hints 角标。"""
+        """按 foreground/background 在当前可见页上绘制 hints 角标。"""
         if self.session is None or not self.page_rows or not hints:
             self.hint_overlay.clear()
             return
@@ -192,7 +191,6 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
             cell_height=self.cell_height,
             foreground=foreground,
             background=background,
-            prefix=prefix,
         )
 
     def jump_to_row(self, row: int) -> None:
