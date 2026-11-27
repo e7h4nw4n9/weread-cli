@@ -249,3 +249,94 @@ async def test_library_errors_and_resume_fallbacks_are_logged(tmp_path: Path) ->
     } <= level_stages
     fallbacks = {record.get("fallback") for level, record in entries if level == "WARNING" and record["stage"] == "library.resume"}
     assert fallbacks == {"start", "local"}
+
+
+async def test_selecting_book_runs_catalogue_and_resume_concurrently_and_refresh_clears_session_catalogue(tmp_path: Path) -> None:
+    """选书时并发执行目录与续读决策；同会话重进复用目录缓存，按 r 刷新后清空缓存获取新目录。"""
+    from weread_tui.storage.progress import ProgressStore
+
+    fixture = json.loads((Path(__file__).parents[1] / "fixtures/chapter.json").read_text())
+    in_flight: set[str] = set()
+    both_in_flight = asyncio.Event()
+    require_concurrent = True
+    chapterinfo_calls = 0
+    catalogue_version = 1
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        """首次选书要求目录与云端进度同时在途，并支持切换目录版本验证按 r 刷新失效。"""
+        nonlocal chapterinfo_calls
+        path = request.url.path
+        if path == "/api/userInfo":
+            return httpx.Response(200, json={})
+        if path.startswith("/web/reader/"):
+            return httpx.Response(200, text="window.__INITIAL_STATE__=" + json.dumps({"reader": {
+                "psvts": "state", "bookInfo": {"bookId": "b1"}, "currentChapter": {"chapterUid": "c8"}}}))
+        if path.startswith("/web/book/chapter/"):
+            endpoint = path.rsplit("/", 1)[1]
+            return httpx.Response(200, json={}) if endpoint == "e_2" else httpx.Response(
+                200, text=fixture["parts"][("e_0", "e_1", "e_3").index(endpoint)])
+        data = json.loads(request.content)
+        api = data["api_name"]
+        if api == "/shelf/sync":
+            return httpx.Response(200, json={"books": [{"bookId": "b1", "title": "并发目录测试书"}]})
+        if api in ("/book/chapterinfo", "/book/getprogress") and require_concurrent:
+            in_flight.add(api)
+            if in_flight == {"/book/chapterinfo", "/book/getprogress"}:
+                both_in_flight.set()
+            await asyncio.wait_for(both_in_flight.wait(), timeout=1.5)
+        if api == "/book/chapterinfo":
+            chapterinfo_calls += 1
+            chapters = [{"chapterUid": "c8", "title": "第一章", "level": 1}]
+            if catalogue_version >= 2:
+                chapters.append({"chapterUid": "c9", "title": "新增第二章", "level": 1})
+            return httpx.Response(200, json={"chapters": chapters})
+        if api == "/book/getprogress":
+            return httpx.Response(200, json={"bookId": "b1", "book": {}})
+        return httpx.Response(200, json={})
+
+    store = CredentialStore()
+    store.save(Credentials(vid="reader", skey="session", api_key="wrk-test"))
+    progress = ProgressStore(tmp_path / "progress.sqlite3")
+    app = WereadApp(AccountService(store, httpx.MockTransport(respond)), progress=progress)
+
+    async def wait_for_graphics() -> GraphicsScreen:
+        """等待图形书页首帧渲染完成。"""
+        while True:
+            screen = app.screen
+            if isinstance(screen, GraphicsScreen) and screen.picture.image is not None and not screen.rendering:
+                return screen
+            await pilot.pause(0.02)
+
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        await pilot.press("enter")
+        first = await asyncio.wait_for(wait_for_graphics(), 15)
+        assert both_in_flight.is_set()
+        assert chapterinfo_calls == 1
+        assert len(first.chapters) == 1
+
+        # 返回书架后重进同书：复用会话目录缓存，不再请求 /book/chapterinfo。
+        require_concurrent = False
+        await pilot.press("escape")
+        while not isinstance(app.screen, LibraryScreen):
+            await pilot.pause(0.02)
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        await pilot.press("enter")
+        reopened = await asyncio.wait_for(wait_for_graphics(), 15)
+        assert chapterinfo_calls == 1
+        assert len(reopened.chapters) == 1
+
+        # 返回书架按 r 刷新：清空会话目录缓存，再次打开获取最新两章目录。
+        await pilot.press("escape")
+        while not isinstance(app.screen, LibraryScreen):
+            await pilot.pause(0.02)
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        catalogue_version = 2
+        await pilot.press("r")
+        await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        await pilot.press("enter")
+        refreshed = await asyncio.wait_for(wait_for_graphics(), 15)
+        assert chapterinfo_calls == 2
+        assert [chapter.uid for chapter in refreshed.chapters] == ["c8", "c9"]

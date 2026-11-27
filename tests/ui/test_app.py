@@ -1,14 +1,24 @@
 """通过真实启动与扫码界面验证缺失凭据时的路由。"""
 
 import asyncio
+import io
+import json
+from pathlib import Path
 
 import httpx
+from PIL import Image
 import pytest
+from textual_image._terminal import CellSize, get_cell_size
+from textual_image.renderable.tgp import Image as TGPRenderable
 
 from weread_tui.ui.app import WereadApp
 from weread_tui.account.account import AccountService
 from weread_tui.account.credentials import Credentials
 from weread_tui.account.credentials import CredentialStore
+from weread_tui.storage.progress import ProgressStore
+from weread_tui.terminal import terminal
+from weread_tui.ui.graphics_screen import GraphicsScreen
+from weread_tui.ui.library import LibraryScreen
 from weread_tui.ui.login import LoginScreen
 
 
@@ -38,3 +48,132 @@ async def test_missing_or_expired_session_automatically_opens_qr(expired: bool) 
         assert isinstance(app.screen, LoginScreen)
         await pilot.press("escape")
         assert not app.is_running
+
+
+class _CountingTransport(httpx.AsyncBaseTransport):
+    """包装 MockTransport 统计连接池关闭次数，在公开传输边界核验连接释放。"""
+
+    def __init__(self, handler: httpx.MockTransport) -> None:
+        """handler 处理响应，aclose_calls 累计连接池关闭次数。"""
+        self._handler = handler
+        self.aclose_calls = 0
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        """转发 request 至受控 MockTransport。"""
+        return await self._handler.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        """累计一次底层连接池关闭。"""
+        self.aclose_calls += 1
+
+
+@pytest.mark.parametrize("lifecycle_event", ["quit", "library_exit", "logout", "session_expired"])
+async def test_app_closes_provider_http_pools_on_quit_logout_and_session_expiry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lifecycle_event: str,
+) -> None:
+    """lifecycle_event 覆盖阅读页退出、书架退出、退出登录与会话失效重建；四条路径均显式释放旧数据提供者连接池。"""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(terminal, "Image", TGPRenderable)
+    monkeypatch.setattr(get_cell_size, "_result", CellSize(8, 16), raising=False)
+
+    fixture = json.loads((Path(__file__).parents[1] / "fixtures/chapter.json").read_text())
+    picture = io.BytesIO()
+    Image.new("RGB", (8, 8), "red").save(picture, format="PNG")
+    png_bytes = picture.getvalue()
+    expired = False
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        """提供书架、目录、正文、插图与登录校验响应，并按 expired 触发会话失效。"""
+        path = request.url.path
+        if path == "/api/userInfo":
+            return httpx.Response(200, json={})
+        if path == "/r/weread-skills":
+            return httpx.Response(200, text="")
+        if path.endswith("getLoginUid"):
+            return httpx.Response(200, json={"uid": "qr-uid"})
+        if path.endswith("getLoginInfo"):
+            await asyncio.sleep(0.02)
+            return httpx.Response(200, json={})
+        if path in ("/web/login/renewal", "/api/skills/apikeyGet"):
+            return httpx.Response(200, json={"errCode": -2012} if expired else {"validKey": True, "apikey": "wrk-test"})
+        if path.startswith("/web/reader/"):
+            state = {"reader": {"psvts": "ps-1", "bookInfo": {"bookId": "1"}, "currentChapter": {"chapterUid": 2}}}
+            return httpx.Response(200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>")
+        if path.startswith("/web/book/chapter/"):
+            endpoint = path.rsplit("/", 1)[1]
+            if endpoint == "e_2":
+                return httpx.Response(200, json={"errCode": -2012} if expired else {})
+            return httpx.Response(200, text=str(fixture["parts"][("e_0", "e_1", "e_3").index(endpoint)]))
+        if path == "/web/book/chapterInfos":
+            return httpx.Response(200, json={"errCode": -2012} if expired else [{"bookId": "1", "updated": []}])
+        if request.url.host == "res.weread.qq.com":
+            return httpx.Response(200, content=png_bytes)
+        data = json.loads(request.content)
+        api = data["api_name"]
+        if api == "/shelf/sync":
+            return httpx.Response(200, json={"books": [{"bookId": "1", "title": "连接池测试书"}]})
+        if api == "/book/chapterinfo":
+            return httpx.Response(200, json={"chapters": [{"chapterUid": 2, "title": "第一章", "level": 1}]})
+        if api == "/book/getprogress":
+            return httpx.Response(200, json={"bookId": "1", "book": {}})
+        return httpx.Response(200, json={})
+
+    transport = _CountingTransport(httpx.MockTransport(respond))
+    store = CredentialStore()
+    store.save(Credentials(vid="reader", skey="session", api_key="wrk-test"))
+    app = WereadApp(AccountService(store, transport), progress=ProgressStore(tmp_path / "progress.sqlite3"))
+
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        library = app.screen
+        assert isinstance(library, LibraryScreen)
+        provider = library.provider
+
+        await pilot.press("enter")
+        async with asyncio.timeout(15):
+            while not (isinstance(app.screen, GraphicsScreen) and app.screen.picture.image is not None and not app.screen.rendering):
+                await pilot.pause(0.02)
+
+        before_close = transport.aclose_calls
+        if lifecycle_event == "quit":
+            await app.action_quit()
+            async with asyncio.timeout(5):
+                while app.is_running:
+                    await pilot.pause(0.02)
+        elif lifecycle_event == "library_exit":
+            await pilot.press("escape")
+            async with asyncio.timeout(5):
+                while not isinstance(app.screen, LibraryScreen):
+                    await pilot.pause(0.02)
+            await pilot.press("q")
+            async with asyncio.timeout(5):
+                while app.is_running:
+                    await pilot.pause(0.02)
+        elif lifecycle_event == "logout":
+            await app.logout()
+            async with asyncio.timeout(5):
+                while not isinstance(app.screen, LoginScreen):
+                    await pilot.pause(0.02)
+            await pilot.pause(0.05)
+        else:
+            expired = True
+            graphic = app.screen
+            assert isinstance(graphic, GraphicsScreen)
+            graphic.stylesheet = None
+            graphic.prefer_cache = False
+            graphic.start_render()
+            async with asyncio.timeout(10):
+                while not isinstance(app.screen, LoginScreen):
+                    await pilot.pause(0.02)
+            await pilot.pause(0.05)
+
+        after_event = transport.aclose_calls
+        # 网关连接池与网页会话连接池在事件触发时已关闭释放。
+        assert after_event >= before_close + 2
+        # 再次调用 provider.aclose() 不产生额外关闭，证实旧连接池已全部释放。
+        await provider.aclose()
+        assert transport.aclose_calls == after_event
+        if app.is_running and isinstance(app.screen, LoginScreen):
+            await pilot.press("escape")
+            await pilot.pause()
