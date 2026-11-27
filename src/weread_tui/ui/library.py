@@ -23,6 +23,7 @@ from weread_tui.weread.provider import ProviderError
 from weread_tui.weread.provider import WereadProvider
 from weread_tui.ui.reader import ReaderScreen
 from weread_tui.ui.navigation import NavigationList
+from weread_tui.ui.search import SearchBar, matches_query
 from weread_tui.storage.progress import ProgressStore
 from weread_tui.reading.reading_resume import select_resume
 from weread_tui.sync.position_sync import PositionSync
@@ -35,9 +36,11 @@ class LibraryScreen(Screen[None]):
         """首页收到明确密钥拒绝，通知应用提供补充入口。"""
 
     BINDINGS = [
-        Binding("escape,q", "back", "退出"),
+        Binding("escape", "back", "退出", priority=True),
+        Binding("q", "back", "退出"),
+        Binding("slash", "search", "搜索", key_display="/"),
         Binding("r", "refresh", "刷新书架"),
-        Binding("question_mark", "help", "帮助"),
+        Binding("question_mark", "help", "帮助", key_display="?"),
     ]
     CATALOGUE_LOADING_WIDTH = 28
     CATALOGUE_LOADING_HEIGHT = 7
@@ -77,7 +80,9 @@ class LibraryScreen(Screen[None]):
         self.debug_mode = debug_mode
         self.progress = progress
         self.provider = WereadProvider(account.credentials, account.transport, cache_reads=progress is not None)
+        self.all_books: list[Book] = []
         self.books: list[Book] = []
+        self.search_query = ""
         self.source_books: list[Book] = []
         self.chapters: list[Chapter] = []
         self.selected_book: Book | None = None
@@ -85,9 +90,10 @@ class LibraryScreen(Screen[None]):
         self.loading_books = False
 
     def compose(self) -> ComposeResult:
-        """生成单栏书籍列表、居中加载态与底部调试状态栏。"""
+        """生成顶部隐藏搜索框、单栏书籍列表、居中加载态与底部调试状态栏。"""
         yield MessageHost()
         yield LoadingState("正在加载书架…", id="library-loading")
+        yield SearchBar(placeholder="搜索书名…", id="library-search")
         state = Static("", id="library-state", markup=False)
         state.display = False
         yield state
@@ -155,6 +161,7 @@ class LibraryScreen(Screen[None]):
         loading.styles.height = None
         loading.styles.offset = (0, 0)
         loading.show("正在加载书架…")
+        self.all_books = []
         self.books = []
         self.chapters = []
         try:
@@ -188,20 +195,28 @@ class LibraryScreen(Screen[None]):
                 self.loading_books = False
 
     async def render_books(self) -> None:
-        """置顶优先，组内取当前账号本地/云端较新阅读时间；一次性批量挂载并保留高亮书籍。"""
+        """置顶优先，组内取当前账号本地/云端较新阅读时间；排序后按当前关键字过滤渲染。"""
         if not self.is_attached or not self.app.is_running:
             return
-        shelf = self.query_one("#books", ListView)
-        selected = self.books[shelf.index] if shelf.index is not None and shelf.index < len(self.books) else None
         try:
             times = self.progress.reading_times(self.provider.account_id) if self.progress is not None else {}
         except sqlite3.Error as error:
             failure("library.order", error)
             self.notify("本地阅读时间暂不可读；暂按云端阅读时间排序，请稍后重试。", severity="warning")
             times = {}
-        self.books = sorted((book for book in self.source_books if book.kind == "book"), key=lambda book: (
+        self.all_books = sorted((book for book in self.source_books if book.kind == "book"), key=lambda book: (
             not book.pinned, -max(book.read_updated_at, times.get(book.book_id, 0))
         ))
+        await self.apply_book_filter()
+        self.show_status()
+
+    async def apply_book_filter(self) -> None:
+        """按当前搜索关键字忽略大小写过滤书架并保持原排序，一次性批量挂载列表项。"""
+        if not self.is_attached or not self.app.is_running:
+            return
+        shelf = self.query_one("#books", ListView)
+        selected = self.books[shelf.index] if shelf.index is not None and shelf.index < len(self.books) else None
+        self.books = [book for book in self.all_books if matches_query(book.title, self.search_query)]
         items = [ListItem(Horizontal(
             Static("📌" if book.pinned else "", classes="book-pin"),
             Label(book.title, classes="book-title", markup=False), classes="book-row"))
@@ -215,20 +230,42 @@ class LibraryScreen(Screen[None]):
                 return
             shelf.index = next((index for index, book in enumerate(self.books) if selected is not None and book.book_id == selected.book_id), 0)
         state = self.query_one("#library-state", Static)
-        state.update("暂无支持阅读的电子书。" if not self.books else "")
+        if not self.all_books:
+            state.update("暂无支持阅读的电子书。")
+        elif not self.books:
+            state.update("未找到匹配的书籍。")
+        else:
+            state.update("")
         if not self.loading_books:
             state.display = not self.books
             shelf.display = bool(self.books)
-        self.show_status()
 
     def on_screen_resume(self) -> None:
         """阅读页关闭后重新排序，保留当前高亮书籍和目录；初次进入仍由加载任务负责。"""
         if self.home and "已失效" in (self.account.web_status, self.account.key_status):
             self.post_message(self.KeyRequired())
             return
-        if self.books and not self.loading_books:
+        if self.all_books and not self.loading_books:
             self.retry_pending_books()
             self.run_worker(self.render_books(), group="shelf", exclusive=True)
+
+    async def on_search_bar_changed(self, event: SearchBar.Changed) -> None:
+        """按 event.query 实时过滤书架，不触发网络请求或加载态闪烁。"""
+        if event.query == self.search_query:
+            return
+        self.search_query = event.query
+        if not self.loading_books:
+            await self.apply_book_filter()
+
+    def on_search_bar_submitted(self) -> None:
+        """搜索框确认后，若存在匹配书籍则将焦点切回书籍列表。"""
+        if self.books:
+            self.query_one("#books", ListView).focus()
+
+    def action_search(self) -> None:
+        """非加载状态下展开并聚焦书架顶部搜索框。"""
+        if not self.loading_books:
+            self.query_one("#library-search", SearchBar).open()
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:
         """event 指定当前选中的书架行。"""
@@ -355,8 +392,18 @@ class LibraryScreen(Screen[None]):
         self.show_status()
         report(self, task, self.notice_version, str(error), finished=True, level="error")
 
-    def action_back(self) -> None:
-        """书架为首页时退出；嵌入其他页面时返回，后台请求随界面移除取消。"""
+    async def action_back(self) -> None:
+        """搜索框展开时先清空过滤并关闭搜索框；否则按首页退出或子页返回。"""
+        search = self.query_one("#library-search", SearchBar)
+        if search.active:
+            had_query = bool(self.search_query)
+            search.close()
+            if had_query:
+                self.search_query = ""
+                await self.apply_book_filter()
+            if self.books:
+                self.query_one("#books", ListView).focus()
+            return
         if self.home:
             self.app.exit()
         else:
@@ -364,4 +411,4 @@ class LibraryScreen(Screen[None]):
 
     def action_help(self) -> None:
         """显示当前界面的导航键位。"""
-        self.notify("j/k 或方向键移动，Enter 直接阅读，r 刷新，Esc 或 q 退出书架；Ctrl+p 命令面板可退出登录。")
+        self.notify("j/k、Ctrl+f/b、Ctrl+d/u、gg/G 移动，/ 搜索书名，Enter 直接阅读，r 刷新，Esc 或 q 退出书架；Ctrl+p 命令面板可退出登录。")
