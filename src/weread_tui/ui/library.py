@@ -377,7 +377,10 @@ class LibraryScreen(Screen[None]):
 
     def show_status(self) -> None:
         """在调试模式更新底部账号与缓存诊断信息。"""
-        if not self.is_attached or not self.is_mounted:
+        if not self.is_attached:
+            return
+        status = next(iter(self.query("#library-status").results(Static)), None)
+        if status is None:
             return
         summary = f"网页会话：{self.account.web_status} · 官方 API Key：{self.account.key_status}"
         if "待验证" in (self.account.web_status, self.account.key_status):
@@ -388,7 +391,6 @@ class LibraryScreen(Screen[None]):
             summary += " 官方接口有版本更新提示，当前数据仍可使用。"
         if self.provider.using_cache:
             summary += " 部分阅读数据来自本地缓存。"
-        status = self.query_one("#library-status", Static)
         status.display = self.debug_mode
         if self.debug_mode:
             status.update(summary)

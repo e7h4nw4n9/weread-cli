@@ -308,3 +308,78 @@ async def test_late_neighbour_page_cannot_delete_current_image(
         assert screen.current_page == target
     finally:
         release_old.set()
+
+
+@pytest.mark.parametrize("close_action", ["back", "chapter", "refresh", "boundary"])
+async def test_resize_and_pixel_poll_during_dismiss_unmount_window_do_not_rerender(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, close_action: str,
+) -> None:
+    """tmp_path/monkeypatch 隔离环境，close_action 覆盖返回/切章/强刷/边界翻章；关闭后卸载窗口期尺寸回调不重启渲染。"""
+    monkeypatch.setattr(get_cell_size, "_result", CellSize(8, 16), raising=False)
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json={}))
+    app = App[None]()
+    provider = WereadProvider(Credentials(vid="reader", skey="session"), transport, tmp_path / "resources")
+    first_chapter = Chapter("2", "第一章")
+    second_chapter = Chapter("3", "第二章")
+    document = ChapterDocument(Book("reader", "1", "书"), first_chapter, "短章正文。", "txt")
+    dismissed: list[object] = []
+
+    async with app.run_test(size=(80, 30)) as pilot:
+        screen = GraphicsScreen(
+            provider, document, TerminalCapabilities(8, 16, True),
+            chapters=[first_chapter, second_chapter],
+        )
+        await app.push_screen(screen, dismissed.append)
+        await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+        assert screen.session.page_count == 1
+
+        async def forbidden_spawn(*command: str, **options: Any) -> asyncio.subprocess.Process:
+            """command/options 代表关闭书页后不应发生的渲染子进程启动。"""
+            raise AssertionError("关闭卸载窗口期不应再启动渲染子进程")
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden_spawn)
+        monkeypatch.setattr(terminal, "get_tiocgwinsz", lambda: (30, 80, 960, 720))
+        version_before = screen.render_version
+
+        if close_action == "back":
+            screen.action_back()
+        elif close_action == "chapter":
+            screen.action_next_chapter()
+        elif close_action == "refresh":
+            screen.action_refresh_chapter()
+        else:
+            screen.move_page(1)
+
+        # 在 dismiss() 触发后、on_unmount 完成前的卸载窗口期立即投递尺寸变化与像素轮询。
+        screen.on_resize(events.Resize.from_dimensions((100, 40), (1000, 800)))
+        screen.check_terminal_size()
+        assert screen.render_version == version_before
+
+        await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), 10)
+        assert len(dismissed) == 1
+        assert screen not in app.screen_stack
+
+
+async def test_loading_state_and_resize_survive_depth_first_child_unmount(
+    reading_view: tuple[App[None], Pilot[None], GraphicsScreen], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """reading_view/monkeypatch 模拟深度优先卸载先移除子标签与加载层时，LoadingState.show 与书页尺寸回调不抛 NoMatches。"""
+    from weread_tui.ui.loading import LoadingState
+
+    app, pilot, screen = reading_view
+    loading = screen.query_one("#graphics-loading", LoadingState)
+    version_before = screen.render_version
+
+    # 模拟深度优先卸载先移除 .loading-label 子节点，但父级 LoadingState 尚未结束卸载。
+    await loading.query_one(".loading-label").remove()
+    loading.show("正在重新排版…")
+
+    # 模拟深度优先卸载已移除 #graphics-loading，但 GraphicsScreen.on_unmount 尚未执行。
+    await loading.remove()
+    monkeypatch.setattr(terminal, "get_tiocgwinsz", lambda: (30, 80, 960, 720))
+    screen.on_resize(events.Resize.from_dimensions((100, 40), (1000, 800)))
+    screen.check_terminal_size()
+    assert screen.render_version == version_before
+    await pilot.pause()

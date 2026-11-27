@@ -295,3 +295,36 @@ async def test_prefetch_failure_stays_silent_without_logout_or_offline_flag(
         new_alerts = [entry for key, entry in app.task_entries.items()
                       if key not in before_entries and entry.level in ("error", "warning")]
         assert new_alerts == []
+
+
+async def test_round_trip_cached_chapter_switches_succeed_under_eager_task_factory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """tmp_path/monkeypatch 隔离缓存与终端；eager_task_factory 下经 []、目录与边界翻页往返切章不卡死。"""
+    assert asyncio.get_running_loop().get_task_factory() is asyncio.eager_task_factory
+    scenario = PrefetchScenario(tmp_path, ch3_mode="illustrated")
+    async with open_book(tmp_path, monkeypatch, scenario, delay=0.05) as (app, pilot):
+        first = await wait_for_page(app, pilot, chapter_uid="2")
+        await asyncio.wait_for(scenario.ch3_done.wait(), 5)
+        await pilot.pause(0.1)
+
+        scenario.requests.clear()
+        await pilot.press("]")
+        ch3 = await wait_for_page(app, pilot, chapter_uid="3", exclude=first)
+        assert [item for item in scenario.requests if item[1] == "3"] == []
+
+        await pilot.press("[")
+        ch2 = await wait_for_page(app, pilot, chapter_uid="2", exclude=ch3)
+        assert [item for item in scenario.requests if item[1] == "2"] == []
+
+        scenario.requests.clear()
+        await pilot.press("t", "j", "enter")
+        ch3_from_toc = await wait_for_page(app, pilot, chapter_uid="3", exclude=ch2)
+        assert [item for item in scenario.requests if item[1] == "3"] == []
+
+        scenario.requests.clear()
+        await pilot.press("h")
+        ch2_from_edge = await wait_for_page(app, pilot, chapter_uid="2", exclude=ch3_from_toc)
+        assert [item for item in scenario.requests if item[1] == "2"] == []
+        assert ch2_from_edge.current_page == ch2_from_edge.session.page_count - 1
+        assert not ch2_from_edge.document.from_cache

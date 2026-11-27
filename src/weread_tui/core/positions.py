@@ -1,5 +1,6 @@
 """阅读锚点与当前分页结果，统一使用 Unicode 码点索引。"""
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
 
@@ -26,15 +27,15 @@ class SourceRun:
     """text 与原始 source_spans 对应；图片使用一个对象占位字符。"""
 
     text: str
-    source_spans: list[tuple[int, int]]
+    source_spans: tuple[tuple[int, int], ...]
 
 
 @dataclass(frozen=True)
 class PreparedDocument:
-    """html 为带来源标记的排版输入，runs 保留原文与规范化文本的关联。"""
+    """html 为带来源标记的排版输入，runs 保留原文与规范化文本的只读关联。"""
 
     html: str
-    runs: dict[str, SourceRun]
+    runs: Mapping[str, SourceRun]
     revision: str
     source_length: int
 

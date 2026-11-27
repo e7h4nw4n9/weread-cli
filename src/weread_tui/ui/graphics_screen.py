@@ -15,6 +15,7 @@ import sqlite3
 
 from textual import events
 from textual.app import ComposeResult
+from textual.await_complete import AwaitComplete
 from textual.containers import Container
 from weread_tui.ui.loading import LoadingState
 from weread_tui.ui.task_messages import report
@@ -181,23 +182,40 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
 
     def _begin_initial_render(self) -> None:
         """首次布局刷新完成后启用尺寸重排监听并立即启动首代次排版，避免挂载初始 Resize 重复触发。"""
-        if self.closing:
+        if not self._can_render():
             return
         self.ready = True
         self.start_render()
 
+    def dismiss(self, result: ChapterTarget | Chapter | str | None = None) -> AwaitComplete:
+        """回传 result 并主动关闭书页前立即标记 closing，避免子树卸载完成前的尺寸回调触发重排。"""
+        if self.is_active:
+            self.closing = True
+        return super().dismiss(result)
+
+    def _can_render(self) -> bool:
+        """返回当前书页与核心排版节点是否均仍存活且未进入关闭卸载阶段。"""
+        if self.closing or not self.is_attached or not self.is_mounted:
+            return False
+        return (
+            self in self.app.screen_stack
+            and bool(self.query("#graphics-page"))
+            and bool(self.query("#graphics-loading"))
+        )
+
     def on_resize(self, event: events.Resize) -> None:
         """收到 event 后清理旧图，等待新布局完成再排版。"""
-        if self.ready and not self.closing:
-            capabilities = refresh_terminal_capabilities(event.size, event.pixel_size)
-            if capabilities is not None:
-                self.capabilities = capabilities
-            self.pages.release_images()
-            self.start_render()
+        if not self.ready or not self._can_render():
+            return
+        capabilities = refresh_terminal_capabilities(event.size, event.pixel_size)
+        if capabilities is not None:
+            self.capabilities = capabilities
+        self.pages.release_images()
+        self.start_render()
 
     def check_terminal_size(self) -> None:
         """检测跨屏等未改变字符网格的像素变化，只在单元格尺寸变化时重排。"""
-        if self.closing:
+        if not self._can_render():
             return
         capabilities = refresh_terminal_capabilities()
         if capabilities is not None and capabilities != self.capabilities:
@@ -207,7 +225,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
 
     def start_render(self) -> None:
         """在后台生成当前章节的 PDF 和首张图片。"""
-        if self.closing:
+        if not self._can_render():
             return
         self.exit_hint_mode()
         if self.pages.user_scroll_pending and self.pending_scroll_anchor is None:
@@ -222,7 +240,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         self.pages.request_layout(self.render_version)
         self.rendering = True
         label = "正在重新排版…" if self.has_displayed_content else "正在加载书页…"
-        self.query_one("#graphics-loading", LoadingState).show(label)
+        for loading in self.query("#graphics-loading").results(LoadingState):
+            loading.show(label)
         work: WorkType[None] = partial(self.render_chapter, self.reading_anchor, self.render_version)
         self.run_worker(work, group="graphics", exclusive=True)
 
@@ -288,8 +307,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         """按 anchor 排版；首次进入章节免除防抖，重排时通过 version 与 120ms 防抖合并连续输入。"""
         if self.has_displayed_content or version > 1:
             await asyncio.sleep(0.12)
-            if version != self.render_version or self.closing:
-                return
+        if version != self.render_version or not self._can_render():
+            return
         started = monotonic()
         area = self.query_one("#graphics-page").content_size
         font_scale, line_height = self.font_scale, self.line_height
@@ -340,14 +359,16 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             resident = await self.pages.install(
                 pending, area.height, self.capabilities.cell_height, version, row, paths, start_neighbors=False
             )
-            if version == self.render_version and not self.closing:
-                self.query_one("#graphics-loading", LoadingState).hide()
+            if version == self.render_version and self._can_render():
+                for loading in self.query("#graphics-loading").results(LoadingState):
+                    loading.hide()
                 self.post_message(ReadingReady(self))
                 if self.reading_ready is not None and not self._reading_ready_notified:
                     self._reading_ready_notified = True
                     self.reading_ready()
                 self.rendered_settings = font_scale, line_height
-                self.query_one("#graphics-error", Static).display = False
+                for error_bar in self.query("#graphics-error").results(Static):
+                    error_bar.display = False
                 self.update_status()
                 has_warning = bool(self.resources.missing) or self.stylesheet_failed
                 info("render.completed", book_id=self.document.book.book_id, chapter_uid=self.document.chapter.uid,
@@ -371,7 +392,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                     await self.pages.warm_neighbors(pending, resident, version, view_version)
         except WebSessionExpired as error:
             if version == self.render_version and not self.closing:
-                self.query_one("#graphics-loading", LoadingState).hide()
+                for loading in self.query("#graphics-loading").results(LoadingState):
+                    loading.hide()
                 failure("render.session", error)
                 report(self, "render", version, str(error), finished=True, level="error")
                 if self.session_expired is not None:
@@ -379,7 +401,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         except (ContentError, ProviderError, RenderError, PositionError) as error:
             if version != self.render_version or self.closing:
                 return
-            self.query_one("#graphics-loading", LoadingState).hide()
+            for loading in self.query("#graphics-loading").results(LoadingState):
+                loading.hide()
             failure("render", error)
             self.font_scale, self.line_height = self.rendered_settings
             report(self, "render", version, str(error), finished=True, level="error")
@@ -408,6 +431,10 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         """顶部只显示当前章节、页码与轻量注释状态，--debug 模式下将阅读时长写入底部状态栏。"""
         if self.closing or not self.is_attached or not self.is_mounted:
             return
+        status = next(iter(self.query("#graphics-status").results(Static)), None)
+        debug_bar = next(iter(self.query("#debug-status").results(Static)), None)
+        if status is None or debug_bar is None:
+            return
         count = self.session.page_count
         text = f"{self.document.chapter.title} · 第 {self.current_page + 1}/{count} 页" if count else self.document.chapter.title
         if self.hint_active:
@@ -418,8 +445,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         elif self.jump_stack:
             depth = f"({len(self.jump_stack)})" if len(self.jump_stack) > 1 else ""
             text += f" · 可按 Ctrl+o 返回{depth}"
-        self.query_one("#graphics-status", Static).update(text)
-        debug_bar = self.query_one("#debug-status", Static)
+        status.update(text)
         show_debug = bool(getattr(self.app, "debug_mode", False)) and self.reading_time_status is not None
         debug_bar.display = show_debug
         if show_debug and self.reading_time_status is not None:
