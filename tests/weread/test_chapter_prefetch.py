@@ -13,10 +13,12 @@ import pytest
 from weread_tui.account.credentials import Credentials
 from weread_tui.core import diagnostics
 from weread_tui.core.models import Book, Chapter, ChapterDocument
+from weread_tui.reading.reading_resume import load_resume, select_resume
 from weread_tui.reading.source_positions import prepare_document
 from weread_tui.storage.progress import ProgressStore
+from weread_tui.sync.models import CloudProgress, ReadingProgress
 from weread_tui.sync.position_sync import PositionSync
-from weread_tui.weread.chapter_protocol import ContentError
+from weread_tui.weread.chapter_protocol import ContentError, encode_id
 from weread_tui.weread.provider import WereadProvider
 from weread_tui.weread.write_protocol import utf16_length
 
@@ -423,3 +425,188 @@ async def test_position_sync_verifies_online_after_prefer_cache_hit(
     assert adopt_sync.status == "已采用较新云端位置"
     assert ("2", False) in get_chapter_calls
     assert "/web/book/chapter/e_0" in requests
+
+
+async def test_get_stylesheet_reuses_short_lived_psvts_from_get_chapter_and_prefetch(tmp_path: Path) -> None:
+    """tmp_path 隔离缓存；首次取章与预取章节紧随其后的样式请求直接复用 psvts，不重复请求阅读页。"""
+    chapter_data = _chapter_fixture()
+    parts = chapter_data["parts"]
+    assert isinstance(parts, list)
+    style = _style_fixture()
+    requests: list[tuple[str, str]] = []
+    reject_ps: set[str] = set()
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """记录所有网页请求，支持对指定 psvts 返回异常以验证自动回退重取阅读页。"""
+        requests.append((request.method, request.url.path))
+        if request.url.path.startswith("/web/reader/"):
+            uid = 3 if request.url.path.endswith("k" + "7") else 2
+            token = f"fresh-{len(requests)}"
+            state = {"reader": {"psvts": token, "bookInfo": {"bookId": "1"}, "currentChapter": {"chapterUid": uid}}}
+            return httpx.Response(200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>")
+        endpoint = request.url.path.rsplit("/", 1)[1]
+        if endpoint == "e_2":
+            body = json.loads(request.content)
+            if body["ps"] in reject_ps:
+                return httpx.Response(200, json={"errCode": -1})
+            return httpx.Response(200, text=style["part"])
+        return httpx.Response(200, text=str(parts[("e_0", "e_1", "e_3").index(endpoint)]))
+
+    credentials = Credentials(vid="reader", skey="session", api_key="wrk-test")
+    book = Book("reader", "1", "测试书")
+    ch2 = Chapter("2", "第一章")
+    ch3 = Chapter("3", "第二章")
+    provider = WereadProvider(credentials, httpx.MockTransport(respond), tmp_path / "resources", cache_reads=True)
+
+    # 1. get_chapter 后紧跟 get_stylesheet：只请求一次 /web/reader/
+    doc2 = await provider.get_chapter(book, ch2)
+    css2 = await provider.get_stylesheet(doc2)
+    assert css2 == style["source"]
+    reader_gets = [path for method, path in requests if method == "GET" and path.startswith("/web/reader/")]
+    assert len(reader_gets) == 1
+
+    # 2. prefetch_chapter 同时缓存正文与样式：只请求一次 /web/reader/
+    requests.clear()
+    # 注意：Chapter("3") 编码后路径需与 respond 匹配，直接从 chapter_protocol 编码验证
+    from weread_tui.weread.chapter_protocol import encode_id
+
+    ch3_suffix = "k" + encode_id("3")
+
+    def respond_ch3(request: httpx.Request) -> httpx.Response:
+        """响应第 3 章正文与样式请求并记录路径。"""
+        requests.append((request.method, request.url.path))
+        if request.url.path.startswith("/web/reader/"):
+            uid = 3 if request.url.path.endswith(ch3_suffix) else 2
+            token = f"ps-{len(requests)}"
+            state = {"reader": {"psvts": token, "bookInfo": {"bookId": "1"}, "currentChapter": {"chapterUid": uid}}}
+            return httpx.Response(200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>")
+        endpoint = request.url.path.rsplit("/", 1)[1]
+        if endpoint == "e_2":
+            body = json.loads(request.content)
+            if body["ps"] in reject_ps:
+                return httpx.Response(200, json={"errCode": -1})
+            return httpx.Response(200, text=style["part"])
+        return httpx.Response(200, text=str(parts[("e_0", "e_1", "e_3").index(endpoint)]))
+
+    provider2 = WereadProvider(credentials, httpx.MockTransport(respond_ch3), tmp_path / "resources2", cache_reads=True)
+    assert await provider2.prefetch_chapter(book, ch3) is True
+    reader_gets_prefetch = [path for method, path in requests if method == "GET" and path.startswith("/web/reader/")]
+    assert len(reader_gets_prefetch) == 1
+
+    # 3. 强刷 get_chapter 得到的 psvts 若在 e_2 被拒绝，自动回退重取阅读页一次并成功返回样式
+    requests.clear()
+    reject_ps.add("ps-1")
+    refreshed_doc = await provider2.get_chapter(book, ch2, prefer_cache=False)
+    recovered_css = await provider2.get_stylesheet(refreshed_doc, prefer_cache=False)
+    assert recovered_css == style["source"]
+    reader_gets_fallback = [path for method, path in requests if method == "GET" and path.startswith("/web/reader/")]
+    assert len(reader_gets_fallback) == 2
+
+    await provider.aclose()
+    await provider2.aclose()
+
+
+async def test_load_resume_prefers_cache_only_for_online_local_resume(tmp_path: Path) -> None:
+    """tmp_path 隔离缓存；仅在线正常且采用本地记录时直通原始缓存，断网回退或较新云端保持原有契约。"""
+    chapter_data = _chapter_fixture()
+    parts = chapter_data["parts"]
+    assert isinstance(parts, list)
+    source = str(chapter_data["source"])
+    requests: list[str] = []
+    state: dict[str, object] = {
+        "shelf_offline": False,
+        "cloud_offline": False,
+        "web_offline": False,
+        "cloud_uid": 2,
+        "cloud_time": 150,
+    }
+    ch3_suffix = "k" + encode_id("3")
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """按 state 开关切换书架/云端进度/正文网络状态并记录外发路径。"""
+        path = request.url.path
+        requests.append(path)
+        if path == "/api/agent/gateway":
+            api = json.loads(request.content)["api_name"]
+            if api == "/shelf/sync":
+                if state["shelf_offline"]:
+                    raise httpx.ConnectError("offline", request=request)
+                return httpx.Response(200, json={"books": [{"bookId": "1", "title": "测试书"}]})
+            assert api == "/book/getprogress"
+            if state["cloud_offline"]:
+                raise httpx.ConnectError("offline", request=request)
+            offset = utf16_length(source[:source.index("微信")])
+            return httpx.Response(200, json={"bookId": "1", "book": {
+                "chapterUid": state["cloud_uid"], "chapterOffset": offset, "updateTime": state["cloud_time"],
+            }})
+        if state["web_offline"]:
+            raise httpx.ConnectError("offline", request=request)
+        if path.startswith("/web/reader/"):
+            uid = 3 if path.endswith(ch3_suffix) else 2
+            payload = {"reader": {"psvts": "ps-resume", "bookInfo": {"bookId": "1"}, "currentChapter": {"chapterUid": uid}}}
+            return httpx.Response(200, text=f"<script>window.__INITIAL_STATE__={json.dumps(payload)};</script>")
+        endpoint = path.rsplit("/", 1)[1]
+        return httpx.Response(200, text=str(parts[("e_0", "e_1", "e_3").index(endpoint)]))
+
+    credentials = Credentials(vid="reader", skey="session", api_key="wrk-test")
+    root = tmp_path / "resources"
+    book = Book("reader", "1", "测试书")
+    ch2 = Chapter("2", "第一章")
+    ch3 = Chapter("3", "第二章")
+    chapters = [ch2, ch3]
+    store = ProgressStore(tmp_path / "progress.sqlite3")
+
+    # 预先在线填充书架、ch2 与 ch3 原始缓存及本地阅读记录（时间 200）。
+    seeder = WereadProvider(credentials, httpx.MockTransport(respond), root, cache_reads=True)
+    await seeder.get_bookshelf()
+    doc2 = await seeder.get_chapter(book, ch2)
+    await seeder.get_chapter(book, ch3)
+    anchor2 = prepare_document(doc2.source).anchor_from_source(doc2.source.index("你好"))
+    store.save(doc2, anchor2, updated_at=200)
+    await seeder.aclose()
+
+    # 1. 在线正常 + 本地进度更新：prefer_cache=True 零正文网络请求且不标离线。
+    online_provider = WereadProvider(credentials, httpx.MockTransport(respond), root, cache_reads=True)
+    plan = await select_resume(online_provider, store, book)
+    assert plan is not None and isinstance(plan.position, ReadingProgress)
+    assert not plan.offline_fallback
+    requests.clear()
+    resumed_doc, resumed_point, _ = await load_resume(online_provider, book, chapters, plan, prefer_cache=True)
+    assert requests == []
+    assert not resumed_doc.from_cache
+    assert not online_provider.using_cache
+    assert resumed_point.source == "local" and resumed_point.anchor == anchor2
+    await online_provider.aclose()
+
+    # 2. 云端进度查询断网回退 + 正文断网：保留 offline_fallback=True 与 from_cache=True。
+    state.update(cloud_offline=True, web_offline=True)
+    offline_provider = WereadProvider(credentials, httpx.MockTransport(respond), root, cache_reads=True)
+    offline_plan = await select_resume(offline_provider, store, book)
+    assert offline_plan is not None and offline_plan.offline_fallback
+    offline_doc, _, _ = await load_resume(offline_provider, book, chapters, offline_plan, prefer_cache=True)
+    assert offline_doc.from_cache is True
+    assert offline_provider.using_cache is True
+    await offline_provider.aclose()
+
+    # 3. 书架已触发断网缓存回退（using_cache=True）时，即使云端进度恢复也不得绕过离线标记。
+    state.update(shelf_offline=True, cloud_offline=False, web_offline=True)
+    partial_provider = WereadProvider(credentials, httpx.MockTransport(respond), root, cache_reads=True)
+    await partial_provider.get_bookshelf()
+    assert partial_provider.using_cache is True
+    partial_plan = await select_resume(partial_provider, store, book)
+    assert partial_plan is not None and not partial_plan.offline_fallback
+    partial_doc, _, _ = await load_resume(partial_provider, book, chapters, partial_plan, prefer_cache=True)
+    assert partial_doc.from_cache is True
+    await partial_provider.aclose()
+
+    # 4. 续读目标为较新云端位置时，即使 prefer_cache=True 且本地已有该章缓存，仍必须联网核实。
+    state.update(shelf_offline=False, cloud_offline=False, web_offline=False, cloud_uid=3, cloud_time=300)
+    cloud_provider = WereadProvider(credentials, httpx.MockTransport(respond), root, cache_reads=True)
+    cloud_plan = await select_resume(cloud_provider, store, book)
+    assert cloud_plan is not None and isinstance(cloud_plan.position, CloudProgress)
+    requests.clear()
+    cloud_doc, cloud_point, _ = await load_resume(cloud_provider, book, chapters, cloud_plan, prefer_cache=True)
+    assert "/web/book/chapter/e_0" in requests
+    assert cloud_doc.verified_online is True
+    assert cloud_point.source == "cloud"
+    await cloud_provider.aclose()

@@ -1,5 +1,6 @@
 """验证资源包、账号隔离缓存和不访问本地文件的资源解析。"""
 
+import asyncio
 import io
 import zipfile
 import tarfile
@@ -330,3 +331,111 @@ async def test_mixed_chapter_downloads_only_real_images_and_ignores_footnotes(tm
     assert list(resources.paths) == [real_url]
     assert resources.missing == []
     assert resources.warning == ""
+
+
+async def test_load_images_reuses_book_tar_cache_across_chapters(tmp_path: Path) -> None:
+    """tmp_path 隔离缓存；同书多章缺图复用 tar_cache，只请求一次 chapterInfos。"""
+    def make_archive(member_name: str, color: str) -> bytes:
+        """构造含单张 PNG 成员 member_name 与颜色 color 的 ZIP 归档。"""
+        picture = io.BytesIO()
+        Image.new("RGB", (8, 8), color).save(picture, format="PNG")
+        bundle_bytes = io.BytesIO()
+        with zipfile.ZipFile(bundle_bytes, "w") as bundle:
+            bundle.writestr(member_name, picture.getvalue())
+        return bundle_bytes.getvalue()
+
+    archive_ch2 = make_archive("Images/ch2.png", "red")
+    archive_ch3 = make_archive("Images/ch3.png", "blue")
+    chapter_infos_calls = 0
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """返回整书两章的 tar 索引及各自压缩包，统计 chapterInfos 调用次数。"""
+        nonlocal chapter_infos_calls
+        if request.url.path == "/web/book/chapterInfos":
+            chapter_infos_calls += 1
+            return httpx.Response(200, json=[{"bookId": "b1", "updated": [
+                {"chapterUid": 2, "tar": "https://res.weread.qq.com/ch2.zip"},
+                {"chapterUid": 3, "tar": "https://res.weread.qq.com/ch3.zip"},
+            ]}])
+        if request.url.path == "/ch2.zip":
+            assert "wr_skey=secret" in request.headers.get("cookie", "")
+            assert "x-skey" not in request.headers
+            return httpx.Response(200, content=archive_ch2)
+        assert request.url.path == "/ch3.zip"
+        assert "wr_skey=secret" in request.headers.get("cookie", "")
+        assert "x-skey" not in request.headers
+        return httpx.Response(200, content=archive_ch3)
+
+    transport = httpx.MockTransport(respond)
+    book = Book("reader", "b1", "书")
+    doc2 = ChapterDocument(book, Chapter("2", "第二章"), '<img src="Images/ch2.png">', "epub")
+    doc3 = ChapterDocument(book, Chapter("3", "第三章"), '<img src="Images/ch3.png">', "epub")
+    tar_cache: dict[str, dict[str, str]] = {}
+
+    async with (
+        create_web_client(Credentials(vid="reader", skey="secret"), transport) as client,
+        httpx.AsyncClient(transport=transport, timeout=20, headers={"User-Agent": client.headers["User-Agent"]}) as downloader,
+    ):
+        res2 = await load_images(client, doc2, tmp_path, transport, tar_cache=tar_cache, downloader=downloader)
+        res3 = await load_images(client, doc3, tmp_path, transport, tar_cache=tar_cache, downloader=downloader)
+
+    assert chapter_infos_calls == 1
+    assert not res2.missing and "Images/ch2.png" in res2.paths
+    assert not res3.missing and "Images/ch3.png" in res3.paths
+
+
+async def test_load_images_downloads_with_bounded_concurrency_and_isolates_external_hosts(tmp_path: Path) -> None:
+    """tmp_path 隔离缓存；多张缺失独立图片按有界并发下载校验，单图失败隔离且外链不泄露 Cookie/认证头。"""
+    picture = io.BytesIO()
+    Image.new("RGB", (8, 8), "green").save(picture, format="PNG")
+    png_bytes = picture.getvalue()
+    in_flight = 0
+    max_in_flight = 0
+    reached_parallel = asyncio.Event()
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        """统计同时在途图片下载数，并校验外链域不携带任何 Cookie 或认证头。"""
+        nonlocal in_flight, max_in_flight
+        if request.url.path == "/web/book/chapterInfos":
+            return httpx.Response(200, json=[{"bookId": "b1", "updated": []}])
+        assert "x-skey" not in request.headers
+        assert "x-vid" not in request.headers
+        assert "authorization" not in request.headers
+        if request.url.host == "wrco-40036.sh.gfp.tencent-cloud.com":
+            assert "cookie" not in request.headers
+        if request.url.path.endswith("bad.png"):
+            return httpx.Response(403)
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        if in_flight >= 2:
+            reached_parallel.set()
+        try:
+            await asyncio.sleep(0.03)
+            return httpx.Response(200, content=png_bytes)
+        finally:
+            in_flight -= 1
+
+    urls = [
+        "https://res.weread.qq.com/img-1.png",
+        "https://wrco-40036.sh.gfp.tencent-cloud.com/img-2.png",
+        "https://res.weread.qq.com/img-3.png",
+        "https://wrco-40036.sh.gfp.tencent-cloud.com/img-4.png",
+        "https://res.weread.qq.com/bad.png",
+        "https://wrco-40036.sh.gfp.tencent-cloud.com/img-5.png",
+        "https://res.weread.qq.com/img-6.png",
+    ]
+    source = "".join(f'<img src="{url}">' for url in urls)
+    document = ChapterDocument(Book("reader", "b1", "书"), Chapter("2", "章"), source, "epub")
+    transport = httpx.MockTransport(respond)
+
+    async with (
+        create_web_client(Credentials(vid="reader", skey="secret"), transport) as client,
+        httpx.AsyncClient(transport=transport, timeout=20, headers={"User-Agent": client.headers["User-Agent"]}) as downloader,
+    ):
+        resources = await load_images(client, document, tmp_path, transport, downloader=downloader)
+
+    assert reached_parallel.is_set()
+    assert 2 <= max_in_flight <= 4
+    assert resources.missing == ["https://res.weread.qq.com/bad.png"]
+    assert len(resources.paths) == 6
+    assert "403" in resources.warning

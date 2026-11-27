@@ -214,7 +214,7 @@ class ReaderScreen(Screen[None]):
             plan = self.resume_plan
             point = None
             if plan is not None:
-                document, point, plan = await load_resume(self.provider, self.book, self.chapters, plan)
+                document, point, plan = await load_resume(self.provider, self.book, self.chapters, plan, prefer_cache=prefer_cache)
             else:
                 document = await self.provider.get_chapter(self.book, self.chapter, prefer_cache=prefer_cache)
             if version != self.load_version or self.closing or self.transitioning:

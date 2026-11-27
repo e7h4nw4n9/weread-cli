@@ -106,9 +106,14 @@ class WereadApp(App[None]):
 
     async def refresh_task_messages(self) -> None:
         """同步所有已挂载屏幕的浮层，当前屏幕负责显示。"""
-        for screen in self.screen_stack:
+        if not self.is_running:
+            return
+        for screen in list(self.screen_stack):
+            if not screen.is_attached:
+                continue
             for host in screen.query(MessageHost):
-                await host.show_entries(self.task_entries)
+                if host.is_attached:
+                    await host.show_entries(self.task_entries)
 
     async def on_message_host_ready(self) -> None:
         """新页面挂载时继承尚未到期的消息。"""
@@ -213,12 +218,29 @@ class WereadApp(App[None]):
         elif event.button.id == "set-api-key":
             self.push_screen(ApiKeyScreen(), self.key_submitted)
 
+    async def _close_providers(self, screens: Iterable[Screen[object]] | None = None) -> None:
+        """去重关闭 screens（默认当前屏幕栈）中书架或阅读页持有的数据提供者连接池。"""
+        seen: set[int] = set()
+        targets = list(self.screen_stack if screens is None else screens)
+        for screen in targets:
+            if isinstance(screen, (LibraryScreen, ReaderScreen)):
+                provider = screen.provider
+                if id(provider) not in seen:
+                    seen.add(id(provider))
+                    await provider.aclose()
+
+    async def on_unmount(self) -> None:
+        """应用卸载时兜底关闭尚未释放的数据提供者连接池。"""
+        await self._close_providers()
+
     async def on_library_screen_key_required(self) -> None:
         """书架明确拒绝密钥时返回凭据修复流程，无需退出或再次扫码。"""
         if self.recovery_loading:
             return
         if isinstance(self.screen, LibraryScreen):
+            library = self.screen
             await self.pop_screen()
+            await library.provider.aclose()
             self.route_account()
 
     def login_finished(self, credentials: Credentials | None) -> None:
@@ -284,10 +306,12 @@ class WereadApp(App[None]):
         self.account.web_status = "已失效"
         self.recovery_loading = True
         await reader.close_reader(local_only=True)
-        for screen in self.screen_stack[1:]:
+        closing_screens = list(self.screen_stack[1:])
+        for screen in closing_screens:
             self.workers.cancel_node(screen)
         while len(self.screen_stack) > 1:
             await self.pop_screen()
+        await self._close_providers(closing_screens)
         self.update_account()
         self.notify("网页会话已失效，请重新扫码；原书位置已保留。", severity="error")
         if automatic:
@@ -308,6 +332,7 @@ class WereadApp(App[None]):
             self.recovery = None
             return
         provider = WereadProvider(self.account.credentials, self.account.transport, cache_reads=self.progress is not None)
+        pushed = False
         try:
             chapters = await provider.get_chapters(old.book)
             chapter = next((item for item in chapters if item.uid == old.chapter.uid), None)
@@ -320,12 +345,16 @@ class WereadApp(App[None]):
             reader.record_start = False
             recovery.reader = reader
             await self.push_screen(reader)
+            pushed = True
         except (ProviderError, ContentError) as error:
             failure("reading.resume", error, book_id=old.book.book_id)
             self.notify(str(error), severity="error")
         except sqlite3.Error as error:
             failure("reading.resume.storage", error)
             self.notify("本地阅读记录暂不可用，请稍后重试恢复。", severity="error")
+        finally:
+            if not pushed:
+                await provider.aclose()
 
     def on_reading_ready(self, event: ReadingReady) -> None:
         """实际显示恢复后的书页后结束本次恢复过程。"""
@@ -340,10 +369,11 @@ class WereadApp(App[None]):
             yield SystemCommand("退出登录", "清除全部本地授权并重新扫码，保留阅读记录", self.logout)
 
     async def action_quit(self) -> None:
-        """正常退出先结算当前阅读，位置和时长共用生命周期预算。"""
+        """正常退出先结算当前阅读并释放数据连接池，位置和时长共用生命周期预算。"""
         for screen in self.screen_stack:
             if isinstance(screen, ReaderScreen):
                 await screen.close_reader()
+        await self._close_providers()
         exit_warning = None
         if self.progress is not None and self.progress.unsaved_time:
             try:
@@ -354,16 +384,18 @@ class WereadApp(App[None]):
         self.exit(message=exit_warning)
 
     async def logout(self) -> None:
-        """停止旧任务、清除授权并开始新的扫码，不执行离书补传。"""
+        """停止旧任务、关闭连接池、清除授权并开始新的扫码，不执行离书补传。"""
         self.recovery_loading = True
         self.recovery = None
         self.stay_on_login_cancel = True
-        for screen in self.screen_stack[1:]:
+        closing_screens = list(self.screen_stack[1:])
+        for screen in closing_screens:
             if isinstance(screen, ReaderScreen):
                 await screen.close_reader(local_only=True)
             self.workers.cancel_node(screen)
         while len(self.screen_stack) > 1:
             await self.pop_screen()
+        await self._close_providers(closing_screens)
         try:
             await asyncio.to_thread(self.account.store.clear)
         except KeyringError as error:
