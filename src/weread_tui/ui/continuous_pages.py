@@ -14,11 +14,13 @@ from textual.message import Message
 from textual.worker import WorkType
 from textual_image.widget import AutoImage, Image, SixelImage
 
+from weread_tui.core.annotations import Annotation
 from weread_tui.core.diagnostics import failure, warning
 from weread_tui.rendering.graphics_render import RenderError
 from weread_tui.rendering.graphics_render import RenderSession
 from weread_tui.core.positions import CharacterBox, PageSpan
 from weread_tui.core.positions import VisibleLine
+from weread_tui.ui.annotation_overlay import AnnotationOverlay
 from weread_tui.ui.cursor_overlay import CursorOverlay
 
 
@@ -27,9 +29,10 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
 
     DEFAULT_CSS = """
     ContinuousPages { height: 1fr; width: 100%; overflow-y: scroll; scrollbar-size-vertical: 0; }
-    ContinuousPages #page-canvas { width: 100%; layers: pages cursor; }
+    ContinuousPages #page-canvas { width: 100%; layers: pages cursor hints; }
     ContinuousPages .book-page { layer: pages; }
     ContinuousPages #reading-cursor { layer: cursor; }
+    ContinuousPages .annotation-hint-layer { layer: hints; }
     ContinuousPages Image { position: absolute; width: 100%; }
     """
 
@@ -49,6 +52,7 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
         super().__init__(id="graphics-page")
         self.images: dict[int, AutoImage | SixelImage] = {}
         self.cursor = CursorOverlay()
+        self.hint_overlay = AnnotationOverlay()
         self.session: RenderSession | None = None
         self.page_rows = 0
         self.cell_height = 0
@@ -63,7 +67,7 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
 
     def compose(self) -> ComposeResult:
         """固定高度画布代表整章，实际图像以绝对位置按需挂载。"""
-        yield Vertical(self.cursor.widget, id="page-canvas")
+        yield Vertical(self.cursor.widget, *self.hint_overlay.slots, id="page-canvas")
 
     def request_layout(self, generation: int) -> None:
         """generation 标记新排版；取消旧视口请求，但保留旧书页供失败时继续阅读。"""
@@ -126,25 +130,83 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
             await canvas.mount(*mounted)
         return resident
 
-    def lines_at(self, row: int) -> list[VisibleLine]:
-        """按 row 返回当前排版中实际可见的行，既用于显示统计也用于保留尚未完成的滚动目标。"""
-        assert self.session is not None and self.session.page_map is not None
-        lines = []
+    def _viewport_slices(self, row: int) -> list[tuple[int, float, float]]:
+        """按终端行 row 返回视口覆盖的各布局页及对应的像素区间 (page, top, bottom)。"""
+        if self.session is None or not self.page_rows:
+            return []
+        slices: list[tuple[int, float, float]] = []
         for page in self.visible_pages(row, self.page_rows, self.session.page_count):
             top = (row - page * self.page_rows) * self.cell_height
             bottom = top + self.content_size.height * self.cell_height
-            lines.extend(self.session.page_map.visible_lines(page, max(0, top), bottom))
+            slices.append((page, max(0.0, float(top)), float(bottom)))
+        return slices
+
+    def lines_at(self, row: int) -> list[VisibleLine]:
+        """按 row 返回当前排版中实际可见的行，既用于显示统计也用于保留尚未完成的滚动目标。"""
+        assert self.session is not None and self.session.page_map is not None
+        lines: list[VisibleLine] = []
+        for page, top, bottom in self._viewport_slices(row):
+            lines.extend(self.session.page_map.visible_lines(page, top, bottom))
         return lines
 
     def readable_images_at(self, row: int) -> list[PageSpan]:
         """按 row 提取当前实际视口内的成功图片，邻页缓存和占位均不计入。"""
         assert self.session is not None and self.session.page_map is not None
-        images = []
-        for page in self.visible_pages(row, self.page_rows, self.session.page_count):
-            top = (row - page * self.page_rows) * self.cell_height
-            bottom = top + self.content_size.height * self.cell_height
-            images.extend(self.session.page_map.readable_images(page, max(0, top), bottom))
+        images: list[PageSpan] = []
+        for page, top, bottom in self._viewport_slices(row):
+            images.extend(self.session.page_map.readable_images(page, top, bottom))
         return images
+
+    def annotations_at(self, row: int) -> list[Annotation]:
+        """按 row 提取当前实际视口内的可交互注释，保持阅读顺序。"""
+        if self.session is None or self.session.page_map is None or not self.page_rows:
+            return []
+        items: list[Annotation] = []
+        for page, top, bottom in self._viewport_slices(row):
+            items.extend(self.session.page_map.visible_annotations(page, top, bottom))
+        return items
+
+    def show_hints(
+        self,
+        hints: list[tuple[str, Annotation]],
+        *,
+        foreground: str,
+        background: str,
+        prefix: str = "",
+    ) -> None:
+        """按 foreground/background 与已输入前缀 prefix 在当前可见页上绘制 hints 角标。"""
+        if self.session is None or not self.page_rows or not hints:
+            self.hint_overlay.clear()
+            return
+        hints_by_page: dict[int, list[tuple[str, Annotation]]] = {}
+        page_paths: dict[int, Path] = {}
+        for label, annotation in hints:
+            hints_by_page.setdefault(annotation.page, []).append((label, annotation))
+            if annotation.page not in page_paths:
+                page_paths[annotation.page] = self.session.directory / f"page-{annotation.page}.png"
+        self.hint_overlay.paint(
+            hints_by_page,
+            page_paths,
+            page_rows=self.page_rows,
+            cell_height=self.cell_height,
+            foreground=foreground,
+            background=background,
+            prefix=prefix,
+        )
+
+    def jump_to_row(self, row: int) -> None:
+        """以 remember=False 跳转到指定终端行 row，用于注释跳转与返回而不覆盖阅读进度。"""
+        if self.session is None or not self.page_rows:
+            return
+        max_row = max(0, (self.session.page_count - 1) * self.page_rows)
+        clamped = max(0, min(row, max_row))
+        self.hint_overlay.clear()
+        self.user_scroll_pending = False
+        self.view_version += 1
+        self.scroll_to(y=clamped, animate=False, immediate=True, force=True)
+        self.target_row = self.scroll_offset.y
+        work: WorkType[None] = partial(self.show_row, self.target_row, self.view_version, False)
+        self.run_worker(work, group="viewport", exclusive=True)
 
     def frame(self, row: int, remember: bool, *, rolled_back: bool = False, processed: asyncio.Event | None = None) -> None:
         """提交 row 已完成的画面；remember 标记用户滚动，processed 用于等待首帧位置落盘。"""
@@ -313,6 +375,7 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
     def release_images(self) -> None:
         """清空所有协议图像并卸载旧窗口，不影响只保留元数据的整章 PDF。"""
         self.cursor.clear()
+        self.hint_overlay.clear()
         for image in self.images.values():
             image.image = None
             image.remove()

@@ -1,0 +1,293 @@
+"""真实图形排版与 Textual Pilot 下的注释选取、弹窗查看、章内跳转与返回原位置测试。"""
+
+import asyncio
+import json
+from pathlib import Path
+
+import httpx
+from textual.app import App
+from textual.pilot import Pilot
+from textual.widgets import Static
+
+from weread_tui.account.account import AccountService
+from weread_tui.account.credentials import Credentials, CredentialStore
+from weread_tui.core.models import Book, Chapter, ChapterDocument
+from weread_tui.reading.reading_clock import ReadingClock
+from weread_tui.storage.progress import ProgressStore
+from weread_tui.sync.position_sync import PositionSync
+from weread_tui.terminal.terminal import TerminalCapabilities
+from weread_tui.ui.annotation_modal import AnnotationModal
+from weread_tui.ui.graphics_screen import GraphicsScreen
+from weread_tui.ui.navigation import VimScroll, build_help_sections
+from weread_tui.weread.provider import WereadProvider
+
+
+def _make_provider(tmp_path: Path) -> WereadProvider:
+    """构建仅响应原书样式为空的隔离 WereadProvider，不访问真实网络。"""
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            state = {
+                "reader": {
+                    "psvts": "state",
+                    "bookInfo": {"bookId": "1"},
+                    "currentChapter": {"chapterUid": 2},
+                }
+            }
+            return httpx.Response(200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>")
+        return httpx.Response(200, json={})
+
+    account = AccountService(CredentialStore(), transport=httpx.MockTransport(respond))
+    return WereadProvider(Credentials(vid="reader", skey="session"), account.transport, tmp_path)
+
+
+async def _wait_for_ready(screen: GraphicsScreen, pilot: Pilot[None]) -> None:
+    """等待图形书页完成排版并显示当前帧。"""
+    async def ready() -> None:
+        while screen.rendering or screen.picture.image is None or screen.displayed_frame is None:
+            await pilot.pause(0.02)
+
+    await asyncio.wait_for(ready(), timeout=15)
+
+
+async def _wait_for_page_index(screen: GraphicsScreen, pilot: Pilot[None], expected_page: int) -> None:
+    """等待图形书页完成异步视口更新并落到 expected_page。"""
+    async def reached() -> None:
+        while screen.rendering or screen.current_page != expected_page or screen.displayed_frame is None:
+            await pilot.pause(0.02)
+
+    await asyncio.wait_for(reached(), timeout=15)
+
+
+async def test_no_annotations_shows_notice_without_entering_hint_mode(tmp_path: Path) -> None:
+    """当前视口仅有不可交互标记（情况 3）时按 c 不进入选取模式并停留在阅读页。"""
+    provider = _make_provider(tmp_path)
+    source = (
+        '<p>普通正文<sup>[1]</sup>'
+        '<img alt="  " class="qqreader-footnote" src="../Images/note.png"/>'
+        '<a href="#missing"><sup>[2]</sup></a>'
+        '<a href="https://example.invalid">外链</a></p>'
+    )
+    document = ChapterDocument(Book("reader", "1", "测试书"), Chapter("2", "第一章"), source, "epub")
+    app = App[None]()
+    async with app.run_test(size=(100, 32)) as pilot:
+        screen = GraphicsScreen(provider, document, TerminalCapabilities(8, 16, True))
+        await app.push_screen(screen)
+        await _wait_for_ready(screen, pilot)
+
+        await pilot.press("c")
+        await pilot.pause()
+        assert screen.hint_active is False
+        assert not screen.pages.hint_overlay.active
+        assert app.screen is screen
+
+
+async def test_c_key_hint_mode_escape_cancels_and_opens_scrollable_popup_modal(tmp_path: Path) -> None:
+    """按 c 显示角标，拦截误按键，Esc 仅取消选取；输入角标可打开居中可滚动注释弹窗。"""
+    provider = _make_provider(tmp_path)
+    long_note = "\n".join(f"第 {index} 行详细注释内容，用于验证弹窗滚动。" for index in range(1, 45))
+    source = (
+        f'<p>正文一<img alt="{long_note}" class="qqreader-footnote" src="../Images/note.png"/>'
+        '正文二<a href="#hidden-note"><sup>[2]</sup></a>'
+        '<a href="#missing"><sup>[3]</sup></a></p>'
+        '<aside id="hidden-note" style="display: none;">隐藏的 EPUB3 注释正文 [含方括号]</aside>'
+    )
+    document = ChapterDocument(Book("reader", "1", "测试书"), Chapter("2", "第一章"), source, "epub")
+    app = App[None]()
+    async with app.run_test(size=(90, 26)) as pilot:
+        screen = GraphicsScreen(provider, document, TerminalCapabilities(8, 16, True), reading_clock=ReadingClock())
+        await app.push_screen(screen)
+        await _wait_for_ready(screen, pilot)
+
+        await pilot.press("c")
+        await pilot.pause()
+        assert screen.hint_active is True
+        assert list(screen.hint_targets) == ["1", "2"]
+        assert screen.pages.hint_overlay.active
+        status_text = str(screen.query_one("#graphics-status", Static).render())
+        assert "选取注释" in status_text
+
+        # 选取模式下按未分配字母 q 不应关闭阅读页，仍保持选取模式。
+        await pilot.press("q")
+        await pilot.pause()
+        assert app.screen is screen
+        assert screen.hint_active is True
+
+        # Esc 仅退出选取模式，不退出阅读页。
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app.screen is screen
+        assert screen.hint_active is False
+        assert not screen.pages.hint_overlay.active
+
+        # 再次按 c 并按 1 打开长注释弹窗，支持 VimScroll 滚动、刷新阅读活动时间并按 q 关闭。
+        clock = screen.reading_clock
+        assert clock is not None
+        await pilot.press("c")
+        await pilot.pause()
+        await pilot.press("1")
+        await pilot.pause()
+        assert screen.hint_active is False
+        assert isinstance(app.screen, AnnotationModal)
+        modal = app.screen
+        body = modal.query_one("#annotation-body", VimScroll)
+        assert "第 1 行详细注释内容" in str(modal.query_one("#annotation-content", Static).render())
+        assert body.scroll_offset.y == 0
+        before_activity = clock.active_at
+        await pilot.pause(0.02)
+        await pilot.press("j")
+        await pilot.pause()
+        assert body.scroll_offset.y > 0
+        assert clock.active_at > before_activity
+
+        await pilot.press("q")
+        await pilot.pause()
+        assert app.screen is screen
+
+        # 按 c 并按 2 打开隐藏 EPUB3 脚注弹窗（含方括号纯文本安全渲染），Enter 也可关闭。
+        await pilot.press("c")
+        await pilot.pause()
+        await pilot.press("2")
+        await pilot.pause()
+        assert isinstance(app.screen, AnnotationModal)
+        assert "[含方括号]" in str(app.screen.query_one("#annotation-content", Static).render())
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.screen is screen
+
+
+async def test_jump_annotation_preserves_progress_supports_nested_stack_and_returns_across_reflow(tmp_path: Path) -> None:
+    """情况 2 跳转不覆写本地/云端进度，支持嵌套跳转与字号重排后通过 Backspace/Ctrl+o 逐级精确返回。"""
+    provider = _make_provider(tmp_path)
+    book = Book("reader", "1", "测试书")
+    chapter = Chapter("2", "第一章")
+    source = (
+        '<p>原始阅读正文起点。<a href="#endnote-1"><sup>[1]</sup></a>后续正文。</p>'
+        '<p style="break-before: page;">中间过渡页面内容。</p>'
+        '<p id="endnote-1" style="break-before: page;">第一条尾注正文，参见<a href="#endnote-2"><sup>[2]</sup></a>。</p>'
+        '<p id="endnote-2" style="break-before: page;">第二条嵌套尾注正文。</p>'
+    )
+    document = ChapterDocument(book, chapter, source, "epub")
+    store = ProgressStore(tmp_path / "progress.sqlite3")
+    sync = PositionSync(provider, store, book)
+    app = App[None]()
+    async with app.run_test(size=(90, 26)) as pilot:
+        screen = GraphicsScreen(
+            provider,
+            document,
+            TerminalCapabilities(8, 16, True),
+            progress=store,
+            sync=sync,
+            record_start=True,
+            reading_clock=ReadingClock(),
+        )
+        await app.push_screen(screen)
+        await _wait_for_ready(screen, pilot)
+        assert screen.current_page == 0
+        initial_saved = store.load("reader", "1", "2")
+        initial_pending = store.pending_position("reader", "1")
+        assert initial_saved is not None
+
+        # 第 1 次跳转：正文页 -> 尾注 1（第 2 页）。
+        await pilot.press("c")
+        await pilot.pause()
+        await pilot.press("1")
+        await _wait_for_page_index(screen, pilot, 2)
+        assert "可按 Ctrl+o 返回" in str(screen.query_one("#graphics-status", Static).render())
+        assert store.load("reader", "1", "2") == initial_saved
+        assert store.pending_position("reader", "1") == initial_pending
+
+        # 第 2 次嵌套跳转：尾注 1 -> 尾注 2（第 3 页）。
+        await pilot.press("c")
+        await pilot.pause()
+        await pilot.press("1")
+        await _wait_for_page_index(screen, pilot, 3)
+        assert "可按 Ctrl+o 返回(2)" in str(screen.query_one("#graphics-status", Static).render())
+        assert store.load("reader", "1", "2") == initial_saved
+
+        # 在尾注 2 处放大字号触发整章重排，确认停留在尾注 2 且旧栈可跨重排定位。
+        old_generation = screen.pages.generation
+        await pilot.press("plus")
+
+        async def reflowed() -> None:
+            while screen.rendering or screen.pages.generation == old_generation or screen.displayed_frame is None:
+                await pilot.pause(0.02)
+
+        await asyncio.wait_for(reflowed(), timeout=15)
+        assert screen.session.page_map is not None
+        endnote1_anchor = screen.prepared.anchor_from_source(source.index("第一条尾注正文"))
+        endnote2_anchor = screen.prepared.anchor_from_source(source.index("第二条嵌套尾注正文"))
+        origin_anchor = screen.prepared.anchor_from_source(source.index("原始阅读正文起点"))
+        assert screen.current_page == screen.session.page_map.locate(endnote2_anchor)
+
+        # Backspace 返回上一层（尾注 1）。
+        await pilot.press("backspace")
+        await _wait_for_page_index(screen, pilot, screen.session.page_map.locate(endnote1_anchor))
+        status_after_first_back = str(screen.query_one("#graphics-status", Static).render())
+        assert "可按 Ctrl+o 返回" in status_after_first_back
+        assert "(2)" not in status_after_first_back
+
+        # Ctrl+o 返回最原始阅读页（第 0 页），栈清空且持久进度未被尾注污染。
+        await pilot.press("ctrl+o")
+        await _wait_for_page_index(screen, pilot, screen.session.page_map.locate(origin_anchor))
+        assert screen.jump_stack == []
+        assert "可按 Ctrl+o 返回" not in str(screen.query_one("#graphics-status", Static).render())
+        assert store.load("reader", "1", "2") == initial_saved
+        assert store.pending_position("reader", "1") == initial_pending
+
+        # 再次跳转至尾注 1 后手动翻页浏览，仍可通过 Ctrl+o 准确回到原始阅读页。
+        await pilot.press("c")
+        await pilot.pause()
+        await pilot.press("1")
+        await _wait_for_page_index(screen, pilot, screen.session.page_map.locate(endnote1_anchor))
+        await pilot.press("l")
+        await _wait_for_page_index(screen, pilot, screen.session.page_map.locate(endnote2_anchor))
+        await pilot.press("ctrl+o")
+        await _wait_for_page_index(screen, pilot, screen.session.page_map.locate(origin_anchor))
+        assert screen.jump_stack == []
+
+
+async def test_double_char_hint_prefix_backspace_and_c_as_hint_key(tmp_path: Path) -> None:
+    """超过 35 个注释时自动切换双字母编码，支持前缀回显、Backspace 退格及选取态下输入 c 选中角标。"""
+    provider = _make_provider(tmp_path)
+    markers = "".join(
+        f'字<img alt="批量注释-{index}" class="qqreader-footnote" src="../Images/note.png"/>'
+        for index in range(1, 37)
+    )
+    document = ChapterDocument(Book("reader", "1", "测试书"), Chapter("2", "第一章"), f"<p>{markers}</p>", "epub")
+    app = App[None]()
+    async with app.run_test(size=(120, 40)) as pilot:
+        screen = GraphicsScreen(provider, document, TerminalCapabilities(8, 16, True))
+        await app.push_screen(screen)
+        await _wait_for_ready(screen, pilot)
+
+        await pilot.press("c")
+        await pilot.pause()
+        assert screen.hint_active is True
+        assert len(screen.hint_targets) == 36
+        assert all(len(key) == 2 for key in screen.hint_targets)
+
+        await pilot.press("a")
+        await pilot.pause()
+        assert screen.hint_buffer == "a"
+        assert "[a]" in str(screen.query_one("#graphics-status", Static).render())
+
+        await pilot.press("backspace")
+        await pilot.pause()
+        assert screen.hint_buffer == ""
+
+        # 依次输入 a、c 选中第 3 条注释（编码 ac），验证 c 在选取态下不会被重复当作入口键。
+        await pilot.press("a")
+        await pilot.pause()
+        await pilot.press("c")
+        await pilot.pause()
+        assert screen.hint_active is False
+        assert isinstance(app.screen, AnnotationModal)
+        assert "批量注释-3" in str(app.screen.query_one("#annotation-content", Static).render())
+
+
+def test_help_sections_include_annotation_select_and_jump_back() -> None:
+    """快捷键帮助的图形阅读分组自动收录 c 选取注释与 Ctrl+o/Backspace 返回原位置。"""
+    graphics = build_help_sections("graphics")[0]
+    entries = {(entry.key, entry.description) for entry in graphics.entries}
+    assert ("c", "选取注释") in entries
+    assert ("Ctrl+o/Backspace", "返回原位置") in entries

@@ -8,6 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+from weread_tui.core.annotations import Annotation
 from weread_tui.core.diagnostics import LOG_LEVEL_ENV, current_level_name, failure, phase
 from weread_tui.core.positions import PageMap
 from weread_tui.core.positions import PageSpan
@@ -114,6 +115,11 @@ class RenderSession:
                             raise ValueError("spans")
                         for span in result["spans"]:
                             PageSpan(**span)
+                        raw_annotations = result.get("annotations", [])
+                        if not isinstance(raw_annotations, list):
+                            raise ValueError("annotations")
+                        for annotation in raw_annotations:
+                            Annotation(**annotation)
                 except (ValueError, TypeError, KeyError) as result_error:
                     failure("render.result", result_error)
                     raise RenderError("图形渲染进程返回了无效结果，请重试。") from result_error
@@ -139,7 +145,12 @@ class RenderSession:
             job["runs"] = {run_id: run.text for run_id, run in prepared.runs.items()}
         result = await self._run(job)
         self.page_count = int(result["page_count"])
-        self.page_map = PageMap(prepared.revision, [PageSpan(**span) for span in result["spans"]]) if prepared is not None else None
+        annotations = tuple(Annotation(**item) for item in result.get("annotations", []))
+        self.page_map = PageMap(
+            prepared.revision,
+            [PageSpan(**span) for span in result["spans"]],
+            annotations,
+        ) if prepared is not None else None
         return self.page_count
 
     async def page(self, index: int) -> Path:

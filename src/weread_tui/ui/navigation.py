@@ -271,6 +271,8 @@ GRAPHICS_BINDINGS = [
     Binding("minus", "font(-0.1)", "缩小字号", key_display="-"),
     Binding("shift+up", "spacing(0.2)", "增大行距", key_display="Shift+↑"),
     Binding("shift+down", "spacing(-0.2)", "缩小行距", key_display="Shift+↓"),
+    Binding("c", "select_annotation", "选取注释"),
+    Binding("ctrl+o,backspace", "jump_back", "返回原位置", key_display="Ctrl+o/Backspace"),
 ]
 
 GLOBAL_HELP_ENTRIES: tuple[HelpEntry, ...] = (

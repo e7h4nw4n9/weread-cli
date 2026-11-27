@@ -1,5 +1,6 @@
 """WeasyPrint 70 布局树的单一位置适配器。"""
 
+from dataclasses import dataclass
 from typing import Any
 from collections.abc import Iterator
 
@@ -69,3 +70,72 @@ def page_spans(document: Any, runs: dict[str, str]) -> list[dict[str, Any]]:
     if runs and not spans:
         raise PositionError("正文未能生成可定位的排版内容，无法保证阅读位置。")
     return spans
+
+
+@dataclass(frozen=True)
+class _MarkerBox:
+    """记录单个可见注释标记在最终布局中的顺序、页码与像素矩形。"""
+
+    order: int
+    page: int
+    x: float
+    top: float
+    width: float
+    height: float
+
+
+def page_annotations(document: Any, candidates: dict[str, dict[str, str]]) -> list[dict[str, Any]]:
+    """从 WeasyPrint 70 布局树提取 candidates 中可见注释的像素矩形与章内目标位置。"""
+    if not candidates:
+        return []
+    markers: dict[str, _MarkerBox] = {}
+    targets: dict[str, tuple[int, float]] = {}
+    for page_index, page in enumerate(document.pages):
+        for box, _line, visible in layout_boxes(page._page_box):
+            if not visible or box.element is None:
+                continue
+            if any(pseudo in (box.element_tag or "") for pseudo in ("::before", "::after")):
+                continue
+            element = box.element
+            element_id = element.get("id")
+            if element_id and element_id not in targets:
+                targets[element_id] = (page_index, float(box.position_y))
+            if element.tag == "a":
+                anchor_name = element.get("name")
+                if anchor_name and anchor_name not in targets:
+                    targets[anchor_name] = (page_index, float(box.position_y))
+            annotation_id = element.get("data-weread-annotation-id")
+            if (annotation_id in candidates and annotation_id not in markers
+                    and (box.width > 0 or box.height > 0)):
+                markers[annotation_id] = _MarkerBox(
+                    len(markers),
+                    page_index,
+                    float(box.position_x),
+                    float(box.position_y),
+                    float(box.width),
+                    float(box.height),
+                )
+    resolved: list[tuple[int, dict[str, Any]]] = []
+    for annotation_id, candidate in candidates.items():
+        marker = markers.get(annotation_id)
+        if marker is None:
+            continue
+        base: dict[str, Any] = {
+            "annotation_id": annotation_id,
+            "page": marker.page,
+            "x": marker.x,
+            "top": marker.top,
+            "width": marker.width,
+            "height": marker.height,
+        }
+        if candidate["kind"] == "popup":
+            resolved.append((marker.order, {**base, "kind": "popup", "text": candidate["text"]}))
+        elif candidate["kind"] == "link":
+            target = targets.get(candidate["target_id"])
+            if target is not None:
+                resolved.append((marker.order, {**base, "kind": "jump", "target_page": target[0], "target_top": target[1]}))
+            elif candidate.get("fallback_text"):
+                resolved.append((marker.order, {**base, "kind": "popup", "text": candidate["fallback_text"]}))
+    # 沿用最终布局树的阅读遍历顺序，避免同行上下标像素高度差导致顺序颠倒。
+    resolved.sort(key=lambda item: item[0])
+    return [item for _, item in resolved]

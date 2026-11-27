@@ -1,9 +1,10 @@
-"""章节切换的明确目标与首帧落点。"""
+"""章节切换与章内注释跳转的明确目标与返回点。"""
 
 from dataclasses import dataclass
 from typing import Literal
 
 from weread_tui.core.models import Chapter
+from weread_tui.core.positions import ContentAnchor
 
 
 @dataclass(frozen=True)
@@ -12,3 +13,12 @@ class ChapterTarget:
 
     chapter: Chapter
     landing: Literal["start", "end"] = "start"
+
+
+@dataclass(frozen=True)
+class JumpOrigin:
+    """章内注释跳转前记录的原位置；未重排时优先回到原行，重排后按 anchor 精确恢复。"""
+
+    anchor: ContentAnchor | None
+    row: int
+    generation: int

@@ -3,6 +3,8 @@
 from dataclasses import dataclass, field
 from functools import cached_property
 
+from weread_tui.core.annotations import Annotation
+
 LAYOUT_WHITESPACE = " \t\r\n\f"
 
 
@@ -107,10 +109,18 @@ class CharacterBox:
 
 @dataclass(frozen=True)
 class PageMap:
-    """仅保存当前排版的字符区间，不把页码当作持久化进度。"""
+    """仅保存当前排版的字符区间与可交互注释，不把页码当作持久化进度。"""
 
     revision: str
     spans: list[PageSpan]
+    annotations: tuple[Annotation, ...] = ()
+
+    def visible_annotations(self, page: int, top: float, bottom: float) -> list[Annotation]:
+        """返回 page 内与像素区间 top/bottom 相交的可交互注释，保持阅读顺序。"""
+        return [
+            item for item in self.annotations
+            if item.page == page and (item.top + max(item.height, 1.0)) > top and item.top < bottom
+        ]
 
     def locate(self, anchor: ContentAnchor) -> int:
         """返回实际包含 anchor 的页面；无法匹配时明确失败。"""

@@ -44,11 +44,12 @@ def main() -> None:
             if job["action"] == "paginate":
                 from weread_tui.rendering.native_render import paginate
 
-                count, spans = paginate(job)
+                count, spans, annotations = paginate(job)
                 for index in range(min(2, count)):
                     rasterize(Path(job["directory"]), index)
                 result["page_count"] = count
                 result["spans"] = spans
+                result["annotations"] = annotations
             else:
                 rasterize(Path(job["directory"]), int(job["index"]))
         print(json.dumps(result), flush=True)
