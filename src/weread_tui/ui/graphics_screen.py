@@ -74,10 +74,17 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
     def __init__(self, provider: WereadProvider, document: ChapterDocument, capabilities: TerminalCapabilities,
                  progress: ProgressStore | None = None, resume: ResumePoint | None = None, *, from_start: bool = False,
                  chapters: list[Chapter] | None = None, sync: PositionSync | None = None, record_start: bool = False,
-                 reading_changed: Callable[[], None] | None = None, reading_clock: ReadingClock | None = None, reading_time_status: Callable[[], str] | None = None, retry_sync: Callable[[], None] | None = None, landing: Literal["start", "end"] = "start", session_expired: Callable[[], None] | None = None, catalogue_closed: Callable[[], None] | None = None, load_notice: tuple[str, int] | None = None) -> None:
-        """provider/document 提供正文，capabilities 描述终端，progress/resume 控制保存及续读，from_start 忽略旧进度，landing 指定无锚点时的首尾落点，chapters 提供目录导航；sync/record_start 控制实际阅读入队，reading_clock/reading_time_status 提供本地计时及状态，阅读及会话回调交由阅读控制器处理，catalogue_closed 通知目录取消。"""
+                 reading_changed: Callable[[], None] | None = None, reading_clock: ReadingClock | None = None,
+                 reading_time_status: Callable[[], str] | None = None, retry_sync: Callable[[], None] | None = None,
+                 landing: Literal["start", "end"] = "start", session_expired: Callable[[], None] | None = None,
+                 catalogue_closed: Callable[[], None] | None = None, load_notice: tuple[str, int] | None = None,
+                 prefer_cache: bool = True, reading_ready: Callable[[], None] | None = None) -> None:
+        """provider/document 提供正文，capabilities 描述终端，progress/resume 控制保存及续读，from_start 忽略旧进度，landing 指定无锚点时的首尾落点，chapters 提供目录导航；sync/record_start 控制实际阅读入队，reading_clock/reading_time_status 提供本地计时及状态，prefer_cache 控制原书样式是否优先读取本地缓存，reading_ready 在首帧安装完成后触发一次回调，阅读及会话回调交由阅读控制器处理，catalogue_closed 通知目录取消。"""
         super().__init__()
         self.landing = landing
+        self.prefer_cache = prefer_cache
+        self.reading_ready = reading_ready
+        self._reading_ready_notified = False
         self.chapter_requested = False
         self.displayed_frame: tuple[int, int, int] | None = None
         self.session_expired = session_expired
@@ -221,7 +228,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                     report(self, "render", version, f"{len(self.resources.missing)} 张图片不可用，继续排版…", level="warning")
             if self.stylesheet is None:
                 try:
-                    self.stylesheet = await self.provider.get_stylesheet(self.document)
+                    self.stylesheet = await self.provider.get_stylesheet(self.document, prefer_cache=self.prefer_cache)
                 except WebSessionExpired:
                     raise
                 except ContentError as error:
@@ -268,6 +275,9 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             if version == self.render_version and not self.closing:
                 self.query_one("#graphics-loading", LoadingState).hide()
                 self.post_message(ReadingReady(self))
+                if self.reading_ready is not None and not self._reading_ready_notified:
+                    self._reading_ready_notified = True
+                    self.reading_ready()
                 self.rendered_settings = font_scale, line_height
                 self.query_one("#graphics-error", Static).display = False
                 self.update_status()
@@ -559,6 +569,13 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             self.retry_sync()
         else:
             self.notify("当前未启用云端同步。")
+
+    def action_refresh_chapter(self) -> None:
+        """请求控制器强制联网重新获取当前章节并保留阅读锚点。"""
+        if self.chapter_requested:
+            return
+        self.chapter_requested = True
+        self.dismiss("force-refresh")
 
     def action_help(self) -> None:
         """显示与实际图形键位一致的帮助。"""

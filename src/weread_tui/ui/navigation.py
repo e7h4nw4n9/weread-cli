@@ -22,6 +22,7 @@ LOADING_BINDINGS = [*READING_BINDINGS, Binding("r", "reload", "重试读取")]
 
 GRAPHICS_BINDINGS = [
     *READING_BINDINGS,
+    Binding("r", "refresh_chapter", "刷新本章"),
     Binding("s", "sync", "重试同步"),
     Binding("h,left", "previous_page", "上一页", key_display="h/←"),
     Binding("l,right,space", "next_page", "下一页", key_display="l/→/Space"),
