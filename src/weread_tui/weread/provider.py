@@ -11,6 +11,7 @@ from typing import Any, TypeVar
 import httpx
 
 from weread_tui.account.credentials import Credentials
+from weread_tui.account.web_session import AUTH_COOKIE_NAMES
 from weread_tui.core.diagnostics import debug, failure, info, warning
 from weread_tui.core.models import Book as Book
 from weread_tui.core.models import Chapter as Chapter
@@ -29,11 +30,13 @@ from weread_tui.weread.web_reader import (
     fetch_chapter_with_token,
     fetch_stylesheet,
 )
-from weread_tui.weread.write_client import renew_session
+from weread_tui.weread.write_client import AUTH_ERROR_CODES, matching_account, renew_session
+from weread_tui.weread.write_protocol import WriteContext
 
 ReadValue = TypeVar("ReadValue")
 COVER_TITLES = frozenset({"封面", "cover"})
 PSVTS_TTL_SECONDS = 30.0
+WRITE_RENEWAL_TTL_SECONDS = 600.0
 
 
 def _filter_visible_chapters(chapters: list[Chapter]) -> list[Chapter]:
@@ -99,12 +102,17 @@ class WereadProvider:
         self._chapters_cache: dict[str, list[Chapter]] = {}
         self._psvts_cache: dict[tuple[str, str], tuple[str, float]] = {}
         self._tar_cache: dict[str, dict[str, str]] = {}
+        self._write_contexts: dict[tuple[str, str], WriteContext] = {}
+        self._write_context_epoch = 0
+        self._write_renewal_epoch = 0
+        self._last_write_renewal_at: float | None = None
 
     def clear_session_cache(self) -> None:
-        """清空当前会话内存中的书籍目录、短期页面状态令牌与资源包索引缓存。"""
+        """清空当前会话内存中的书籍目录、短期页面状态令牌、写回上下文与资源包索引缓存。"""
         self._chapters_cache.clear()
         self._psvts_cache.clear()
         self._tar_cache.clear()
+        self.invalidate_write_context()
 
     def _store_psvts(self, book_id: str, chapter_uid: str, psvts: str) -> None:
         """在内存中短期保存 book_id/chapter_uid 的页面状态令牌 psvts，供紧随的样式请求复用。"""
@@ -125,24 +133,135 @@ class WereadProvider:
             self._gateway_client = httpx.AsyncClient(transport=self.transport, timeout=20)
         return self._gateway_client
 
-    def _get_web_client(self) -> httpx.AsyncClient:
-        """惰性创建并复用网页会话连接池，会话代次变化时原地同步最新 Cookie 与 X-Skey。"""
+    def web_client(self) -> httpx.AsyncClient:
+        """惰性创建并复用共享网页会话连接池，会话代次变化时原地同步认证 Cookie 与 X-Skey。"""
         if self._web_client is None or self._web_client.is_closed:
             self._web_client = create_web_client(self.credentials, self.transport)
             self._web_client_generation = self.credentials.session.generation
         elif self._web_client_generation != self.credentials.session.generation:
             cookies, current_skey = build_session_cookies(self.credentials)
-            self._web_client.cookies = cookies
+            # 仅替换微信读书认证 Cookie，保留服务端续期下发的非认证会话 Cookie。
+            auth_names = AUTH_COOKIE_NAMES | {
+                str(item["name"]) for item in self.credentials.session.cookies
+            }
+            for name in auth_names:
+                self._web_client.cookies.delete(name)
+            for cookie in cookies.jar:
+                self._web_client.cookies.jar.set_cookie(cookie)
             self._web_client.headers["X-Skey"] = current_skey
             self._web_client_generation = self.credentials.session.generation
         return self._web_client
 
+    @property
+    def has_web_session(self) -> bool:
+        """返回当前提供者是否持有可用的网页会话令牌。"""
+        return bool(self.credentials.skey)
+
+    @property
+    def write_context_epoch(self) -> int:
+        """返回写回上下文缓存代次；每次续期、清空或会话重置时递增，用于丢弃跨续期预取结果。"""
+        return self._write_context_epoch
+
+    @property
+    def write_renewal_epoch(self) -> int:
+        """返回写回续期成功代次，供并发写回在锁内判重。"""
+        return self._write_renewal_epoch
+
+    def needs_write_renewal(self) -> bool:
+        """判断当前会话是否需要执行写回前续期（首次写回或已超出 10 分钟保鲜窗口）。"""
+        return (
+            self._last_write_renewal_at is None
+            or monotonic() - self._last_write_renewal_at >= WRITE_RENEWAL_TTL_SECONDS
+        )
+
+    def cached_write_context(
+        self, book_id: str, chapter_uid: str, *, require_timing_token: bool = False
+    ) -> WriteContext | None:
+        """读取同会话已缓存的 book_id/chapter_uid 写回上下文；require_timing_token 为真且缺少 token 时返回 None。"""
+        context = self._write_contexts.get((book_id, chapter_uid))
+        if context is None or (require_timing_token and not context.token):
+            return None
+        return context
+
+    def store_write_context(self, context: WriteContext) -> None:
+        """将 context 缓存在当前会话内存中，供同章后续写回复用。"""
+        self._write_contexts[(context.book_id, context.chapter_uid)] = context
+
+    def invalidate_write_context(
+        self, book_id: str | None = None, chapter_uid: str | None = None
+    ) -> None:
+        """按 book_id/chapter_uid 使单章上下文失效，任一参数为空时清空当前会话全部缓存上下文并递增代次。"""
+        if book_id is None or chapter_uid is None:
+            self._write_contexts.clear()
+            self._write_context_epoch += 1
+        else:
+            self._write_contexts.pop((book_id, chapter_uid), None)
+
+    async def _call_write_auth(
+        self, operation: Callable[[], Awaitable[ReadValue]], expired_message: str
+    ) -> ReadValue:
+        """执行认证相关请求 operation，将 HTTP 401/403 转为带 expired_message 的 WebSessionExpired，其余错误原样抛出。"""
+        try:
+            return await operation()
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code in (401, 403):
+                raise WebSessionExpired(expired_message) from None
+            raise
+
+    async def _verify_write_account(
+        self, client: httpx.AsyncClient, expired_message: str, mismatch_message: str
+    ) -> None:
+        """通过 client 核对读写账号一致，401/403 报 expired_message，账号不匹配报 mismatch_message。"""
+        matched = await self._call_write_auth(
+            lambda: matching_account(client, self.credentials.api_key), expired_message
+        )
+        if not matched:
+            raise WebSessionExpired(mismatch_message)
+
+    async def renew_write_session(
+        self, *, force: bool = False, expected_epoch: int | None = None
+    ) -> None:
+        """在共享网页连接池上执行单次写回续期，锁内重检并发状态并严守续期前后双次账号一致核对。
+
+        force 为真表示认证失效触发的被动续期；expected_epoch 为触发前的续期代次，已在锁内被其他协程更新时直接复用。
+        """
+        session = self.credentials.session
+        if not session.active:
+            await self._close_web_client()
+            raise WebSessionExpired("网页会话已失效。")
+        async with session.lock:
+            if not session.active:
+                await self._close_web_client()
+                raise WebSessionExpired("网页会话已失效。")
+            if not force and not self.needs_write_renewal():
+                return
+            if force and expected_epoch is not None and self._write_renewal_epoch != expected_epoch:
+                return
+            # 一旦进入续期流程即先失效旧上下文，避免续期中途失败残留陈旧状态。
+            self.invalidate_write_context()
+            self._psvts_cache.clear()
+            client = self.web_client()
+            await self._verify_write_account(client, "读写账号核对已失效。", "读写账号未匹配。")
+            renewal = await self._call_write_auth(
+                lambda: renew_session(client, "/web/book/read"), "网页会话续期已失效。"
+            )
+            code = renewal.get("errCode", renewal.get("errcode", 0))
+            if code in AUTH_ERROR_CODES:
+                raise WebSessionExpired("网页会话续期已失效。")
+            if renewal.get("succ") != 1 or code:
+                raise ValueError("网页会话续期未确认，未写入位置。")
+            await self._verify_write_account(client, "续期后账号核对已失效。", "续期后账号未匹配。")
+            self._write_renewal_epoch += 1
+            self._last_write_renewal_at = monotonic()
+
     async def _close_web_client(self) -> None:
-        """关闭并清除当前网页会话连接池及短期状态令牌。"""
+        """关闭并清除当前网页会话连接池、写回续期窗口及短期状态令牌。"""
         client = self._web_client
         self._web_client = None
         self._web_client_generation = -1
         self._psvts_cache.clear()
+        self.invalidate_write_context()
+        self._last_write_renewal_at = None
         if client is not None and not client.is_closed:
             await client.aclose()
 
@@ -172,6 +291,8 @@ class WereadProvider:
         self._download_client = None
         self._web_client_generation = -1
         self._psvts_cache.clear()
+        self.invalidate_write_context()
+        self._last_write_renewal_at = None
         for client in clients:
             if client is not None and not client.is_closed:
                 await client.aclose()
@@ -186,7 +307,7 @@ class WereadProvider:
             raise ChapterUnavailable("账号会话已变化，请重新打开书籍。")
         generation = session.generation
         try:
-            return await operation(self._get_web_client())
+            return await operation(self.web_client())
         except WebSessionExpired as error:
             target_path = error.target or target_path
             warning("web_session.authentication", code=error.code, generation=session.generation)
@@ -197,7 +318,7 @@ class WereadProvider:
             async with session.lock:
                 if generation == session.generation:
                     try:
-                        result = await renew_session(self._get_web_client(), target_path)
+                        result = await renew_session(self.web_client(), target_path)
                         renewed = result.get("succ") == 1 and not result.get(
                             "errCode", result.get("errcode", 0)
                         )
@@ -213,12 +334,13 @@ class WereadProvider:
             if renewed:
                 self._psvts_cache.clear()
                 self._tar_cache.clear()
+                self.invalidate_write_context()
                 try:
-                    return await operation(self._get_web_client())
+                    return await operation(self.web_client())
                 except WebSessionExpired:
                     pass
             # 独立核验网页登录，资源端拒绝不直接等同整个账号会话失效。
-            response = await self._get_web_client().get(
+            response = await self.web_client().get(
                 "/api/skills/apikeyGet", params={"only_show": "1"}
             )
             if response.status_code == 401:
@@ -564,6 +686,22 @@ class WereadProvider:
                 exception=type(error).__name__,
             )
             return False
+
+    def load_cached_chapter(self, book: Book, chapter_uid: str) -> ChapterDocument | None:
+        """只读加载本人同账号 book 下 chapter_uid 已落盘的原始正文缓存；离线模式下仍标记 from_cache=True。"""
+        if self.read_cache is None or book.account_id != self.account_id:
+            return None
+        cached = self.read_cache.load(("chapter", book.book_id, chapter_uid))
+        if cached is None:
+            return None
+        return ChapterDocument(
+            book,
+            Chapter(chapter_uid, ""),
+            str(cached["source"]),
+            str(cached["format"]),
+            from_cache=self.using_cache,
+            verified_online=False,
+        )
 
     def load_cached_chapter_bundle(
         self, book: Book, chapter: Chapter

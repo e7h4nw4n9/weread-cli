@@ -13,6 +13,8 @@ import httpx
 
 from weread_tui.core.diagnostics import debug
 
+AUTH_COOKIE_NAMES = frozenset({"wr_vid", "wr_skey", "wr_rt", "wr_ql"})
+
 
 def cookie_record(cookie: Cookie) -> dict[str, Any]:
     """提取Cookie的实际作用域与有效期，令牌值仅用于Keychain和请求。"""
@@ -30,6 +32,23 @@ def cookie_record(cookie: Cookie) -> dict[str, Any]:
 def cookie_identity(cookie: dict[str, Any]) -> tuple[str, str, str]:
     """按名称、规范域及路径标识Cookie，保留服务器实际作用域。"""
     return cookie["name"], cookie["domain"].lstrip("."), cookie["path"]
+
+
+def _cookie_material_state(
+    cookie: dict[str, Any], *, now: float
+) -> tuple[str, str, str, bool, str, bool, bool]:
+    """提取 cookie 在当前时间 now 下的实质认证特征（值、域/路径作用域、安全标志与删除状态），忽略活跃 Cookie 过期时间微调。"""
+    expires = cookie.get("expires")
+    deleted = expires is not None and float(expires) <= now
+    return (
+        str(cookie["name"]),
+        str(cookie["value"]),
+        str(cookie["domain"]),
+        bool(cookie["domain_specified"]),
+        str(cookie["path"]),
+        bool(cookie["secure"]),
+        deleted,
+    )
 
 
 @dataclass
@@ -114,7 +133,7 @@ class WebSessionState:
             parsed: SimpleCookie = SimpleCookie()
             parsed.load(header)
             for name, morsel in parsed.items():
-                if name not in {"wr_vid", "wr_skey", "wr_rt", "wr_ql"}:
+                if name not in AUTH_COOKIE_NAMES:
                     continue
                 try:
                     expires = (
@@ -145,9 +164,10 @@ class WebSessionState:
                             "domain_specified": bool(morsel["domain"]),
                         }
                     )
-        changed = False
+        now = time()
+        material_changed = False
         for item in incoming:
-            if item["name"] not in {"wr_vid", "wr_skey", "wr_rt", "wr_ql"}:
+            if item["name"] not in AUTH_COOKIE_NAMES:
                 continue
             identity = cookie_identity(item)
             previous = next(
@@ -159,8 +179,11 @@ class WebSessionState:
                     existing for existing in self.cookies if cookie_identity(existing) != identity
                 ]
                 self.cookies.append(item)
-                changed = True
-        if changed:
+                if previous is None or _cookie_material_state(
+                    previous, now=now
+                ) != _cookie_material_state(item, now=now):
+                    material_changed = True
+        if material_changed:
             self.generation += 1
             debug("web_session.cookie_updated", generation=self.generation)
             if self.save is not None:

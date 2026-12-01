@@ -294,3 +294,111 @@ async def test_default_path_cookie_deletion_preserves_same_identity() -> None:
     await credentials.session.prepare(outgoing)
     assert "scoped" not in outgoing.headers.get("cookie", "")
     assert "X-Skey" not in outgoing.headers
+
+
+@pytest.mark.asyncio
+async def test_capture_skips_persist_on_expiry_only_change_and_persists_material_changes() -> None:
+    """仅过期时间微调不递增代次也不持久化钥匙串；值、作用域、安全标志或删除状态变化才持久化。"""
+    credentials = Credentials(vid="reader", skey="old")
+    state = credentials.session
+    saves: list[int] = []
+
+    async def save() -> None:
+        """记录每次持久化时的代次。"""
+        saves.append(state.generation)
+
+    state.save = save
+    request = httpx.Request("GET", "https://weread.qq.com/")
+
+    # 首次捕获写入初始元数据
+    await state.capture(
+        httpx.Response(
+            200,
+            request=request,
+            headers={
+                "set-cookie": "wr_skey=same; Domain=.weread.qq.com; Path=/; Secure; Expires=Wed, 01 Jan 2031 00:00:00 GMT"
+            },
+        )
+    )
+    assert saves == [1]
+    initial_expires = state.cookies[0]["expires"]
+
+    # 仅过期时间顺延：更新内存 expires，但不递增代次也不触发持久化
+    await state.capture(
+        httpx.Response(
+            200,
+            request=request,
+            headers={
+                "set-cookie": "wr_skey=same; Domain=.weread.qq.com; Path=/; Secure; Expires=Thu, 02 Jan 2031 00:00:00 GMT"
+            },
+        )
+    )
+    assert saves == [1]
+    assert state.generation == 1
+    assert state.cookies[0]["expires"] != initial_expires
+
+    # 1) 认证值变化 -> 递增并持久化
+    await state.capture(
+        httpx.Response(
+            200,
+            request=request,
+            headers={
+                "set-cookie": "wr_skey=rotated; Domain=.weread.qq.com; Path=/; Secure; Expires=Thu, 02 Jan 2031 00:00:00 GMT"
+            },
+        )
+    )
+    assert saves == [1, 2]
+
+    # 2) 安全标志变化 -> 递增并持久化
+    await state.capture(
+        httpx.Response(
+            200,
+            request=request,
+            headers={
+                "set-cookie": "wr_skey=rotated; Domain=.weread.qq.com; Path=/; Expires=Thu, 02 Jan 2031 00:00:00 GMT"
+            },
+        )
+    )
+    assert saves == [1, 2, 3]
+
+    # 3) 域作用域标志变化（.weread.qq.com -> host-only weread.qq.com）-> 递增并持久化
+    await state.capture(
+        httpx.Response(
+            200,
+            request=request,
+            headers={
+                "set-cookie": "wr_skey=rotated; Path=/; Expires=Thu, 02 Jan 2031 00:00:00 GMT"
+            },
+        )
+    )
+    assert saves == [1, 2, 3, 4]
+
+    # 4) 路径作用域变化 -> 递增并持久化
+    await state.capture(
+        httpx.Response(
+            200,
+            request=request,
+            headers={
+                "set-cookie": "wr_skey=rotated; Path=/web; Expires=Thu, 02 Jan 2031 00:00:00 GMT"
+            },
+        )
+    )
+    assert saves == [1, 2, 3, 4, 5]
+
+    # 5) 删除状态变化（活跃 -> 删除墓碑）-> 递增并持久化；重复下发同一删除墓碑不再重复持久化
+    await state.capture(
+        httpx.Response(
+            200,
+            request=request,
+            headers={"set-cookie": "wr_skey=; Path=/web; Max-Age=0"},
+        )
+    )
+    assert saves == [1, 2, 3, 4, 5, 6]
+    await state.capture(
+        httpx.Response(
+            200,
+            request=request,
+            headers={"set-cookie": "wr_skey=; Path=/web; Max-Age=0"},
+        )
+    )
+    assert saves == [1, 2, 3, 4, 5, 6]

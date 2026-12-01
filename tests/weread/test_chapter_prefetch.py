@@ -437,7 +437,7 @@ async def test_position_sync_verifies_online_after_prefer_cache_hit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """prefer_cache=True 命中缓存后，PositionSync 上传核对与采纳远端仍必须走 prefer_cache=False 联网核实。"""
+    """缓存章上传与书架后台补传在版本匹配时免重拉正文；断网降级禁止直接上传；采纳远端仍严格在线核实。"""
     chapter_data = _chapter_fixture()
     parts = chapter_data["parts"]
     assert isinstance(parts, list)
@@ -521,17 +521,67 @@ async def test_position_sync_verifies_online_after_prefer_cache_hit(
     target_offset = cached_doc.source.index("你好")
     anchor = prepared.anchor_from_source(target_offset)
 
-    # 1. 上传本地位置时，尽管已附着 prefer_cache=True 缓存正文，仍必须在线核实正文版本
+    # 1. 上传本地位置时，在线命中的原始阅读缓存且版本匹配直接信任，不再重拉整章正文分片
     upload_sync = PositionSync(provider, ProgressStore(tmp_path / "upload.sqlite3"), book)
     upload_sync.record(cached_doc, anchor, updated_at=time() - 10)
     requests.clear()
     get_chapter_calls.clear()
     await upload_sync.sync()
     assert upload_sync.status == "同步成功"
-    assert ("2", False) in get_chapter_calls
-    assert "/web/book/chapter/e_0" in requests
+    assert get_chapter_calls == []
+    assert "/web/book/chapter/e_0" not in requests
 
-    # 2. 采纳较新云端位置时，同样不得信任未在线核实的缓存正文，必须走 prefer_cache=False
+    # 2. 书架后台补传（新建 PositionSync 无内存附着文档）命中本人同账号缓存且版本匹配，同样免重拉正文
+    cloud.update(chapterUid=2, chapterOffset=0, updateTime=time() - 100, progress=20)
+    shelf_store = ProgressStore(tmp_path / "shelf.sqlite3")
+    shelf_store.save(
+        cached_doc,
+        anchor,
+        updated_at=time() - 10,
+        sync_offset=utf16_length(source[:target_offset]),
+    )
+    shelf_sync = PositionSync(provider, shelf_store, book)
+    requests.clear()
+    get_chapter_calls.clear()
+    await shelf_sync.sync()
+    assert shelf_sync.status == "同步成功"
+    assert get_chapter_calls == []
+    assert "/web/book/chapter/e_0" not in requests
+
+    # 3. 断网降级离线文档（from_cache=True）仍不允许直接信任上传，网络仍不可用时不发送写入请求
+    cloud.update(chapterUid=2, chapterOffset=0, updateTime=time() - 100, progress=20)
+
+    def offline_chapter_respond(request: httpx.Request) -> httpx.Response:
+        """允许读云端进度，但网页章节接口断网，验证离线降级文档不会直接上传。"""
+        path = request.url.path
+        if path == "/api/agent/gateway":
+            api = json.loads(request.content)["api_name"]
+            if api == "/book/chapterinfo":
+                return httpx.Response(
+                    200, json={"chapters": [{"chapterUid": 2, "title": "第一章", "level": 1}]}
+                )
+            return httpx.Response(200, json={"bookId": "1", "book": cloud})
+        if path == "/web/book/read":
+            raise AssertionError("断网降级离线文档不应直接发出写回请求")
+        raise httpx.ConnectError("offline", request=request)
+
+    offline_provider = WereadProvider(
+        credentials,
+        httpx.MockTransport(offline_chapter_respond),
+        tmp_path / "resources",
+        cache_reads=True,
+    )
+    offline_provider.using_cache = True
+    offline_doc = await offline_provider.get_chapter(book, chapter, prefer_cache=True)
+    assert offline_doc.from_cache is True
+    offline_store = ProgressStore(tmp_path / "offline.sqlite3")
+    offline_sync = PositionSync(offline_provider, offline_store, book)
+    offline_sync.record(offline_doc, anchor, updated_at=time() - 5)
+    await offline_sync.sync()
+    assert "正文版本未确认" in offline_sync.status
+    assert offline_store.pending_position("reader", "1") is not None
+
+    # 4. 采纳较新云端位置时，同样不得信任未在线核实的缓存正文，必须走 prefer_cache=False
     cloud.update(
         chapterUid=2,
         chapterOffset=utf16_length(source[:target_offset]),

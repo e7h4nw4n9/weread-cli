@@ -10,6 +10,9 @@ import httpx
 from weread_tui.weread.chapter_protocol import encode_id
 from weread_tui.weread.write_protocol import WriteContext
 
+AUTH_ERROR_CODES = frozenset({-2010, -2012, -2013})
+TOKEN_EXPIRED_CODE = -2054
+
 
 async def renew_session(client: httpx.AsyncClient, target_path: str) -> dict[str, Any]:
     """使用 client 单次执行官网正常续期；target_path 为待验证接口，返回回执并保留响应 Cookie。"""

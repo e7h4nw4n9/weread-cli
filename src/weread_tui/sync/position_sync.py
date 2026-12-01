@@ -19,13 +19,62 @@ from weread_tui.storage.progress import ProgressStore
 from weread_tui.storage.reading_time import TimeInterval
 from weread_tui.sync.models import CloudProgress, PendingPosition, ReadingProgress
 from weread_tui.sync.policy import choose_progress, cloud_fingerprint, matches_position
-from weread_tui.weread.chapter_protocol import ContentError
-from weread_tui.weread.client import create_web_client
+from weread_tui.weread.chapter_protocol import ContentError, encode_id
 from weread_tui.weread.provider import AuthenticationExpired, ProviderError, WereadProvider
 from weread_tui.weread.web_reader import WebSessionExpired
-from weread_tui.weread.write_client import WriteClient, matching_account, renew_session
+from weread_tui.weread.write_client import (
+    AUTH_ERROR_CODES,
+    TOKEN_EXPIRED_CODE,
+    WriteClient,
+    WriteResult,
+)
 from weread_tui.weread.write_context import position_context
-from weread_tui.weread.write_protocol import enter_payload, reading_payload, utf16_length
+from weread_tui.weread.write_protocol import (
+    WriteContext,
+    enter_payload,
+    reading_payload,
+    utf16_length,
+)
+
+
+def _write_error_code(result: WriteResult) -> object:
+    """提取写回响应 result 中的业务错误码，缺失时返回 None。"""
+    return result.data.get("errCode", result.data.get("errcode"))
+
+
+def _is_auth_rejection(result: WriteResult) -> bool:
+    """判断写回拒绝 result 是否属于明确认证失效（HTTP 401/403 或 -2010/-2012/-2013）。"""
+    return result.http_status in (401, 403) or _write_error_code(result) in AUTH_ERROR_CODES
+
+
+def _is_token_expired_rejection(result: WriteResult) -> bool:
+    """判断写回拒绝 result 是否属于计时 token 过期（-2054）。"""
+    return _write_error_code(result) == TOKEN_EXPIRED_CODE
+
+
+def _build_write_payload(
+    context: WriteContext,
+    send_event: PendingPosition,
+    percentage: int,
+    interval: TimeInterval | None,
+) -> tuple[WriteContext, dict[str, str | int | bool]]:
+    """基于 context 动态刷新客户端时间戳，为 send_event、percentage 与可选 interval 构造写回上下文与报文。"""
+    if interval is None:
+        now_sec = int(time())
+        send_context = replace(context, pclts=encode_id(str(now_sec)))
+        payload = enter_payload(send_context, send_event.offset, percentage, now_sec)
+        return send_context, payload
+    now_ms = int(time() * 1000)
+    send_context = replace(context, pclts=encode_id(str(now_ms // 1000)))
+    payload = reading_payload(
+        send_context,
+        send_event.offset,
+        percentage,
+        int(interval.seconds),
+        now_ms,
+        randbelow(1_000_000_000),
+    )
+    return send_context, payload
 
 
 class PositionSync:
@@ -185,8 +234,38 @@ class PositionSync:
             self.notice_level = "error"
             self.status = "同步失败：服务拒绝，等待手动重试；本地记录保留"
             return
-        cloud = await self.provider.get_cloud_progress(self.book)
+        require_timing_token = interval is not None
         attempt = self.store.pending_position(account, book, attempt=True)
+        prefetched_context: WriteContext | BaseException | None = None
+        prefetch_epoch = self.provider.write_context_epoch
+        # 仅在无未核实意图、保鲜窗口内无需主动续期、上下文缓存未命中且持有网页会话时，
+        # 并发拉取云端进度与阅读页上下文；上下文异常延迟到确认需要写回后再消化，避免云端较新时误报错。
+        if (
+            attempt is None
+            and not self.provider.needs_write_renewal()
+            and self.provider.cached_write_context(
+                book, event.position.chapter_uid, require_timing_token=require_timing_token
+            )
+            is None
+            and self.provider.has_web_session
+        ):
+            web_client = self.provider.web_client()
+            cloud_result, context_result = await asyncio.gather(
+                self.provider.get_cloud_progress(self.book),
+                position_context(
+                    web_client,
+                    book,
+                    event.position.chapter_uid,
+                    require_timing_token=require_timing_token,
+                ),
+                return_exceptions=True,
+            )
+            if isinstance(cloud_result, BaseException):
+                raise cloud_result
+            cloud = cloud_result
+            prefetched_context = context_result
+        else:
+            cloud = await self.provider.get_cloud_progress(self.book)
         if attempt is not None:
             if matches_position(attempt, cloud):
                 assert cloud is not None
@@ -231,110 +310,77 @@ class PositionSync:
                 event, cloud, allow_no_pending=interval is not None and original is None
             )
             return
-        document = self.documents.get(event.position.chapter_uid)
-        if document is None or not document.verified_online:
-            chapters = await self.provider.get_chapters(self.book)
-            chapter = next(
-                (item for item in chapters if item.uid == event.position.chapter_uid), None
-            )
-            if chapter is None:
-                raise PositionError("待同步章节不在当前目录中。")
-            document = await self.provider.get_chapter(self.book, chapter)
+        document = await self._resolve_upload_document(event)
         prepared = prepare_document(document.source, document.format)
-        if not document.verified_online or not prepared.accepts_revision(
-            event.position.anchor.revision
-        ):
-            raise PositionError("正文版本未确认，旧位置保留。")
         # 基于当前实际原始正文重算 UTF-16 源偏移，避免动态图片地址长度变化导致外发偏移漂移。
         send_offset = utf16_length(document.source[: prepared.source_offset(event.position.anchor)])
         send_event = replace(event, offset=send_offset) if send_offset != event.offset else event
         if cloud is None or cloud.percentage is None:
             raise ValueError("云端缺少可沿用的实际百分比，未猜测写入。")
-        async with create_web_client(self.provider.credentials, self.provider.transport) as client:
-            if not await matching_account(client, self.provider.credentials.api_key):
-                raise WebSessionExpired("读写账号未匹配。")
-            renewal = await renew_session(client, "/web/book/read")
-            code = renewal.get("errCode", renewal.get("errcode", 0))
-            if code in (-2010, -2012, -2013):
-                raise WebSessionExpired("网页会话续期已失效。")
-            if renewal.get("succ") != 1 or code:
-                raise ValueError("网页会话续期未确认，未写入位置。")
-            if not await matching_account(client, self.provider.credentials.api_key):
-                raise WebSessionExpired("续期后账号未匹配。")
-            context = await position_context(
-                client, book, event.position.chapter_uid, require_timing_token=interval is not None
+        client = self.provider.web_client()
+        renewed_this_sync = False
+        if self.provider.needs_write_renewal():
+            await self.provider.renew_write_session()
+            renewed_this_sync = True
+            prefetched_context = None
+        if self.provider.write_context_epoch != prefetch_epoch:
+            prefetched_context = None
+        context, renewed_this_sync = await self._obtain_write_context(
+            client,
+            book,
+            event.position.chapter_uid,
+            require_timing_token=require_timing_token,
+            renewed_this_sync=renewed_this_sync,
+            prefetched=prefetched_context,
+        )
+        # 准备上下文时可能又阅读了新位置；过期事件不再发出。
+        if self.store.pending_position(account, book) != original or not current():
+            return
+        if interval is None:
+            self.store.start_attempt(send_event, previous_pending=original)
+        elif not self.store.start_time_attempt(interval, send_event, previous_pending=original):
+            return
+        expected_pending = send_event if original is not None else None
+        result = await self._write_with_controlled_retry(
+            client,
+            context,
+            send_event,
+            cloud.percentage,
+            interval,
+            renewed_this_sync=renewed_this_sync,
+            expected_pending=expected_pending,
+            current=current,
+        )
+        if result is None:
+            return
+        if interval is not None:
+            self.store.set_time_status(
+                interval.interval_id,
+                "accepted"
+                if result.status == "confirmed"
+                else "local"
+                if result.status in ("not_sent", "rejected")
+                else "unknown",
             )
-            # 准备后再次比较跨端进度；服务未提供条件写入，仍不能承诺原子冲突保护。
-            latest_cloud = await self.provider.get_cloud_progress(self.book)
-            if (
-                latest_cloud is not None
-                and choose_progress(
-                    event.position,
-                    latest_cloud,
-                    now=time(),
-                    receipt=self.store.sync_receipt(account, book),
-                )
-                == "cloud"
-            ):
-                await self.adopt_remote(
-                    event, latest_cloud, allow_no_pending=interval is not None and original is None
-                )
-                return
-            # 准备上下文时可能又阅读了新位置；过期事件不再发出。
-            if self.store.pending_position(account, book) != original or not current():
-                return
-            if interval is None:
-                payload = enter_payload(context, send_event.offset, cloud.percentage, int(time()))
-                self.store.start_attempt(send_event, previous_pending=original)
-            else:
-                payload = reading_payload(
-                    context,
-                    send_event.offset,
-                    cloud.percentage,
-                    int(interval.seconds),
-                    int(time() * 1000),
-                    randbelow(1_000_000_000),
-                )
-                if not self.store.start_time_attempt(
-                    interval, send_event, previous_pending=original
-                ):
-                    return
-            try:
-                result = await WriteClient(client, context).write_position(payload)
-            except BaseException:
-                if interval is not None:
-                    self.store.set_time_status(interval.interval_id, "unknown")
-                raise
-            if interval is not None:
-                self.store.set_time_status(
-                    interval.interval_id,
-                    "accepted"
-                    if result.status == "confirmed"
-                    else "local"
-                    if result.status in ("not_sent", "rejected")
-                    else "unknown",
-                )
-            if result.status in ("not_sent", "rejected"):
-                self.store.finish_attempt(send_event)
-                if result.status == "rejected":
-                    self.store.block_sync(send_event)
-                if result.http_status in (401, 403) or result.data.get(
-                    "errCode", result.data.get("errcode")
-                ) in (-2010, -2012, -2013):
-                    raise WebSessionExpired("网页会话已失效。")
-                warning(
-                    "sync.position.rejected",
-                    book_id=book,
-                    result=result.status,
-                    http_status=result.http_status,
-                )
-                self.notice_level = "error"
-                self.status = (
-                    "同步失败：确定未发送，稍后重试"
-                    if result.status == "not_sent"
-                    else "同步失败：服务拒绝，等待手动重试"
-                )
-                return
+        if result.status in ("not_sent", "rejected"):
+            self.store.finish_attempt(send_event)
+            if result.status == "rejected":
+                self.store.block_sync(send_event)
+            if _is_auth_rejection(result):
+                raise WebSessionExpired("网页会话已失效。")
+            warning(
+                "sync.position.rejected",
+                book_id=book,
+                result=result.status,
+                http_status=result.http_status,
+            )
+            self.notice_level = "error"
+            self.status = (
+                "同步失败：确定未发送，稍后重试"
+                if result.status == "not_sent"
+                else "同步失败：服务拒绝，等待手动重试"
+            )
+            return
         returned = await self.provider.get_cloud_progress(self.book)
         if matches_position(send_event, returned):
             assert returned is not None
@@ -352,6 +398,202 @@ class PositionSync:
             warning("sync.position.unconfirmed", book_id=book)
             self.notice_level = "warning"
             self.status = "待确认：云端尚未匹配，未重发"
+
+    async def _resolve_upload_document(self, event: PendingPosition) -> ChapterDocument:
+        """为本机待同步 event 取得版本匹配的正文；在线命中的本人原始缓存免重拉，断网降级文档禁止直接信任。"""
+        revision = event.position.anchor.revision
+        document = self.documents.get(event.position.chapter_uid)
+        if document is not None and not document.from_cache:
+            prepared = prepare_document(document.source, document.format)
+            if prepared.accepts_revision(revision):
+                return document
+            if document.verified_online:
+                raise PositionError("正文版本未确认，旧位置保留。")
+        elif document is None and not self.provider.using_cache:
+            cached = self.provider.load_cached_chapter(self.book, event.position.chapter_uid)
+            if (
+                cached is not None
+                and not cached.from_cache
+                and prepare_document(cached.source, cached.format).accepts_revision(revision)
+            ):
+                self.attach(cached)
+                return cached
+        chapters = await self.provider.get_chapters(self.book)
+        chapter = next((item for item in chapters if item.uid == event.position.chapter_uid), None)
+        if chapter is None:
+            raise PositionError("待同步章节不在当前目录中。")
+        online = await self.provider.get_chapter(self.book, chapter)
+        prepared = prepare_document(online.source, online.format)
+        if (
+            online.from_cache
+            or not online.verified_online
+            or not prepared.accepts_revision(revision)
+        ):
+            raise PositionError("正文版本未确认，旧位置保留。")
+        self.attach(online)
+        return online
+
+    async def _fetch_and_store_context(
+        self,
+        client: httpx.AsyncClient,
+        book_id: str,
+        chapter_uid: str,
+        *,
+        require_timing_token: bool,
+    ) -> WriteContext:
+        """通过 client 拉取并缓存 book_id/chapter_uid 的写回上下文；拉取失败时立即清除旧缓存。"""
+        try:
+            context = await position_context(
+                client, book_id, chapter_uid, require_timing_token=require_timing_token
+            )
+        except BaseException:
+            self.provider.invalidate_write_context(book_id, chapter_uid)
+            raise
+        self.provider.store_write_context(context)
+        return context
+
+    async def _obtain_write_context(
+        self,
+        client: httpx.AsyncClient,
+        book_id: str,
+        chapter_uid: str,
+        *,
+        require_timing_token: bool,
+        renewed_this_sync: bool,
+        prefetched: WriteContext | BaseException | None,
+    ) -> tuple[WriteContext, bool]:
+        """获取 book_id/chapter_uid 的写回上下文，返回 (上下文, 本轮是否已执行写回续期)。
+
+        client 为共享网页连接池；require_timing_token 指定是否必须含计时 token；
+        renewed_this_sync 标记本轮同步是否已续期；prefetched 为并发预取结果或异常。
+        """
+        if isinstance(prefetched, WriteContext):
+            self.provider.store_write_context(prefetched)
+            return prefetched, renewed_this_sync
+        renewal_epoch = self.provider.write_renewal_epoch
+        if isinstance(prefetched, WebSessionExpired) and not renewed_this_sync:
+            await self.provider.renew_write_session(force=True, expected_epoch=renewal_epoch)
+            return (
+                await self._fetch_and_store_context(
+                    client, book_id, chapter_uid, require_timing_token=require_timing_token
+                ),
+                True,
+            )
+        if isinstance(prefetched, BaseException):
+            self.provider.invalidate_write_context(book_id, chapter_uid)
+            raise prefetched
+        cached = self.provider.cached_write_context(
+            book_id, chapter_uid, require_timing_token=require_timing_token
+        )
+        if cached is not None:
+            return cached, renewed_this_sync
+        try:
+            context = await self._fetch_and_store_context(
+                client, book_id, chapter_uid, require_timing_token=require_timing_token
+            )
+        except WebSessionExpired:
+            if renewed_this_sync:
+                raise
+            await self.provider.renew_write_session(force=True, expected_epoch=renewal_epoch)
+            return (
+                await self._fetch_and_store_context(
+                    client, book_id, chapter_uid, require_timing_token=require_timing_token
+                ),
+                True,
+            )
+        return context, renewed_this_sync
+
+    def _abort_rejected_attempt(
+        self, send_event: PendingPosition, interval: TimeInterval | None
+    ) -> None:
+        """前次写回已明确拒绝且不再重发时，清理 send_event 意图并将 interval 转为本地保留。"""
+        self.store.finish_attempt(send_event)
+        if interval is not None:
+            self.store.set_time_status(interval.interval_id, "local")
+
+    async def _write_with_controlled_retry(
+        self,
+        client: httpx.AsyncClient,
+        context: WriteContext,
+        send_event: PendingPosition,
+        percentage: int,
+        interval: TimeInterval | None,
+        *,
+        renewed_this_sync: bool,
+        expected_pending: PendingPosition | None,
+        current: Callable[[], bool],
+    ) -> WriteResult | None:
+        """通过 client 发送写回报文并在明确认证失效或 -2054 时各受控重试一次；若重试前事件已过时则返回 None。
+
+        context 为初始写回上下文；send_event/percentage/interval 决定报文内容；
+        renewed_this_sync 标记本轮是否已续期；expected_pending 与 current 用于重试前核对事件时效。
+        """
+        account = self.book.account_id
+        book_id = self.book.book_id
+        chapter_uid = send_event.position.chapter_uid
+        auth_retried = renewed_this_sync
+        token_retried = False
+        while True:
+            renewal_epoch = self.provider.write_renewal_epoch
+            send_context, payload = _build_write_payload(context, send_event, percentage, interval)
+            try:
+                result = await WriteClient(client, send_context).write_position(payload)
+            except BaseException:
+                self.provider.invalidate_write_context(book_id, chapter_uid)
+                if interval is not None:
+                    self.store.set_time_status(interval.interval_id, "unknown")
+                raise
+            if result.status == "confirmed":
+                return result
+            self.provider.invalidate_write_context(book_id, chapter_uid)
+            if result.status != "rejected":
+                return result
+            retry_auth = _is_auth_rejection(result) and not auth_retried
+            retry_token = _is_token_expired_rejection(result) and not token_retried
+            if not retry_auth and not retry_token:
+                return result
+            try:
+                if retry_auth:
+                    auth_retried = True
+                    await self.provider.renew_write_session(
+                        force=True, expected_epoch=renewal_epoch
+                    )
+                    context = await self._fetch_and_store_context(
+                        client,
+                        book_id,
+                        chapter_uid,
+                        require_timing_token=interval is not None,
+                    )
+                else:
+                    token_retried = True
+                    try:
+                        context = await self._fetch_and_store_context(
+                            client,
+                            book_id,
+                            chapter_uid,
+                            require_timing_token=True,
+                        )
+                    except WebSessionExpired:
+                        if auth_retried:
+                            raise
+                        auth_retried = True
+                        await self.provider.renew_write_session(
+                            force=True, expected_epoch=renewal_epoch
+                        )
+                        context = await self._fetch_and_store_context(
+                            client,
+                            book_id,
+                            chapter_uid,
+                            require_timing_token=True,
+                        )
+            except BaseException:
+                # 前次写回已明确拒绝且本次尚未重发，异常时清理意图避免误标未知状态。
+                self._abort_rejected_attempt(send_event, interval)
+                raise
+            # 续期或刷新上下文期间可能已翻页/切章；过时事件不再重发，避免覆盖新位置或错报旧时长。
+            if self.store.pending_position(account, book_id) != expected_pending or not current():
+                self._abort_rejected_attempt(send_event, interval)
+                return None
 
     async def adopt_remote(
         self, event: PendingPosition, cloud: CloudProgress, *, allow_no_pending: bool = False
