@@ -15,9 +15,9 @@ from weread_tui.reading.document import is_footnote_marker
 from weread_tui.rendering.book_style import normalize_inline_style
 from weread_tui.rendering.book_style import normalize_stylesheet
 from weread_tui.rendering.layout_positions import page_annotations, page_spans
+from weread_tui.rendering.render_worker import PNG_COMPRESS_LEVEL, rasterize_pdf_pages
 
 BASE_URL = "https://weread.invalid/"
-PNG_COMPRESS_LEVEL = 1
 
 
 @dataclass
@@ -213,27 +213,6 @@ def _select_target_pages(page_count: int, spans: list[dict[str, Any]], job: dict
     if line_top > 0 and page + 1 < page_count:
         return [page, page + 1]
     return [page]
-
-
-def rasterize_pdf_pages(source: Path | bytes, directory: Path, page_indices: list[int], *, sliced: bool = False) -> None:
-    """将 PDF source 中的 page_indices 页栅格化保存到 directory；sliced 表示 source 仅含切片后的目标页。"""
-    import pypdfium2 as pdfium  # type: ignore[import-untyped]
-
-    with pdfium.PdfDocument(source) as pdf:
-        for position, target_index in enumerate(page_indices):
-            pdf_index = position if sliced else target_index
-            page = pdf[pdf_index]
-            bitmap = page.render(scale=4 / 3, fill_color=(0, 0, 0, 0))
-            image = bitmap.to_pil()
-            try:
-                path = directory / f"page-{target_index}.png"
-                temporary = path.with_suffix(".tmp")
-                image.save(temporary, format="PNG", compress_level=PNG_COMPRESS_LEVEL)
-                temporary.replace(path)
-            finally:
-                image.close()
-                bitmap.close()
-                page.close()
 
 
 def _require_cached_document(directory: Path, doc_token: str | None) -> _RenderedDocument:

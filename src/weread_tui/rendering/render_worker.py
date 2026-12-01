@@ -12,23 +12,30 @@ PNG_COMPRESS_LEVEL = 1
 ERROR_MESSAGE = "图形排版失败，请检查本地诊断日志。"
 
 
-def rasterize(directory: Path, index: int) -> None:
-    """把 directory 中 chapter.pdf 的 index 页转换为每 CSS 像素一个栅格像素。"""
+def rasterize_pdf_pages(source: Path | bytes, directory: Path, page_indices: Sequence[int], *, sliced: bool = False) -> None:
+    """将 PDF source 中的 page_indices 页栅格化保存到 directory；sliced 表示 source 仅含切片后的目标页。"""
     import pypdfium2 as pdfium  # type: ignore[import-untyped]
 
-    with pdfium.PdfDocument(directory / "chapter.pdf") as document:
-        page = document[index]
-        bitmap = page.render(scale=4 / 3, fill_color=(0, 0, 0, 0))
-        image = bitmap.to_pil()
-        try:
-            path = directory / f"page-{index}.png"
-            temporary = path.with_suffix(".tmp")
-            image.save(temporary, format="PNG", compress_level=PNG_COMPRESS_LEVEL)
-            temporary.replace(path)
-        finally:
-            image.close()
-            bitmap.close()
-            page.close()
+    with pdfium.PdfDocument(source) as pdf:
+        for position, target_index in enumerate(page_indices):
+            pdf_index = position if sliced else target_index
+            page = pdf[pdf_index]
+            bitmap = page.render(scale=4 / 3, fill_color=(0, 0, 0, 0))
+            image = bitmap.to_pil()
+            try:
+                path = directory / f"page-{target_index}.png"
+                temporary = path.with_suffix(".tmp")
+                image.save(temporary, format="PNG", compress_level=PNG_COMPRESS_LEVEL)
+                temporary.replace(path)
+            finally:
+                image.close()
+                bitmap.close()
+                page.close()
+
+
+def rasterize(directory: Path, index: int) -> None:
+    """把 directory 中 chapter.pdf 的 index 页转换为每 CSS 像素一个栅格像素。"""
+    rasterize_pdf_pages(directory / "chapter.pdf", directory, [index])
 
 
 def _configure_logging() -> None:

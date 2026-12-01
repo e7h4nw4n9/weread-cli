@@ -339,7 +339,7 @@ class WereadApp(App[None]):
             if chapter is None:
                 raise ContentError("原章节已不在目录中，旧位置已保留。")
             reader = ReaderScreen(provider, self.account, old.book, chapter, chapters, self.progress,
-                                  old.resume_plan if recovery.point is None else None)
+                                  old.resume_plan if recovery.point is None else None, owns_provider=True)
             reader.recovery_point = recovery.point
             reader.recovery_settings = (recovery.font_scale, recovery.line_height)
             reader.record_start = False

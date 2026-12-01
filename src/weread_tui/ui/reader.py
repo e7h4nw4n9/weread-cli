@@ -5,10 +5,8 @@ from weread_tui.storage.reading_time import TimeInterval
 import json
 import sqlite3
 from weread_tui.core.diagnostics import failure, info, warning
-from weread_tui.reading.document import ImageReference, parse_content
 from weread_tui.reading.navigation import ChapterTarget
 from weread_tui.reading.source_positions import prepare_document
-from weread_tui.storage.image_cache import ImageCache
 from weread_tui.ui.session_recovery import SessionExpired
 from weread_tui.reading.reading_resume import ResumePoint
 import asyncio
@@ -62,10 +60,12 @@ class ReaderScreen(Screen[None]):
 
     def __init__(self, provider: WereadProvider, account: AccountService, book: Book,
                  chapter: Chapter, chapters: list[Chapter] | None = None,
-                 progress: ProgressStore | None = None, resume_plan: ResumePlan | None = None, *, load_notice: tuple[str, int] | None = None) -> None:
-        """provider/account 提供账号，book/chapter/chapters 指定内容，progress/resume_plan 控制续读。"""
+                 progress: ProgressStore | None = None, resume_plan: ResumePlan | None = None, *,
+                 load_notice: tuple[str, int] | None = None, owns_provider: bool = False) -> None:
+        """provider/account 提供账号，book/chapter/chapters 指定内容，progress/resume_plan 控制续读，owns_provider 决定关闭时是否回收独立 provider。"""
         super().__init__()
         self.provider, self.account, self.book = provider, account, book
+        self._owns_provider = owns_provider
         self.chapter_target = ChapterTarget(chapter)
         self.chapter = chapter
         self.chapters = chapters if chapters is not None else [chapter]
@@ -156,11 +156,13 @@ class ReaderScreen(Screen[None]):
         return self._render_workspace
 
     async def _close_render_workspace(self) -> None:
-        """幂等停止预热任务并销毁当前阅读会话的渲染工作区与共享长驻子进程。"""
+        """幂等停止预热任务并销毁当前阅读会话的渲染工作区与自有连接池。"""
         self.workers.cancel_group(self, "render-warmup")
         workspace = self._render_workspace
         if workspace is not None:
             await workspace.close()
+        if self._owns_provider:
+            await self.provider.aclose()
 
     def on_mount(self) -> None:
         """进入后初始化会话渲染工作区并异步预热长驻渲染子进程，同时加载当前章节。"""
@@ -226,8 +228,7 @@ class ReaderScreen(Screen[None]):
         if self.closing or self.transitioning or version != self.load_version:
             return
         graphic = self.graphic_screen
-        read_cache = self.provider.read_cache
-        if graphic is None or read_cache is None or self._render_workspace is None:
+        if graphic is None or self._render_workspace is None:
             return
         await graphic.wait_until_settled()
         if self.closing or self.transitioning or version != self.load_version or self.graphic_screen is not graphic:
@@ -235,26 +236,11 @@ class ReaderScreen(Screen[None]):
         viewport = graphic.prerender_viewport()
         if viewport is None:
             return
-        cached_chapter = read_cache.load(("chapter", self.book.book_id, chapter.uid))
-        if cached_chapter is None:
-            return
-        document = ChapterDocument(self.book, chapter, str(cached_chapter["source"]), str(cached_chapter["format"]))
-        stylesheet = ""
-        if document.format != "txt":
-            cached_style = read_cache.load(("stylesheet", self.book.book_id, chapter.uid, document.revision))
-            if cached_style is None:
-                return
-            stylesheet = str(cached_style["stylesheet"])
         try:
-            references = list(dict.fromkeys(
-                block.src for block in parse_content(document) if isinstance(block, ImageReference)
-            ))
-            image_cache = ImageCache(self.provider.cache_root, document)
-            images = {
-                reference: path
-                for reference in references
-                if (path := image_cache.get(reference)) is not None
-            }
+            bundle = self.provider.load_cached_chapter_bundle(self.book, chapter)
+            if bundle is None:
+                return
+            document, stylesheet, images = bundle
             prepared = prepare_document(document.source, document.format)
         except (ContentError, ValueError, OSError) as error:
             warning("render.prerender.failed", book_id=self.book.book_id, chapter_uid=chapter.uid,
@@ -397,9 +383,13 @@ class ReaderScreen(Screen[None]):
             return
         self.reading_clock.pause("加载")
         if isinstance(reason, ChapterTarget):
+            if self.graphic_screen is not None:
+                self.recovery_settings = (self.graphic_screen.font_scale, self.graphic_screen.line_height)
             self.chapter_selected(reason.chapter, target=reason)
             return
         if isinstance(reason, Chapter):
+            if self.graphic_screen is not None:
+                self.recovery_settings = (self.graphic_screen.font_scale, self.graphic_screen.line_height)
             self.chapter_selected(reason)
             return
         if reason == "force-refresh":

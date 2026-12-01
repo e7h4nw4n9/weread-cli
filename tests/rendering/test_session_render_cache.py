@@ -10,7 +10,7 @@ import pytest
 
 from weread_tui.reading.source_positions import prepare_document
 from weread_tui.rendering.graphics_render import RenderSession
-from weread_tui.rendering.session_render_cache import SessionRenderWorkspace
+from weread_tui.rendering.session_render_cache import SessionRenderWorkspace, build_render_fingerprint
 
 
 def _track_worker_jobs(
@@ -419,7 +419,7 @@ async def test_foreground_render_preempts_in_flight_background_prerender_and_han
         with pytest.raises(asyncio.CancelledError):
             await bg_task
         assert children[0].returncode is not None
-        bg_fp = workspace.make_fingerprint(
+        bg_fp = build_render_fingerprint(
             revision=bg_doc.revision, stylesheet="", images={}, width=320, height=400,
             font_size=20, line_height=1.6, foreground="#000000", book_id="b1", chapter_uid="c3",
         )
@@ -506,4 +506,69 @@ async def test_closing_render_session_while_shared_worker_is_writing_reaps_infli
         assert await next_session.paginate("<p>后续章</p>", stylesheet="", images={}, width=320, height=400) == 1
     finally:
         await next_session.close()
+        await workspace.close()
+
+
+async def test_render_session_recovers_missing_pdf_when_worker_restarts_before_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """chapter.pdf 尚未归档时若长驻子进程重启导致内存文档丢失，翻页与 export_pdf 应透明重建 PDF 并写入工作区缓存。"""
+    _, sent_jobs = _track_worker_jobs(monkeypatch)
+    source = (
+        '<html><body>'
+        '<p>恢复测试第零页</p>'
+        '<p style="break-before:page">恢复测试第一页</p>'
+        '<p style="break-before:page">恢复测试第二页</p>'
+        '</body></html>'
+    )
+    prepared = prepare_document(source)
+    workspace = SessionRenderWorkspace(tmp_path / "render")
+    session = RenderSession(tmp_path / "render", workspace=workspace)
+    reuse_session = RenderSession(tmp_path / "render", workspace=workspace)
+    try:
+        assert await session.paginate(
+            prepared,
+            stylesheet="",
+            images={},
+            width=320,
+            height=400,
+            font_size=20,
+            line_height=1.6,
+            foreground="#000000",
+            book_id="b1",
+            chapter_uid="c2",
+        ) == 3
+        assert not session.has_pdf
+        assert (await session.page(0)).is_file()
+
+        # 模拟后台 export_pdf 尚未完成时子进程被取消/重启，内存 _cached_document 丢失。
+        await workspace.worker.close()
+
+        # 访问未生成过的第 2 页与随后执行 export_pdf 均不得抛 RenderError，且应自动补齐 chapter.pdf。
+        page2 = await session.page(2)
+        assert page2.is_file()
+        assert session.has_pdf is True
+        await session.export_pdf()
+        assert session.has_pdf is True
+        await session.close()
+
+        # 重建并同步进工作区后，新会话打开同一章应直接命中会话缓存且零 paginate。
+        paginate_before = sum(1 for job in sent_jobs if job["action"] == "paginate")
+        assert await reuse_session.paginate(
+            prepared,
+            stylesheet="",
+            images={},
+            width=320,
+            height=400,
+            font_size=20,
+            line_height=1.6,
+            foreground="#000000",
+            book_id="b1",
+            chapter_uid="c2",
+        ) == 3
+        assert reuse_session.cache_hit is True
+        assert sum(1 for job in sent_jobs if job["action"] == "paginate") == paginate_before
+    finally:
+        await session.close()
+        await reuse_session.close()
         await workspace.close()

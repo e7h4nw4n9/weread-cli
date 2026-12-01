@@ -26,6 +26,7 @@ async def test_render_fault_classification(
         """只模拟长驻子进程的逐行输入管道。"""
 
         def __init__(self) -> None:
+            """初始化未关闭状态的模拟输入管道。"""
             self._closed = False
 
         def is_closing(self) -> bool:
@@ -49,6 +50,7 @@ async def test_render_fault_classification(
         returncode = code
 
         def __init__(self) -> None:
+            """初始化已填充测试输出并立即 EOF 的模拟进程流。"""
             self.stdin = FakeStdin()
             self.stdout = asyncio.StreamReader()
             if output:
@@ -103,6 +105,7 @@ async def test_normal_cancellation_is_not_a_fault(tmp_path: Path, monkeypatch: p
         """模拟长驻子进程写入后即标记任务开始。"""
 
         def __init__(self) -> None:
+            """初始化未关闭状态的模拟输入管道。"""
             self._closed = False
 
         def is_closing(self) -> bool:
@@ -127,6 +130,7 @@ async def test_normal_cancellation_is_not_a_fault(tmp_path: Path, monkeypatch: p
         returncode: int | None = None
 
         def __init__(self) -> None:
+            """初始化阻塞等待响应的模拟进程管道。"""
             self.stdin = FakeStdin()
             self.stdout = asyncio.StreamReader()
 

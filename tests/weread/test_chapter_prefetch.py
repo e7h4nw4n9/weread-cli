@@ -610,3 +610,49 @@ async def test_load_resume_prefers_cache_only_for_online_local_resume(tmp_path: 
     assert cloud_doc.verified_online is True
     assert cloud_point.source == "cloud"
     await cloud_provider.aclose()
+
+
+async def test_prefer_cache_preserves_from_cache_when_provider_is_in_offline_cache_mode(tmp_path: Path) -> None:
+    """当提供者已处于离线缓存模式（using_cache=True）时，prefer_cache=True 命中本地缓存仍应标记 from_cache=True。"""
+    chapter_data = _chapter_fixture()
+    parts = chapter_data["parts"]
+    assert isinstance(parts, list)
+    requests: list[str] = []
+
+    def online(request: httpx.Request) -> httpx.Response:
+        """提供在线书架与章节正文以预填本地原始缓存。"""
+        requests.append(request.url.path)
+        if request.url.path == "/api/agent/gateway":
+            return httpx.Response(200, json={"books": [{"bookId": "1", "title": "测试书"}]})
+        if request.url.path.startswith("/web/reader/"):
+            state = {"reader": {"psvts": "state", "bookInfo": {"bookId": "1"}, "currentChapter": {"chapterUid": 2}}}
+            return httpx.Response(200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>")
+        endpoint = request.url.path.rsplit("/", 1)[1]
+        return httpx.Response(200, text=str(parts[("e_0", "e_1", "e_3").index(endpoint)]))
+
+    def offline(request: httpx.Request) -> httpx.Response:
+        """模拟断网，驱动提供者进入 using_cache=True。"""
+        requests.append(request.url.path)
+        raise httpx.ConnectError("offline", request=request)
+
+    credentials = Credentials(vid="reader", skey="session", api_key="wrk-test")
+    root = tmp_path / "resources"
+    book = Book("reader", "1", "测试书")
+    chapter = Chapter("2", "第一章")
+
+    seeder = WereadProvider(credentials, httpx.MockTransport(online), root, cache_reads=True)
+    await seeder.get_bookshelf()
+    await seeder.get_chapter(book, chapter)
+    await seeder.aclose()
+
+    offline_provider = WereadProvider(credentials, httpx.MockTransport(offline), root, cache_reads=True)
+    await offline_provider.get_bookshelf()
+    assert offline_provider.using_cache is True
+
+    requests.clear()
+    cached_doc = await offline_provider.get_chapter(book, chapter, prefer_cache=True)
+    assert cached_doc.from_cache is True
+    assert cached_doc.verified_online is False
+    assert offline_provider.using_cache is True
+    assert requests == []
+    await offline_provider.aclose()

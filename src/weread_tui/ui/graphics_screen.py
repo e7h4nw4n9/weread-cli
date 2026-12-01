@@ -93,6 +93,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         self.prefer_cache = prefer_cache
         self.reading_ready = reading_ready
         self._reading_ready_notified = False
+        self._last_ready_viewport: tuple[int, int, float, float, str] | None = None
         self.chapter_requested = False
         self.displayed_frame: tuple[int, int, int] | None = None
         self.session_expired = session_expired
@@ -424,8 +425,18 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 for loading in self.query("#graphics-loading").results(LoadingState):
                     loading.hide()
                 self.post_message(ReadingReady(self))
-                if self.reading_ready is not None and not self._reading_ready_notified:
+                current_viewport = (
+                    area.width * self.capabilities.cell_width,
+                    area.height * self.capabilities.cell_height,
+                    font_size,
+                    line_height,
+                    self.capabilities.foreground,
+                )
+                if self.reading_ready is not None and (
+                    not self._reading_ready_notified or current_viewport != self._last_ready_viewport
+                ):
                     self._reading_ready_notified = True
+                    self._last_ready_viewport = current_viewport
                     self.reading_ready()
                 self.rendered_settings = font_scale, line_height
                 for error_bar in self.query("#graphics-error").results(Static):

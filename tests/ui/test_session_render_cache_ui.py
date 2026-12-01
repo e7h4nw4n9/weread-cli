@@ -655,3 +655,54 @@ async def test_reselect_or_leave_during_settlement_immediately_cancels_old_targe
                 _assert_disk_has_only_raw_cache(tmp_path)
         finally:
             settle_release.set()
+
+
+async def test_custom_font_scale_persists_across_chapter_switch_and_hits_prerendered_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """调整字号后后台预渲染按当前字号生成下一章缓存；切入下一章应保留字号并零 paginate 命中预渲染缓存。"""
+    _, sent_jobs = _track_worker_jobs(monkeypatch)
+    scenario = SessionCacheScenario(tmp_path)
+    async with open_reading_session(tmp_path, monkeypatch, scenario, delay=0.05) as (app, pilot):
+        ch2 = await wait_for_settled_page(app, pilot, chapter_uid="2")
+        assert ch2.font_scale == pytest.approx(1.0)
+
+        # 放大字号并等待当前章重排停稳及下一章后台预渲染完成。
+        await pilot.press("+")
+        async with asyncio.timeout(15):
+            while not (
+                isinstance(app.screen, GraphicsScreen)
+                and app.screen.font_scale > 1.0
+                and not app.screen.rendering
+                and app.screen.session.has_pdf
+            ):
+                await pilot.pause(0.02)
+        enlarged_scale = ch2.font_scale
+        enlarged_font_size = ch2.font_size
+        enlarged_line_height = ch2.line_height
+
+        # 等待以放大后字号执行的下一章后台预渲染落入工作区。
+        async with asyncio.timeout(15):
+            while not any(
+                job["action"] == "paginate"
+                and job.get("write_pdf") is True
+                and float(job.get("font_size", 0.0)) == pytest.approx(enlarged_font_size)
+                for job in sent_jobs
+            ):
+                await pilot.pause(0.05)
+        await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+
+        # 冻结第 4 章预取延迟，切入第 3 章验证字号继承且零 paginate 命中预渲染缓存。
+        monkeypatch.setattr(ReaderScreen, "PREFETCH_DELAY_SECONDS", 5.0)
+        paginate_before = sum(1 for job in sent_jobs if job["action"] == "paginate")
+        await pilot.press("]")
+        ch3 = await wait_for_settled_page(app, pilot, chapter_uid="3", exclude=ch2)
+        assert ch3.font_scale == pytest.approx(enlarged_scale)
+        assert ch3.line_height == pytest.approx(enlarged_line_height)
+        assert ch3.session.cache_hit is True
+        assert sum(1 for job in sent_jobs if job["action"] == "paginate") == paginate_before
+
+        await pilot.press("escape")
+        await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+    _assert_disk_has_only_raw_cache(tmp_path)

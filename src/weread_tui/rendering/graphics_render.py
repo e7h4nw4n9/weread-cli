@@ -1,7 +1,7 @@
 """受控长驻子进程排版会话，界面只持有图片路径。"""
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import json
 import os
 import sys
@@ -141,7 +141,7 @@ class RenderWorkerProcess:
                     return
 
     async def _discard_process(self, *, force: bool) -> None:
-        """卸载并回收当前持有的子进程句柄。"""
+        """卸载并回收当前持有的子进程句柄；force 为真时直接强杀，否则先关闭输入优雅退出。"""
         process = self._process
         self._process = None
         if process is not None:
@@ -237,15 +237,6 @@ class RenderWorkerProcess:
                         error = RenderError("图形渲染进程异常退出，请重新打开章节。")
                         failure("render.signal" if returncode < 0 else "render.exit", error, returncode=returncode)
                         raise error
-                    if not output:
-                        error = RenderError("图形渲染进程没有返回结果，请重试。")
-                        failure("render.empty", error)
-                        raise error
-                    try:
-                        return _validate_result(str(job.get("action", "")), output)
-                    except (ValueError, TypeError, KeyError) as result_error:
-                        failure("render.result", result_error)
-                        raise RenderError("图形渲染进程返回了无效结果，请重试。") from result_error
                 if not output:
                     await self._discard_process(force=True)
                     error = RenderError("图形渲染进程没有返回结果，请重试。")
@@ -303,6 +294,63 @@ class RenderWorkerProcess:
         await self._discard_process(force=self._busy)
 
 
+def build_paginate_job(
+    source: str | PreparedDocument,
+    *,
+    stylesheet: str,
+    images: Mapping[str, Path],
+    width: int,
+    height: int,
+    font_size: float = 20,
+    line_height: float = 1.6,
+    foreground: str = "#000000",
+    target_anchor: ContentAnchor | None = None,
+    landing: Literal["start", "end"] = "start",
+    cell_height: int | None = None,
+    initial_pages: Sequence[int] | None = None,
+    write_pdf: bool = False,
+) -> dict[str, Any]:
+    """根据 source、stylesheet、images、视口参数及目标页提示构造 paginate 渲染子进程 JSON 载荷。"""
+    prepared = source if isinstance(source, PreparedDocument) else None
+    job: dict[str, Any] = {
+        "action": "paginate",
+        "source": prepared.html if prepared is not None else source,
+        "stylesheet": stylesheet,
+        "images": {reference: str(path) for reference, path in images.items()},
+        "width": width,
+        "height": height,
+        "font_size": font_size,
+        "line_height": line_height,
+        "foreground": foreground,
+        "landing": landing,
+        "write_pdf": write_pdf,
+    }
+    if prepared is not None:
+        job["runs"] = {run_id: run.text for run_id, run in prepared.runs.items()}
+    if target_anchor is not None and (prepared is None or target_anchor.revision == prepared.revision):
+        job["target_anchor"] = {
+            "run_id": target_anchor.run_id,
+            "text_offset": target_anchor.text_offset,
+        }
+    if cell_height is not None and cell_height > 0:
+        job["cell_height"] = cell_height
+    if initial_pages is not None:
+        job["initial_pages"] = list(initial_pages)
+    return job
+
+
+def build_page_map(revision: str, result: dict[str, Any]) -> PageMap:
+    """将渲染子进程返回的 result 字典反序列化为绑定正文版本 revision 的 PageMap。"""
+    annotations = tuple(Annotation(**item) for item in result.get("annotations", []))
+    cross_chapter_pages = tuple(int(page) for page in result.get("cross_chapter_pages", []))
+    return PageMap(
+        revision,
+        [PageSpan(**span) for span in result["spans"]],
+        annotations,
+        cross_chapter_pages,
+    )
+
+
 class RenderSession:
     """一个章节的临时分页目录与位置映射，可独立运行或复用共享长驻渲染子进程与会话缓存。"""
 
@@ -327,6 +375,7 @@ class RenderSession:
         self._fingerprint: "RenderFingerprint | None" = None
         self._cache_entry: "CachedRenderEntry | None" = None
         self._cache_generation: int | None = None
+        self._last_paginate_job: dict[str, Any] | None = None
         if worker is not None:
             self._worker = worker
             self._owns_worker = False
@@ -351,6 +400,7 @@ class RenderSession:
         self._fingerprint = None
         self._cache_entry = None
         self._cache_generation = None
+        self._last_paginate_job = None
 
     def cancel_background(self) -> None:
         """通知关联会话工作区立即取消低优先级后台预渲染，供前台交互让路。"""
@@ -373,7 +423,7 @@ class RenderSession:
         landing: Literal["start", "end"],
         initial_pages: Sequence[int] | None,
     ) -> None:
-        """将命中工作区缓存的 entry 的临时 PDF 及目标页位图（若存在）链接到当前会话目录。"""
+        """将命中工作区缓存的 entry 的临时 PDF 及目标页位图（由 initial_pages、target_anchor 或 landing 决定）链接到当前会话目录。"""
         assert self._workspace is not None
         self._workspace.materialize_pdf(entry, self.directory)
         candidates: list[int] = []
@@ -408,14 +458,16 @@ class RenderSession:
         book_id: str = "",
         chapter_uid: str = "",
     ) -> int:
-        """按 source/样式/images/视口排版并切片直出目标可见页；命中会话渲染缓存时跳过重排。"""
+        """按 source/stylesheet/images 与像素视口（width/height/font_size/line_height/foreground）排版；target_anchor/landing/cell_height/initial_pages 决定首帧直出目标页，write_pdf 控制是否当即落盘整章 PDF，book_id/chapter_uid 参与会话缓存索引。"""
         if self.page_count:
             self._clear_artifacts()
         prepared = source if isinstance(source, PreparedDocument) else None
         fingerprint: "RenderFingerprint | None" = None
         generation: int | None = None
         if self._workspace is not None and prepared is not None:
-            fingerprint = self._workspace.make_fingerprint(
+            from weread_tui.rendering.session_render_cache import build_render_fingerprint
+
+            fingerprint = build_render_fingerprint(
                 revision=prepared.revision,
                 stylesheet=stylesheet,
                 images=images,
@@ -445,42 +497,27 @@ class RenderSession:
                 )
                 return self.page_count
             generation = self._workspace.chapter_generation(book_id, chapter_uid)
-        job: dict[str, Any] = {
-            "action": "paginate",
-            "source": prepared.html if prepared is not None else source,
-            "stylesheet": stylesheet,
-            "images": {reference: str(path) for reference, path in images.items()},
-            "width": width,
-            "height": height,
-            "font_size": font_size,
-            "line_height": line_height,
-            "foreground": foreground,
-            "landing": landing,
-            "write_pdf": write_pdf,
-        }
-        if prepared is not None:
-            job["runs"] = {run_id: run.text for run_id, run in prepared.runs.items()}
-        if target_anchor is not None and (prepared is None or target_anchor.revision == prepared.revision):
-            job["target_anchor"] = {
-                "run_id": target_anchor.run_id,
-                "text_offset": target_anchor.text_offset,
-            }
-        if cell_height is not None and cell_height > 0:
-            job["cell_height"] = cell_height
-        if initial_pages is not None:
-            job["initial_pages"] = list(initial_pages)
+        job = build_paginate_job(
+            source,
+            stylesheet=stylesheet,
+            images=images,
+            width=width,
+            height=height,
+            font_size=font_size,
+            line_height=line_height,
+            foreground=foreground,
+            target_anchor=target_anchor,
+            landing=landing,
+            cell_height=cell_height,
+            initial_pages=initial_pages,
+            write_pdf=write_pdf,
+        )
+        self._last_paginate_job = dict(job)
         result = await self._run(job)
         self.page_count = int(result["page_count"])
         raw_token = result.get("doc_token")
         self.doc_token = raw_token if isinstance(raw_token, str) else None
-        annotations = tuple(Annotation(**item) for item in result.get("annotations", []))
-        cross_chapter_pages = tuple(int(page) for page in result.get("cross_chapter_pages", []))
-        self.page_map = PageMap(
-            prepared.revision,
-            [PageSpan(**span) for span in result["spans"]],
-            annotations,
-            cross_chapter_pages,
-        ) if prepared is not None else None
+        self.page_map = build_page_map(prepared.revision, result) if prepared is not None else None
         self._fingerprint = fingerprint
         self._cache_generation = generation
         if self._workspace is not None and fingerprint is not None and self.has_pdf:
@@ -493,16 +530,23 @@ class RenderSession:
             )
         return self.page_count
 
-    async def export_pdf(self) -> Path:
-        """将子进程内存中已排版文档归档为会话临时目录下的完整 chapter.pdf（幂等）并同步至工作区缓存。"""
-        path = self.directory / "chapter.pdf"
-        if not path.is_file():
-            job: dict[str, Any] = {"action": "export_pdf"}
-            if self.doc_token is not None:
-                job["doc_token"] = self.doc_token
-            await self._run(job)
+    async def _recover_missing_pdf(self, *, target_page: int | None = None) -> None:
+        """当长驻子进程因取消或重启丢失内存文档且临时 chapter.pdf 尚未落盘时，重建完整 PDF 及可选 target_page 位图。"""
+        if self._last_paginate_job is None:
+            raise RenderError("图形排版失败，请检查本地诊断日志后重试。")
+        recovery_job: dict[str, Any] = {
+            **self._last_paginate_job,
+            "write_pdf": True,
+            "initial_pages": [target_page] if target_page is not None else [],
+        }
+        result = await self._run(recovery_job)
+        raw_token = result.get("doc_token")
+        self.doc_token = raw_token if isinstance(raw_token, str) else None
+
+    def _sync_pdf_to_workspace(self) -> None:
+        """若完整 chapter.pdf 已落盘且尚未同步到会话缓存，则写入工作区供同会话复用。"""
         if (
-            path.is_file()
+            self.has_pdf
             and self._workspace is not None
             and self._fingerprint is not None
             and self._cache_entry is None
@@ -514,6 +558,21 @@ class RenderSession:
                 page_map=self.page_map,
                 generation=self._cache_generation,
             )
+
+    async def export_pdf(self) -> Path:
+        """将子进程内存中已排版文档归档为会话临时目录下的完整 chapter.pdf（幂等）并同步至工作区缓存。"""
+        path = self.directory / "chapter.pdf"
+        if not path.is_file():
+            job: dict[str, Any] = {"action": "export_pdf"}
+            if self.doc_token is not None:
+                job["doc_token"] = self.doc_token
+            try:
+                await self._run(job)
+            except RenderError:
+                if path.is_file() or self._last_paginate_job is None:
+                    raise
+                await self._recover_missing_pdf()
+        self._sync_pdf_to_workspace()
         return path
 
     async def page(self, index: int) -> Path:
@@ -532,7 +591,13 @@ class RenderSession:
         job: dict[str, Any] = {"action": "rasterize", "index": index}
         if self.doc_token is not None:
             job["doc_token"] = self.doc_token
-        await self._run(job)
+        try:
+            await self._run(job)
+        except RenderError:
+            if path.is_file() or self.has_pdf or self._last_paginate_job is None:
+                raise
+            await self._recover_missing_pdf(target_page=index)
+            self._sync_pdf_to_workspace()
         if (
             path.is_file()
             and self._workspace is not None

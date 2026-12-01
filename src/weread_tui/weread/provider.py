@@ -29,6 +29,7 @@ from weread_tui.core.models import ChapterDocument as ChapterDocument
 from weread_tui.weread.resources import ImageResources
 from weread_tui.weread.resources import load_images
 from weread_tui.sync.models import CloudProgress
+from weread_tui.storage.image_cache import ImageCache
 from weread_tui.storage.read_cache import ReadCache
 
 
@@ -310,7 +311,14 @@ class WereadProvider:
             cached = self.read_cache.load(key)
             if cached is not None:
                 debug("cache.hit", resource="chapter", book_id=book.book_id, chapter_uid=chapter.uid)
-                return ChapterDocument(book, chapter, cached["source"], cached["format"], from_cache=False, verified_online=False)
+                return ChapterDocument(
+                    book,
+                    chapter,
+                    cached["source"],
+                    cached["format"],
+                    from_cache=self.using_cache,
+                    verified_online=False,
+                )
         if not prefer_cache:
             self._psvts_cache.pop((book.book_id, chapter.uid), None)
         try:
@@ -437,3 +445,28 @@ class WereadProvider:
             warning("chapter.prefetch.failed", book_id=book.book_id, chapter_uid=chapter.uid,
                     exception=type(error).__name__)
             return False
+
+    def load_cached_chapter_bundle(self, book: Book, chapter: Chapter) -> tuple[ChapterDocument, str, dict[str, Path]] | None:
+        """只读读取 book 中 chapter 已落盘的原始缓存三元组（正文、原书样式、已缓存插图映射），缺失正文或非 TXT 样式时返回 None。"""
+        if self.read_cache is None or book.account_id != self.account_id:
+            return None
+        cached_chapter = self.read_cache.load(("chapter", book.book_id, chapter.uid))
+        if cached_chapter is None:
+            return None
+        document = ChapterDocument(book, chapter, str(cached_chapter["source"]), str(cached_chapter["format"]))
+        stylesheet = ""
+        if document.format != "txt":
+            cached_style = self.read_cache.load(("stylesheet", book.book_id, chapter.uid, document.revision))
+            if cached_style is None:
+                return None
+            stylesheet = str(cached_style["stylesheet"])
+        references = list(dict.fromkeys(
+            block.src for block in parse_content(document) if isinstance(block, ImageReference)
+        ))
+        image_cache = ImageCache(self.cache_root, document)
+        images = {
+            reference: path
+            for reference in references
+            if (path := image_cache.get(reference)) is not None
+        }
+        return document, stylesheet, images

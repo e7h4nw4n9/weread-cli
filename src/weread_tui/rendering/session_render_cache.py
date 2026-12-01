@@ -13,9 +13,8 @@ from tempfile import TemporaryDirectory
 from typing import Any
 from uuid import uuid4
 
-from weread_tui.core.annotations import Annotation
 from weread_tui.core.diagnostics import debug, warning
-from weread_tui.core.positions import PageMap, PageSpan, PreparedDocument
+from weread_tui.core.positions import PageMap, PreparedDocument
 from weread_tui.rendering.graphics_render import (
     RenderError,
     RenderWorkerProcess,
@@ -171,9 +170,8 @@ class SessionRenderWorkspace:
         render_root: Path,
         *,
         max_entries: int = DEFAULT_MAX_ENTRIES,
-        worker: RenderWorkerProcess | None = None,
     ) -> None:
-        """render_root 存放会话临时目录，max_entries 限制有界缓存容量，worker 允许注入共享子进程。"""
+        """render_root 存放会话临时目录，max_entries 限制有界缓存容量。"""
         self.render_root = render_root
         self.render_root.mkdir(parents=True, exist_ok=True)
         cleanup_orphan_render_dirs(self.render_root)
@@ -186,8 +184,7 @@ class SessionRenderWorkspace:
         self._entries: OrderedDict[RenderFingerprint, CachedRenderEntry] = OrderedDict()
         self._chapter_versions: dict[tuple[str, str], int] = {}
         self._counter = 0
-        self.worker = worker if worker is not None else RenderWorkerProcess()
-        self._owns_worker = worker is None
+        self.worker = RenderWorkerProcess()
         self._closed = False
         self._close_lock = asyncio.Lock()
         self._warmup_task: asyncio.Task[object] | None = None
@@ -208,34 +205,6 @@ class SessionRenderWorkspace:
     def entry_count(self) -> int:
         """返回当前工作区中缓存的有效排版条目数量。"""
         return len(self._entries)
-
-    def make_fingerprint(
-        self,
-        *,
-        revision: str,
-        stylesheet: str,
-        images: Mapping[str, Path],
-        width: int,
-        height: int,
-        font_size: float,
-        line_height: float,
-        foreground: str,
-        book_id: str = "",
-        chapter_uid: str = "",
-    ) -> RenderFingerprint:
-        """委托构造当前工作区使用的严格排版指纹。"""
-        return build_render_fingerprint(
-            revision=revision,
-            stylesheet=stylesheet,
-            images=images,
-            width=width,
-            height=height,
-            font_size=font_size,
-            line_height=line_height,
-            foreground=foreground,
-            book_id=book_id,
-            chapter_uid=chapter_uid,
-        )
 
     def chapter_generation(self, book_id: str, chapter_uid: str) -> int:
         """返回 book_id/chapter_uid 当前失效代次，防止旧排版任务在强刷后回写陈旧条目。"""
@@ -271,7 +240,7 @@ class SessionRenderWorkspace:
         page_map: PageMap | None,
         generation: int | None = None,
     ) -> CachedRenderEntry | None:
-        """将 source_dir 中已生成的完整 chapter.pdf 与位图写入有界 LRU 会话缓存，超限时淘汰最久未用条目。"""
+        """将 source_dir 中已生成的完整 chapter.pdf、page_count 与 page_map 按 fingerprint 写入有界 LRU 缓存；generation 不匹配当前失效代次时拒绝回写。"""
         if self._closed:
             return None
         if generation is not None and generation != self.chapter_generation(fingerprint.book_id, fingerprint.chapter_uid):
@@ -306,7 +275,7 @@ class SessionRenderWorkspace:
         *,
         generation: int | None = None,
     ) -> None:
-        """将新栅格化的第 page_index 页位图 source_path 同步入已有会话缓存条目供后续复用。"""
+        """将新栅格化的第 page_index 页位图 source_path 同步入 fingerprint 对应的会话缓存条目；generation 过期时忽略回写。"""
         if self._closed or not source_path.is_file():
             return
         if generation is not None and generation != self.chapter_generation(fingerprint.book_id, fingerprint.chapter_uid):
@@ -386,10 +355,10 @@ class SessionRenderWorkspace:
         foreground: str = "#000000",
         initial_pages: Sequence[int] = PRERENDER_INITIAL_PAGES,
     ) -> bool:
-        """低优先级将下一章预渲染写入会话缓存（含临时 chapter.pdf、首屏位图与 PageMap），遇前台占用或失败静默让路。"""
+        """低优先级将 prepared（book_id/chapter_uid/stylesheet/images）按视口（width/height/font_size/line_height/foreground）与 initial_pages 预渲染写入会话缓存，遇前台占用或失败静默让路。"""
         if self._closed or self.foreground_busy or width < 160 or height < 160:
             return False
-        fingerprint = self.make_fingerprint(
+        fingerprint = build_render_fingerprint(
             revision=prepared.revision,
             stylesheet=stylesheet,
             images=images,
@@ -415,33 +384,28 @@ class SessionRenderWorkspace:
         try:
             if self._closed or self.foreground_busy or generation != self.chapter_generation(book_id, chapter_uid):
                 return False
-            job: dict[str, Any] = {
-                "action": "paginate",
+            from weread_tui.rendering.graphics_render import build_page_map, build_paginate_job
+
+            job = {
                 "directory": staging.name,
-                "source": prepared.html,
-                "runs": {run_id: run.text for run_id, run in prepared.runs.items()},
-                "stylesheet": stylesheet,
-                "images": {reference: str(path) for reference, path in images.items()},
-                "width": width,
-                "height": height,
-                "font_size": font_size,
-                "line_height": line_height,
-                "foreground": foreground,
-                "landing": "start",
-                "initial_pages": list(initial_pages),
-                "write_pdf": True,
+                **build_paginate_job(
+                    prepared,
+                    stylesheet=stylesheet,
+                    images=images,
+                    width=width,
+                    height=height,
+                    font_size=font_size,
+                    line_height=line_height,
+                    foreground=foreground,
+                    landing="start",
+                    initial_pages=initial_pages,
+                    write_pdf=True,
+                ),
             }
             result = await self.worker.request(job)
             if self._closed or self.foreground_busy or generation != self.chapter_generation(book_id, chapter_uid):
                 return False
-            annotations = tuple(Annotation(**item) for item in result.get("annotations", []))
-            cross_chapter_pages = tuple(int(page) for page in result.get("cross_chapter_pages", []))
-            page_map = PageMap(
-                prepared.revision,
-                [PageSpan(**span) for span in result["spans"]],
-                annotations,
-                cross_chapter_pages,
-            )
+            page_map = build_page_map(prepared.revision, result)
             entry = self.store(
                 fingerprint,
                 source_dir=Path(staging.name),
@@ -474,7 +438,7 @@ class SessionRenderWorkspace:
         self._warmup_task = current
         try:
             await self.worker.warm_up()
-            if self._closed and self._owns_worker:
+            if self._closed:
                 await self.worker.close()
         except RenderError as error:
             warning("render.warmup.failed", exception=type(error).__name__)
@@ -491,8 +455,7 @@ class SessionRenderWorkspace:
                 warmup.cancel()
                 await asyncio.gather(warmup, return_exceptions=True)
             await self.preempt_background()
-            if self._owns_worker:
-                await self.worker.close()
+            await self.worker.close()
             self._entries.clear()
             unregister_active_render_dir(self.directory)
             if self.directory.exists():

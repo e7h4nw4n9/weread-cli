@@ -177,3 +177,105 @@ async def test_app_closes_provider_http_pools_on_quit_logout_and_session_expiry(
         if app.is_running and isinstance(app.screen, LoginScreen):
             await pilot.press("escape")
             await pilot.pause()
+
+
+async def test_app_resume_reading_closes_standalone_provider_on_leaving_book(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """会话失效后经 resume_reading 恢复阅读时创建的独立 WereadProvider，在按 Esc 离书返回书架时必须释放连接池。"""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(terminal, "Image", TGPRenderable)
+    monkeypatch.setattr(get_cell_size, "_result", CellSize(8, 16), raising=False)
+
+    fixture = json.loads((Path(__file__).parents[1] / "fixtures/chapter.json").read_text())
+    expired = False
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        """支持首次打开、触发会话失效与重新登录后经 resume_reading 恢复阅读。"""
+        path = request.url.path
+        if path == "/api/userInfo":
+            return httpx.Response(200, json={})
+        if path == "/r/weread-skills":
+            return httpx.Response(200, text="")
+        if path.endswith("getLoginUid"):
+            return httpx.Response(200, json={"uid": "qr-uid"})
+        if path.endswith("getLoginInfo"):
+            await asyncio.sleep(0.02)
+            return httpx.Response(200, json={})
+        if path in ("/web/login/renewal", "/api/skills/apikeyGet"):
+            return httpx.Response(200, json={"errCode": -2012} if expired else {"validKey": True, "apikey": "wrk-test"})
+        if path.startswith("/web/reader/"):
+            state = {"reader": {"psvts": "ps-1", "bookInfo": {"bookId": "1"}, "currentChapter": {"chapterUid": 2}}}
+            return httpx.Response(200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>")
+        if path.startswith("/web/book/chapter/"):
+            endpoint = path.rsplit("/", 1)[1]
+            if endpoint == "e_2":
+                return httpx.Response(200, json={"errCode": -2012} if expired else {})
+            return httpx.Response(200, text=str(fixture["parts"][("e_0", "e_1", "e_3").index(endpoint)]))
+        if path == "/web/book/chapterInfos":
+            return httpx.Response(200, json={"errCode": -2012} if expired else [{"bookId": "1", "updated": []}])
+        data = json.loads(request.content)
+        api = data["api_name"]
+        if api == "/shelf/sync":
+            return httpx.Response(200, json={"books": [{"bookId": "1", "title": "恢复连接池测试书"}]})
+        if api == "/book/chapterinfo":
+            return httpx.Response(200, json={"chapters": [{"chapterUid": 2, "title": "第一章", "level": 1}]})
+        if api == "/book/getprogress":
+            return httpx.Response(200, json={"bookId": "1", "book": {}})
+        return httpx.Response(200, json={})
+
+    transport = _CountingTransport(httpx.MockTransport(respond))
+    store = CredentialStore()
+    store.save(Credentials(vid="reader", skey="session", api_key="wrk-test"))
+    app = WereadApp(AccountService(store, transport), progress=ProgressStore(tmp_path / "progress.sqlite3"))
+
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        await pilot.press("enter")
+        async with asyncio.timeout(15):
+            while not (isinstance(app.screen, GraphicsScreen) and app.screen.picture.image is not None and not app.screen.rendering):
+                await pilot.pause(0.02)
+
+        # 触发网页会话失效并进入扫码界面。
+        expired = True
+        graphic = app.screen
+        assert isinstance(graphic, GraphicsScreen)
+        graphic.stylesheet = None
+        graphic.prefer_cache = False
+        graphic.start_render()
+        async with asyncio.timeout(10):
+            while not isinstance(app.screen, LoginScreen):
+                await pilot.pause(0.02)
+
+        # 模拟扫码恢复同一账号，由 resume_reading 创建独立 provider 打开阅读页。
+        expired = False
+        app.screen.dismiss(Credentials(vid="reader", skey="fresh-session", api_key="wrk-test"))
+        async with asyncio.timeout(15):
+            while not (
+                isinstance(app.screen, GraphicsScreen)
+                and app.screen.picture.image is not None
+                and not app.screen.rendering
+                and app.recovery is None
+            ):
+                await pilot.pause(0.02)
+
+        from weread_tui.ui.reader import ReaderScreen
+
+        library = next(screen for screen in app.screen_stack if isinstance(screen, LibraryScreen))
+        reader = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
+        resumed_provider = reader.provider
+        assert resumed_provider is not library.provider
+
+        before_escape = transport.aclose_calls
+        await pilot.press("escape")
+        async with asyncio.timeout(5):
+            while not isinstance(app.screen, LibraryScreen):
+                await pilot.pause(0.02)
+        await pilot.pause(0.05)
+
+        after_escape = transport.aclose_calls
+        assert after_escape >= before_escape + 2
+        # 独立 provider 已关闭，再次 aclose 不应产生额外关闭。
+        await resumed_provider.aclose()
+        assert transport.aclose_calls == after_escape
