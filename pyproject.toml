@@ -52,6 +52,7 @@ include = ["src/**/*.py", "tests/**/*.py", "scripts/**/*.py"]
 
 [tool.ruff.lint]
 select = ["E", "W", "F", "I", "UP", "B", "SIM", "PIE", "RUF"]
+# E501 交由 ruff format 折行（避免单行中文 docstring 误报）；RUF001-003 放行中文全角标点
 ignore = ["E501", "RUF001", "RUF002", "RUF003"]
 
 [tool.ruff.lint.isort]
@@ -59,4 +60,4 @@ known-first-party = ["weread_tui"]
 
 [tool.ruff.lint.per-file-ignores]
 # Textual compose() 中嵌套 with 直观表达 UI 容器父子层级，不强行合并
-"src/weread_tui/ui/*.py" = ["SIM117"]
+"src/weread_tui/ui/**/*.py" = ["SIM117"]
