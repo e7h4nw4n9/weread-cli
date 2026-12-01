@@ -24,7 +24,13 @@ dependencies = [
 weread = "weread_tui.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8,<10", "pytest-asyncio>=1,<2", "mypy>=1.18,<2"]
+dev = [
+    "pytest>=8,<10",
+    "pytest-asyncio>=1,<2",
+    "mypy>=1.18,<2",
+    "ruff>=0.17.6,<1",
+    "pre-commit>=4.7.0,<5",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/weread_tui"]
@@ -37,3 +43,20 @@ asyncio_default_fixture_loop_scope = "function"
 [tool.mypy]
 files = ["src", "tests", "scripts"]
 strict = true
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src"]
+include = ["src/**/*.py", "tests/**/*.py", "scripts/**/*.py"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "UP", "B", "SIM", "PIE", "RUF"]
+ignore = ["E501", "RUF001", "RUF002", "RUF003"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["weread_tui"]
+
+[tool.ruff.lint.per-file-ignores]
+# Textual compose() 中嵌套 with 直观表达 UI 容器父子层级，不强行合并
+"src/weread_tui/ui/*.py" = ["SIM117"]
