@@ -1,7 +1,6 @@
 """阅读领域的书架、章节与原始正文。"""
 
 from dataclasses import dataclass, field
-from hashlib import sha256
 
 
 @dataclass(frozen=True)
@@ -39,5 +38,7 @@ class ChapterDocument:
 
     @property
     def revision(self) -> str:
-        """用原始正文字节标识内容版本。"""
-        return sha256(self.source.encode()).hexdigest()
+        """返回规范化后的正文版本，忽略动态图片地址与非内容属性变化。"""
+        from weread_tui.reading.source_positions import prepare_document
+
+        return prepare_document(self.source, self.format).revision

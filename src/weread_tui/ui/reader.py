@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sqlite3
+from dataclasses import replace
 from functools import partial
 from time import monotonic
 from typing import ClassVar
@@ -388,7 +389,9 @@ class ReaderScreen(Screen[None]):
             if self.recovery_point is not None:
                 point = self.recovery_point
                 try:
-                    prepare_document(document.source, document.format).source_offset(point.anchor)
+                    normalized = prepare_document(
+                        document.source, document.format
+                    ).normalize_anchor(point.anchor)
                 except PositionError as error:
                     failure(
                         "chapter.resume_locate",
@@ -400,6 +403,8 @@ class ReaderScreen(Screen[None]):
                         "正文已变化，旧位置已保留，从目标章节开头显示。", severity="warning"
                     )
                     point = None
+                else:
+                    point = replace(point, anchor=normalized)
             capabilities = terminal_capabilities()
             if not capabilities.graphics:
                 raise ContentError(

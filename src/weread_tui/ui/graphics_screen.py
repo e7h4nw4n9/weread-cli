@@ -3,6 +3,8 @@
 import asyncio
 import sqlite3
 from collections.abc import Callable
+from contextlib import suppress
+from dataclasses import replace
 from functools import partial
 from time import monotonic
 from typing import ClassVar, Literal
@@ -161,15 +163,23 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             if progress and not from_start
             else None
         )
+        # 仅在内存中规范化已匹配的旧版原始字节哈希记录，避免 rolled_back 回退或保存去重误用旧版本，不改写 SQLite。
+        if self.saved_progress is not None:
+            with suppress(PositionError):
+                normalized_saved = self.prepared.normalize_anchor(self.saved_progress.anchor)
+                if normalized_saved != self.saved_progress.anchor:
+                    self.saved_progress = replace(self.saved_progress, anchor=normalized_saved)
         self.position_notice = resume.notice if resume else ""
-        if (resume is not None and resume.source == "cloud") or (
-            resume is not None and self.saved_progress is None
-        ):
+        if resume is not None and resume.source == "cloud":
             self.reading_anchor = resume.anchor
-        elif self.saved_progress is not None:
-            anchor = resume.anchor if resume else self.saved_progress.anchor
+        elif resume is not None or self.saved_progress is not None:
+            if resume is not None:
+                anchor = resume.anchor
+            else:
+                assert self.saved_progress is not None
+                anchor = self.saved_progress.anchor
             try:
-                self.prepared.source_offset(anchor)
+                anchor = self.prepared.normalize_anchor(anchor)
             except PositionError as error:
                 failure(
                     "render.locate",
@@ -180,7 +190,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 self.position_notice += f"无法准确恢复本地位置：{error}旧记录已保留。"
             else:
                 self.reading_anchor = anchor
-                if not self.position_notice:
+                if not self.position_notice and self.saved_progress is not None:
                     self.position_notice = "已恢复本地阅读位置。"
         self.render_version = 0
         self.rendering = True

@@ -32,12 +32,13 @@ class SourceRun:
 
 @dataclass(frozen=True)
 class PreparedDocument:
-    """html 为带来源标记的排版输入，runs 保留原文与规范化文本的只读关联。"""
+    """html 为带来源标记的排版输入，runs 保留原文与规范化文本的只读关联，legacy_revision 记录旧版原始字节哈希。"""
 
     html: str
     runs: Mapping[str, SourceRun]
     revision: str
     source_length: int
+    legacy_revision: str = ""
 
     def anchor_from_source(self, offset: int) -> ContentAnchor:
         """把原始 offset 转为内容锚点，标签位置接续后面的字符。"""
@@ -58,14 +59,27 @@ class PreparedDocument:
             raise PositionError("当前章节没有可定位的可见内容。")
         return result
 
-    def source_offset(self, anchor: ContentAnchor) -> int:
-        """把 anchor 转回原始正文坐标，不将实体展开误当成原文长度。"""
-        if anchor.revision != self.revision:
+    def accepts_revision(self, revision: str) -> bool:
+        """判断 revision 是否匹配当前规范化正文版本或兼容的旧版原始字节哈希。"""
+        return revision == self.revision or (
+            bool(self.legacy_revision) and revision == self.legacy_revision
+        )
+
+    def normalize_anchor(self, anchor: ContentAnchor) -> ContentAnchor:
+        """校验 anchor 版本与片段边界；若为兼容旧版原始字节哈希则规范化为当前正文版本。"""
+        if not self.accepts_revision(anchor.revision):
             raise PositionError("正文版本已变化，旧锚点不能直接复用。")
         run = self.runs.get(anchor.run_id)
         if run is None or not 0 <= anchor.text_offset < len(run.source_spans):
             raise PositionError("阅读锚点不属于当前章节。")
-        return run.source_spans[anchor.text_offset][0]
+        if anchor.revision != self.revision:
+            return ContentAnchor(anchor.run_id, anchor.text_offset, self.revision)
+        return anchor
+
+    def source_offset(self, anchor: ContentAnchor) -> int:
+        """把 anchor 转回原始正文坐标，不将实体展开误当成原文长度。"""
+        normalized = self.normalize_anchor(anchor)
+        return self.runs[normalized.run_id].source_spans[normalized.text_offset][0]
 
 
 @dataclass(frozen=True)

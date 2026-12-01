@@ -3,6 +3,7 @@
 import asyncio
 import json
 from collections.abc import Callable
+from dataclasses import replace
 from secrets import randbelow
 from time import time
 from typing import Literal
@@ -60,10 +61,12 @@ class PositionSync:
     ) -> ReadingProgress:
         """实际阅读 document 的 anchor，原子保存本地位置与最新待同步事件。"""
         self.attach(document)
-        offset = prepare_document(document.source, document.format).source_offset(anchor)
+        prepared = prepare_document(document.source, document.format)
+        normalized = prepared.normalize_anchor(anchor)
+        offset = prepared.source_offset(normalized)
         saved = self.store.save(
             document,
-            anchor,
+            normalized,
             updated_at=updated_at,
             sync_offset=utf16_length(document.source[:offset]),
         )
@@ -160,11 +163,16 @@ class PositionSync:
             document = self.documents.get(interval.chapter_uid)
             if position is None or document is None or position.chapter_uid != interval.chapter_uid:
                 return
-            anchor = ContentAnchor(**json.loads(interval.anchor))
-            if anchor != position.anchor:
+            prepared = prepare_document(document.source, document.format)
+            try:
+                anchor = prepared.normalize_anchor(ContentAnchor(**json.loads(interval.anchor)))
+                stored_anchor = prepared.normalize_anchor(position.anchor)
+            except PositionError:
+                return
+            if anchor != stored_anchor:
                 return
             if event is None:
-                offset = prepare_document(document.source, document.format).source_offset(anchor)
+                offset = prepared.source_offset(anchor)
                 event = PendingPosition(
                     interval.interval_id, position, utf16_length(document.source[:offset])
                 )
@@ -232,8 +240,14 @@ class PositionSync:
             if chapter is None:
                 raise PositionError("待同步章节不在当前目录中。")
             document = await self.provider.get_chapter(self.book, chapter)
-        if not document.verified_online or document.revision != event.position.anchor.revision:
+        prepared = prepare_document(document.source, document.format)
+        if not document.verified_online or not prepared.accepts_revision(
+            event.position.anchor.revision
+        ):
             raise PositionError("正文版本未确认，旧位置保留。")
+        # 基于当前实际原始正文重算 UTF-16 源偏移，避免动态图片地址长度变化导致外发偏移漂移。
+        send_offset = utf16_length(document.source[: prepared.source_offset(event.position.anchor)])
+        send_event = replace(event, offset=send_offset) if send_offset != event.offset else event
         if cloud is None or cloud.percentage is None:
             raise ValueError("云端缺少可沿用的实际百分比，未猜测写入。")
         async with create_web_client(self.provider.credentials, self.provider.transport) as client:
@@ -270,18 +284,20 @@ class PositionSync:
             if self.store.pending_position(account, book) != original or not current():
                 return
             if interval is None:
-                payload = enter_payload(context, event.offset, cloud.percentage, int(time()))
-                self.store.start_attempt(event)
+                payload = enter_payload(context, send_event.offset, cloud.percentage, int(time()))
+                self.store.start_attempt(send_event, previous_pending=original)
             else:
                 payload = reading_payload(
                     context,
-                    event.offset,
+                    send_event.offset,
                     cloud.percentage,
                     int(interval.seconds),
                     int(time() * 1000),
                     randbelow(1_000_000_000),
                 )
-                if not self.store.start_time_attempt(interval, event):
+                if not self.store.start_time_attempt(
+                    interval, send_event, previous_pending=original
+                ):
                     return
             try:
                 result = await WriteClient(client, context).write_position(payload)
@@ -299,9 +315,9 @@ class PositionSync:
                     else "unknown",
                 )
             if result.status in ("not_sent", "rejected"):
-                self.store.finish_attempt(event)
+                self.store.finish_attempt(send_event)
                 if result.status == "rejected":
-                    self.store.block_sync(event)
+                    self.store.block_sync(send_event)
                 if result.http_status in (401, 403) or result.data.get(
                     "errCode", result.data.get("errcode")
                 ) in (-2010, -2012, -2013):
@@ -320,10 +336,12 @@ class PositionSync:
                 )
                 return
         returned = await self.provider.get_cloud_progress(self.book)
-        if matches_position(event, returned):
+        if matches_position(send_event, returned):
             assert returned is not None
-            self.store.finish_attempt(event, cloud_fingerprint(returned))
-            info("sync.position.completed", book_id=book, chapter_uid=event.position.chapter_uid)
+            self.store.finish_attempt(send_event, cloud_fingerprint(returned))
+            info(
+                "sync.position.completed", book_id=book, chapter_uid=send_event.position.chapter_uid
+            )
             self.notice_level = "information"
             self.status = (
                 "同步成功"

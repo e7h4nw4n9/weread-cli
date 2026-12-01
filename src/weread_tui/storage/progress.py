@@ -146,16 +146,20 @@ class ProgressStore:
             value = get_record(database, account, book, "attempt" if attempt else "pending")
         return PendingPosition.decode(value) if value else None
 
-    def start_attempt(self, event: PendingPosition) -> None:
-        """发送 event 前持久化意图，中断或异常后必须先读回而非重复发送。"""
+    def start_attempt(
+        self, event: PendingPosition, *, previous_pending: PendingPosition | None = None
+    ) -> None:
+        """发送 event 前持久化意图，中断或异常后必须先读回而非重复发送；若 previous_pending 仍为当前待同步项则原子更新为 event。"""
+        account, book = event.position.account_id, event.position.book_id
+        encoded = event.encode()
         with self._connect() as database:
-            put_record(
-                database,
-                event.position.account_id,
-                event.position.book_id,
-                "attempt",
-                event.encode(),
-            )
+            if (
+                previous_pending is not None
+                and previous_pending != event
+                and get_record(database, account, book, "pending") == previous_pending.encode()
+            ):
+                put_record(database, account, book, "pending", encoded)
+            put_record(database, account, book, "attempt", encoded)
 
     def finish_attempt(self, event: PendingPosition, receipt: str | None = None) -> None:
         """完成 event 核验；receipt 保存实际云端指纹，晚回执不能删去新阅读事件。"""
@@ -286,8 +290,14 @@ class ProgressStore:
                 "UPDATE reading_time SET status=? WHERE interval_id=?", (status, interval_id)
             )
 
-    def start_time_attempt(self, interval: TimeInterval, event: PendingPosition) -> bool:
-        """将 interval 的整数秒意图与 event 位置意图原子保存，小数余量本地保留。"""
+    def start_time_attempt(
+        self,
+        interval: TimeInterval,
+        event: PendingPosition,
+        *,
+        previous_pending: PendingPosition | None = None,
+    ) -> bool:
+        """将 interval 的整数秒意图与 event 位置意图原子保存，小数余量本地保留；若 previous_pending 仍为当前待同步项则同步更新。"""
         with self._connect() as database:
             row = database.execute(
                 "SELECT session_id, seconds, status FROM reading_time WHERE interval_id=?",
@@ -320,11 +330,13 @@ class ProgressStore:
                 "UPDATE reading_time SET seconds=?, status='intent' WHERE interval_id=?",
                 (seconds, interval.interval_id),
             )
-            put_record(
-                database,
-                event.position.account_id,
-                event.position.book_id,
-                "attempt",
-                event.encode(),
-            )
+            account, book = event.position.account_id, event.position.book_id
+            encoded = event.encode()
+            if (
+                previous_pending is not None
+                and previous_pending != event
+                and get_record(database, account, book, "pending") == previous_pending.encode()
+            ):
+                put_record(database, account, book, "pending", encoded)
+            put_record(database, account, book, "attempt", encoded)
         return True

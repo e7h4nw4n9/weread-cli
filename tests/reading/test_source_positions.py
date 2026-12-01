@@ -90,7 +90,8 @@ def test_prepare_document_reuses_immutable_mapping_by_revision_and_format_with_b
 
     as_txt = prepare_document(source, "txt")
     assert as_txt is not first
-    assert as_txt.revision == first.revision
+    assert as_txt.revision != first.revision
+    assert as_txt.revision == first.legacy_revision
     assert as_txt.html != first.html
 
     changed = prepare_document("<p>版本复用测试甲乙丁</p>", "epub")
@@ -200,3 +201,169 @@ def test_resume_graphics_and_position_sync_reuse_prepared_mapping(
         assert pending.offset == utf16_length(source[:expected_offset])
 
     assert normalize_calls == initial_calls
+
+
+def test_canonical_revision_ignores_dynamic_image_urls_and_non_content_attributes() -> None:
+    """动态图片地址、冗余排版属性、头部声明与注释变化不改变正文版本，且缓存按原始正文隔离。"""
+    from hashlib import sha256
+
+    from weread_tui.core.models import Book, Chapter, ChapterDocument
+    from weread_tui.weread.write_protocol import utf16_length
+
+    base = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        "<!DOCTYPE html>"
+        '<html xmlns="http://www.w3.org/1999/xhtml">'
+        "<head><title>旧标题</title><style>p{color:red}</style></head>"
+        "<!-- 头部注释一 -->"
+        "<body>"
+        '<p class="a" data-wr-co="10" style="text-indent:2em">甲&amp;乙😀</p>'
+        '<img src="https://res.weread.qq.com/wrepub/CB_1_tokenA.jpg" '
+        'width="600" height="400" data-w="600px" data-ratio="1.5"/>'
+        '<svg viewBox="0 0 100 100"><image xlink:href="https://res.weread.qq.com/wrepub/CB_2_a.jpg"/></svg>'
+        '<p>前文<img class="qqreader-footnote" alt="脚注甲" src="../Images/note.png" width="12"/>续文</p>'
+        "</body></html>"
+    )
+    rotated = (
+        '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN">'
+        '<head><title>新标题</title><link rel="stylesheet" href="v2.css"/></head>'
+        "<body>"
+        "<!-- 正文内注释 -->"
+        '<p class="b" data-w-new="800px" data-wr-co="99">甲&amp;乙😀</p>'
+        '<img data-ratio="1.5" data-w="600px" data-w="600px" '
+        'src="https://res.weread.qq.com/wrepub/CB_1_very_long_rotated_tokenB_999999.jpg">'
+        '<svg viewBox="0 0 200 200"><image xlink:href="https://res.weread.qq.com/wrepub/CB_2_b.jpg"/></svg>'
+        '<p>前文<img src="https://res.weread.qq.com/note_v2.png" class="qqreader-footnote" alt="脚注甲">续文</p>'
+        "</body></html>"
+    )
+
+    first = prepare_document(base, "epub")
+    second = prepare_document(rotated, "epub")
+
+    assert first.revision == second.revision
+    assert first.legacy_revision == sha256(base.encode()).hexdigest()
+    assert second.legacy_revision == sha256(rotated.encode()).hexdigest()
+    assert first.legacy_revision != second.legacy_revision
+    assert first is not second
+    assert "CB_1_tokenA.jpg" in first.html
+    assert "CB_1_very_long_rotated_tokenB_999999.jpg" in second.html
+    assert "CB_1_tokenA.jpg" not in second.html
+
+    # 同一正文版本但不同原始正文时，UTF-16 源偏移仍按各自当前原始正文精确计算。
+    anchor = first.anchor_from_source(base.index("续文"))
+    first_offset = first.source_offset(anchor)
+    second_offset = second.source_offset(anchor)
+    assert first_offset == base.index("续文")
+    assert second_offset == rotated.index("续文")
+    assert utf16_length(base[:first_offset]) != utf16_length(rotated[:second_offset])
+    assert utf16_length(rotated[:second_offset]) == utf16_length(rotated[: rotated.index("续文")])
+
+    # ChapterDocument.revision 与 PreparedDocument.revision 保持单一真相源。
+    book, chapter = Book("reader", "b1", "书"), Chapter("c1", "章")
+    doc_base = ChapterDocument(book, chapter, base, "epub")
+    doc_rotated = ChapterDocument(book, chapter, rotated, "epub")
+    assert doc_base.revision == first.revision
+    assert doc_rotated.revision == second.revision
+    assert doc_base.revision == doc_rotated.revision
+
+
+def test_canonical_revision_changes_on_visible_content_entities_annotations_or_structure() -> None:
+    """可见正文、实体展开文本、注释文本或结构标签变化必须改变版本；纯文本保持原始字节哈希兼容。"""
+    from hashlib import sha256
+
+    base = (
+        "<html><body>"
+        "<p>甲&amp;乙</p>"
+        '<p>引文<img class="qqreader-footnote" alt="注释一" src="../Images/note.png"/>尾字</p>'
+        '<aside id="fn1" style="display:none">隐藏注释一</aside>'
+        "</body></html>"
+    )
+    base_rev = prepare_document(base, "epub").revision
+
+    variants = {
+        "visible_text": base.replace("尾字", "尾文"),
+        "entity_text": base.replace("&amp;", "&lt;"),
+        "footnote_alt": base.replace("注释一", "注释二"),
+        "hidden_annotation_text": base.replace("隐藏注释一", "隐藏注释二"),
+        "structure_tag": base.replace("<p>甲&amp;乙</p>", "<div>甲&amp;乙</div>"),
+        "inline_tag": base.replace("尾字", "<em>尾字</em>"),
+        "added_image": base.replace("</body>", '<img src="https://example.invalid/a.jpg"/></body>'),
+    }
+    for name, variant in variants.items():
+        assert prepare_document(variant, "epub").revision != base_rev, name
+
+    txt_source = "纯文本正文甲乙丙\r\n第二行"
+    txt_prepared = prepare_document(txt_source, "txt")
+    assert txt_prepared.revision == sha256(txt_source.encode()).hexdigest()
+    assert txt_prepared.legacy_revision == txt_prepared.revision
+
+
+def test_legacy_raw_hash_anchor_normalizes_and_rejects_changed_or_out_of_bounds() -> None:
+    """旧版原始字节哈希锚点可无缝规范化为当前正文版本；内容真变或片段越界仍明确抛 PositionError。"""
+    from weread_tui.core.positions import ContentAnchor, PositionError
+
+    source = "<p>旧版锚点兼容测试</p>"
+    prepared = prepare_document(source, "epub")
+    assert prepared.legacy_revision != prepared.revision
+
+    legacy_anchor = ContentAnchor("t0", 2, prepared.legacy_revision)
+    assert prepared.accepts_revision(prepared.revision)
+    assert prepared.accepts_revision(prepared.legacy_revision)
+    assert not prepared.accepts_revision("unrelated-revision")
+
+    normalized = prepared.normalize_anchor(legacy_anchor)
+    assert normalized == ContentAnchor("t0", 2, prepared.revision)
+    assert prepared.source_offset(legacy_anchor) == source.index("锚")
+
+    with pytest.raises(PositionError, match="不属于当前章节"):
+        prepared.normalize_anchor(ContentAnchor("t0", 99, prepared.legacy_revision))
+    with pytest.raises(PositionError, match="不属于当前章节"):
+        prepared.normalize_anchor(ContentAnchor("t99", 0, prepared.legacy_revision))
+
+    changed = prepare_document("<p>旧版锚点已改测试</p>", "epub")
+    with pytest.raises(PositionError, match="版本已变化"):
+        changed.normalize_anchor(legacy_anchor)
+    with pytest.raises(PositionError, match="版本已变化"):
+        changed.source_offset(legacy_anchor)
+
+
+async def test_load_resume_normalizes_legacy_local_anchor_and_preserves_changed_for_ui() -> None:
+    """本地续读对匹配的旧版原始字节哈希锚点自动规范化；内容真实变化时不崩溃而交由界面保留旧记录。"""
+    from weread_tui.core.models import Book, Chapter, ChapterDocument
+    from weread_tui.core.positions import ContentAnchor
+    from weread_tui.reading.reading_resume import ResumePlan, load_resume
+    from weread_tui.sync.models import ReadingProgress
+
+    book = Book("reader", "b1", "书")
+    chapter = Chapter("c1", "章")
+    source = '<p>旧版续读<img src="https://res.weread.qq.com/wrepub/CB_1.jpg"/>续文</p>'
+    document = ChapterDocument(book, chapter, source, "epub")
+    prepared = prepare_document(source, "epub")
+
+    class StubProvider:
+        """最小桩提供者，固定返回指定章节文档以验证 load_resume 接缝行为。"""
+
+        using_cache = False
+
+        async def get_chapter(
+            self, target_book: Book, target_chapter: Chapter, *, prefer_cache: bool = False
+        ) -> ChapterDocument:
+            """返回预置章节文档。"""
+            assert target_book == book and target_chapter == chapter
+            return document
+
+    legacy = ContentAnchor("t2", 1, prepared.legacy_revision)
+    plan = ResumePlan(
+        ReadingProgress("reader", "b1", "c1", legacy, 100.0), None, "采用本地阅读位置。"
+    )
+    loaded_doc, point, _ = await load_resume(cast(Any, StubProvider()), book, [chapter], plan)
+    assert loaded_doc == document
+    assert point.anchor == ContentAnchor("t2", 1, prepared.revision)
+
+    # 内容真实变化时，load_resume 不应直接抛出导致加载失败，而应原样交由图形页提示并保留旧记录。
+    stale = ContentAnchor("t0", 0, "stale-old-revision")
+    stale_plan = ResumePlan(
+        ReadingProgress("reader", "b1", "c1", stale, 100.0), None, "采用本地阅读位置。"
+    )
+    _, stale_point, _ = await load_resume(cast(Any, StubProvider()), book, [chapter], stale_plan)
+    assert stale_point.anchor == stale

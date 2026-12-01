@@ -1,5 +1,6 @@
 """选择续读来源并加载对应章节，云端失败时保留本地记录。"""
 
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from time import time
 from typing import Literal
@@ -8,6 +9,7 @@ from weread_tui.core.diagnostics import warning
 from weread_tui.core.models import Book, Chapter, ChapterDocument
 from weread_tui.core.positions import ContentAnchor, PositionError
 from weread_tui.reading.cloud_positions import cloud_anchor
+from weread_tui.reading.source_positions import prepare_document
 from weread_tui.storage.progress import ProgressStore
 from weread_tui.sync.models import CloudProgress, ReadingProgress
 from weread_tui.sync.policy import choose_progress, cloud_fingerprint, matches_position
@@ -110,7 +112,10 @@ async def load_resume(
                 cloud_anchor(document, position), position.updated_at, "cloud", plan.notice
             )
         else:
-            point = ResumePoint(position.anchor, position.updated_at, "local", plan.notice)
+            anchor = position.anchor
+            with suppress(PositionError):
+                anchor = prepare_document(document.source, document.format).normalize_anchor(anchor)
+            point = ResumePoint(anchor, position.updated_at, "local", plan.notice)
         return document, point, plan
     except WebSessionExpired:
         raise

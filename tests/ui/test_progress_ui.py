@@ -263,3 +263,158 @@ async def test_selecting_book_resumes_saved_chapter_and_chapter_change_is_commit
         await asyncio.wait_for(app.workers.wait_for_complete(), 5)
         assert store.load("reader", "1") == changed
     assert ProgressStore(path).load("reader", "1") == changed
+
+
+async def test_legacy_raw_hash_progress_resumes_without_warning_and_rejects_out_of_bounds(
+    tmp_path: Path,
+) -> None:
+    """升级后首次打开旧版原始字节哈希本地记录可无缝定位并规范化；片段越界仍明确提示并保留旧记录。"""
+    from weread_tui.core.positions import ContentAnchor
+
+    body = "".join(f"<p>第{index}段旧版锚点续读正文甲乙丙丁戊己庚辛。</p>" for index in range(120))
+    source = (
+        "<html><body>"
+        '<img src="https://res.weread.qq.com/wrepub/CB_legacy_1.jpg" width="400"/>'
+        f"{body}</body></html>"
+    )
+    document = ChapterDocument(Book("reader", "1", "书"), Chapter("2", "章"), source, "epub")
+    prepared = prepare_document(source, "epub")
+    assert prepared.legacy_revision != document.revision
+
+    # 1. 合法旧版原始字节哈希锚点：无报错恢复至目标页并规范化 reading_anchor 与内存 saved_progress。
+    target = prepared.anchor_from_source(source.index("第80段"))
+    legacy_anchor = ContentAnchor(target.run_id, target.text_offset, prepared.legacy_revision)
+    store = ProgressStore(tmp_path / "legacy-valid.sqlite3")
+    saved = store.save(document, legacy_anchor, updated_at=500.0)
+
+    async with graphic_view(tmp_path / "valid", document, store) as (_, _, screen):
+        assert "无法准确恢复" not in screen.position_notice
+        assert screen.reading_anchor == target
+        assert screen.saved_progress is not None and screen.saved_progress.anchor == target
+        assert screen.session.page_map is not None
+        assert screen.session.page_map.locate(target) == screen.current_page
+        assert screen.current_page > 0
+        # 触发视口回退时，reading_anchor 仍保持规范化版本，不会退回未规范化旧锚点导致 PositionError。
+        from weread_tui.ui.continuous_pages import ContinuousPages
+
+        screen.on_continuous_pages_frame_changed(
+            ContinuousPages.FrameChanged(
+                screen.pages.requested_generation,
+                screen.pages.view_version,
+                screen.current_page,
+                screen.pages.displayed_row,
+                [],
+                False,
+                rolled_back=True,
+            )
+        )
+        assert screen.reading_anchor == target
+        assert screen.session.page_map.locate(screen.reading_anchor) == screen.current_page
+        assert store.load("reader", "1") == saved
+
+    # 2. 旧版哈希匹配但片段越界：明确提示无法准确恢复，退回章首并保留旧记录。
+    oob_store = ProgressStore(tmp_path / "legacy-oob.sqlite3")
+    oob_anchor = ContentAnchor(target.run_id, 99999, prepared.legacy_revision)
+    oob_saved = oob_store.save(document, oob_anchor, updated_at=600.0)
+
+    async with graphic_view(tmp_path / "oob", document, oob_store) as (_, _, screen):
+        assert "无法准确恢复" in screen.position_notice
+        assert "旧记录已保留" in screen.position_notice
+        assert screen.current_page == 0
+        assert oob_store.load("reader", "1") == oob_saved
+
+
+async def test_force_refresh_preserves_position_with_rotated_image_and_legacy_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """强刷遇动态图片地址轮换以及恢复点携带旧版哈希时，均能准确留位且不误报正文变化。"""
+    from weread_tui.core.positions import ContentAnchor
+    from weread_tui.reading.reading_resume import ResumePoint
+    from weread_tui.ui.reader import ReaderScreen
+
+    monkeypatch.setattr(terminal, "Image", TGPRenderable)
+    body = "".join(f"<p>第{index}段强刷定位测试甲乙丙丁戊己庚辛。</p>" for index in range(120))
+    first_source = (
+        "<html><body>"
+        '<img src="https://res.weread.qq.com/wrepub/CB_refresh_old.jpg" width="600"/>'
+        f"{body}</body></html>"
+    )
+    rotated_source = (
+        "<html><body>"
+        '<img src="https://res.weread.qq.com/wrepub/CB_refresh_rotated_new.jpg" data-ratio="1.5"/>'
+        f"{body}</body></html>"
+    )
+    book = Book("reader", "1", "书")
+    chapter = Chapter("2", "章")
+    first_doc = ChapterDocument(book, chapter, first_source, "epub")
+    rotated_doc = ChapterDocument(book, chapter, rotated_source, "epub")
+    assert first_doc.revision == rotated_doc.revision
+
+    loads = 0
+
+    class RefreshStubProvider(WereadProvider):
+        """首次返回旧图片地址正文，强刷返回图片地址已轮换的新正文。"""
+
+        async def get_chapter(
+            self,
+            target_book: Book,
+            target_chapter: Chapter,
+            *,
+            prefer_cache: bool = False,
+        ) -> ChapterDocument:
+            """按调用次数切换图片地址，模拟微信读书服务端动态图片轮换。"""
+            nonlocal loads
+            loads += 1
+            return first_doc if loads == 1 else rotated_doc
+
+        async def get_stylesheet(
+            self, document: ChapterDocument, *, prefer_cache: bool = False
+        ) -> str:
+            """测试免去外网样式请求。"""
+            return ""
+
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json={}))
+    account = AccountService(CredentialStore(), transport=transport)
+    provider = RefreshStubProvider(
+        Credentials(vid="reader", skey="session"), transport, tmp_path / "resources"
+    )
+    store = ProgressStore(tmp_path / "refresh.sqlite3")
+    first_prepared = prepare_document(first_source, "epub")
+    target = first_prepared.anchor_from_source(first_source.index("第70段"))
+    legacy_recovery = ContentAnchor(
+        target.run_id, target.text_offset, first_prepared.legacy_revision
+    )
+
+    app = App[None]()
+    async with app.run_test(size=(80, 30)) as pilot:
+        reader = ReaderScreen(provider, account, book, chapter, [chapter], progress=store)
+        reader.recovery_point = ResumePoint(legacy_recovery, 700.0, "local", "")
+        await app.push_screen(reader)
+
+        async def wait_ready(expected_loads: int) -> GraphicsScreen:
+            """等待目标次数的图形书页渲染稳定。"""
+            while True:
+                screen = app.screen
+                if (
+                    loads >= expected_loads
+                    and isinstance(screen, GraphicsScreen)
+                    and screen.picture.image is not None
+                    and not screen.rendering
+                ):
+                    return screen
+                await pilot.pause(0.02)
+
+        first_screen = await asyncio.wait_for(wait_ready(1), 15)
+        assert first_screen.reading_anchor == target
+        assert first_screen.current_page > 0
+        assert "无法准确恢复" not in first_screen.position_notice
+
+        # 按 r 触发强刷，服务端返回轮换后的动态图片地址，书页应仍停留在原位置且使用新正文。
+        first_screen.action_refresh_chapter()
+        refreshed_screen = await asyncio.wait_for(wait_ready(2), 15)
+        assert "CB_refresh_rotated_new.jpg" in refreshed_screen.document.source
+        assert refreshed_screen.current_page == first_screen.current_page
+        assert "无法准确恢复" not in refreshed_screen.position_notice
+        await pilot.press("escape")
+        await pilot.pause()

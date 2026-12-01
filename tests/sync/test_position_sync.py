@@ -457,3 +457,152 @@ async def test_position_sync_logs_outcomes_and_failures_by_level(
         ("INFO", "sync.position.completed"),
         ("INFO", "sync.position.adopted"),
     } <= level_stages
+
+
+async def test_position_sync_accepts_rotated_image_url_and_legacy_pending_anchor(
+    tmp_path: Path,
+) -> None:
+    """动态图片地址轮换时不触发正文版本错；历史旧版原始字节哈希待同步记录与时长结算可兼容完成。"""
+    import json
+    import time
+
+    import httpx
+
+    from weread_tui.account.credentials import Credentials
+    from weread_tui.core.positions import ContentAnchor
+    from weread_tui.storage.reading_time import TimeInterval
+    from weread_tui.sync.position_sync import PositionSync
+    from weread_tui.sync.time_sync import settle_online
+    from weread_tui.weread.chapter_protocol import encode_id
+    from weread_tui.weread.constants import GATEWAY
+    from weread_tui.weread.provider import WereadProvider
+    from weread_tui.weread.write_protocol import utf16_length
+
+    cached_source = (
+        "<html><body><p>前文</p>"
+        '<img src="https://res.weread.qq.com/wrepub/CB_1_old.jpg" width="600"/>'
+        "<p>目标正文</p></body></html>"
+    )
+    rotated_source = (
+        "<html><body><p>前文</p>"
+        '<img src="https://res.weread.qq.com/wrepub/CB_1_rotated_longer_token.jpg" data-ratio="1.5"/>'
+        "<p>目标正文</p></body></html>"
+    )
+    book = Book("reader", "1", "书")
+    chapter = Chapter("2", "章")
+    cached_doc = ChapterDocument(book, chapter, cached_source, "epub", verified_online=False)
+    rotated_doc = ChapterDocument(book, chapter, rotated_source, "epub", verified_online=True)
+    cached_prepared = prepare_document(cached_source, "epub")
+    rotated_prepared = prepare_document(rotated_source, "epub")
+    assert cached_doc.revision == rotated_doc.revision
+
+    stamp = time.time() - 30
+    cloud: dict[str, int | float] = {
+        "chapterUid": 2,
+        "chapterOffset": 0,
+        "updateTime": stamp - 60,
+        "progress": 12,
+    }
+    writes: list[dict[str, object]] = []
+
+    def make_transport() -> httpx.MockTransport:
+        """构造受控 HTTP 桩，完成云端进度读取、续期、上下文与写入回执。"""
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            """按请求路径返回合成响应。"""
+            if str(request.url) == GATEWAY:
+                data = json.loads(request.content)
+                if data["api_name"] == "/book/chapterinfo":
+                    return httpx.Response(
+                        200, json={"chapters": [{"chapterUid": 2, "title": "章"}]}
+                    )
+                return httpx.Response(200, json={"bookId": "1", "book": cloud})
+            if request.url.path == "/api/skills/apikeyGet":
+                return httpx.Response(200, json={"apikey": "key"})
+            if request.url.path == "/web/login/renewal":
+                return httpx.Response(200, json={"succ": 1})
+            if request.method == "GET":
+                state = {
+                    "reader": {
+                        "psvts": "state",
+                        "bookInfo": {"bookId": "1", "version": 3},
+                        "currentChapter": {"chapterUid": 2, "chapterIdx": 1},
+                        "token": "time-token",
+                    }
+                }
+                return httpx.Response(
+                    200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
+                )
+            assert request.url.path == "/web/book/read"
+            body = json.loads(request.content)
+            assert body["b"] == encode_id("1")
+            writes.append(body)
+            cloud.update(chapterOffset=int(body["co"]), updateTime=time.time())
+            return httpx.Response(200, json={"succ": 1})
+
+        return httpx.MockTransport(respond)
+
+    class OnlineRotatedProvider(WereadProvider):
+        """在线重新读取章节时返回图片地址已轮换的新原始正文。"""
+
+        async def get_chapter(
+            self,
+            target_book: Book,
+            target_chapter: Chapter,
+            *,
+            prefer_cache: bool = False,
+        ) -> ChapterDocument:
+            """模拟服务端轮换图片地址后返回的新正文。"""
+            return rotated_doc
+
+    # 场景 1：缓存正文记录锚点，在线核实返回动态图片地址轮换后的正文，不仅不报 PositionError，
+    # 且发往云端的 UTF-16 co 偏移基于当前实际原始正文重算并正确清理待同步项。
+    store_rotated = ProgressStore(tmp_path / "rotated.sqlite3")
+    provider_rotated = OnlineRotatedProvider(
+        Credentials(vid="reader", skey="session", api_key="key"),
+        make_transport(),
+        tmp_path / "res1",
+    )
+    sync_rotated = PositionSync(provider_rotated, store_rotated, book)
+    anchor = cached_prepared.anchor_from_source(cached_source.index("目标"))
+    cached_offset = utf16_length(cached_source[: cached_prepared.source_offset(anchor)])
+    rotated_offset = utf16_length(rotated_source[: rotated_prepared.source_offset(anchor)])
+    assert cached_offset != rotated_offset
+    sync_rotated.record(cached_doc, anchor, updated_at=stamp)
+    await sync_rotated.sync()
+    assert sync_rotated.status == "同步成功"
+    assert len(writes) == 1
+    assert writes[0]["co"] == rotated_offset
+    assert store_rotated.pending_position("reader", "1") is None
+
+    # 场景 2：升级前数据库中遗留的旧版原始字节哈希待同步位置，在正文未变时可直接同步成功。
+    store_legacy = ProgressStore(tmp_path / "legacy.sqlite3")
+    legacy_anchor = ContentAnchor(
+        anchor.run_id, anchor.text_offset, rotated_prepared.legacy_revision
+    )
+    store_legacy.save(rotated_doc, legacy_anchor, updated_at=stamp + 5, sync_offset=rotated_offset)
+    cloud.update(chapterOffset=0, updateTime=stamp - 60)
+    sync_legacy = PositionSync(provider_rotated, store_legacy, book)
+    sync_legacy.attach(rotated_doc)
+    await sync_legacy.sync()
+    assert sync_legacy.status == "同步成功"
+    assert len(writes) == 2
+
+    # 场景 3：库中最新记录仍为旧版哈希，但活跃时长区间携带已规范化锚点时，仍可正常完成时长结算。
+    cloud.update(chapterOffset=0, updateTime=stamp - 60)
+    canonical_anchor_json = json.dumps(
+        {
+            "revision": rotated_doc.revision,
+            "run_id": anchor.run_id,
+            "text_offset": anchor.text_offset,
+        }
+    )
+    store_legacy.time_checkpoint(
+        "sess-1",
+        TimeInterval("iv-1", "reader", "1", "2", 60.0, canonical_anchor_json, "current"),
+    )
+    await settle_online(sync_legacy, "iv-1", lambda: True)
+    assert sync_legacy.status == "同步成功"
+    assert len(writes) == 3
+    assert writes[-1]["rt"] == 60
+    assert writes[-1]["co"] == rotated_offset
