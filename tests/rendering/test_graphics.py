@@ -1,12 +1,12 @@
 """通过真实渲染子进程验证分页和像素尺寸。"""
 
-from pathlib import Path
 import asyncio
 import sys
+from pathlib import Path
 from typing import Any
 
-from PIL import Image
 import pytest
+from PIL import Image
 
 from weread_tui.rendering.graphics_render import RenderSession
 
@@ -17,7 +17,10 @@ async def test_graphic_pages_fit_requested_viewport(tmp_path: Path) -> None:
     try:
         count = await session.paginate(
             '<html><body><p>第一页 First page</p><p style="break-before:page">第二页 Second page</p></body></html>',
-            stylesheet="", images={}, width=480, height=640,
+            stylesheet="",
+            images={},
+            width=480,
+            height=640,
         )
         assert count == 2
         for index in range(count):
@@ -28,7 +31,9 @@ async def test_graphic_pages_fit_requested_viewport(tmp_path: Path) -> None:
         await session.close()
 
 
-async def test_cancelling_render_reaps_native_process(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_cancelling_render_reaps_native_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """tmp_path 隔离缓存，monkeypatch 只替换外部进程以稳定复现长任务取消。"""
     spawn = asyncio.create_subprocess_exec
     started = asyncio.Event()
@@ -36,14 +41,18 @@ async def test_cancelling_render_reaps_native_process(tmp_path: Path, monkeypatc
 
     async def slow_process(*command: str, **options: Any) -> asyncio.subprocess.Process:
         """command 由被测服务生成；options 保留真实管道与环境设置。"""
-        process = await spawn(sys.executable, "-c", "import sys,time; sys.stdin.read(); time.sleep(60)", **options)
+        process = await spawn(
+            sys.executable, "-c", "import sys,time; sys.stdin.read(); time.sleep(60)", **options
+        )
         children.append(process)
         started.set()
         return process
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", slow_process)
     session = RenderSession(tmp_path)
-    task = asyncio.create_task(session.paginate("<p>text</p>", stylesheet="", images={}, width=480, height=640))
+    task = asyncio.create_task(
+        session.paginate("<p>text</p>", stylesheet="", images={}, width=480, height=640)
+    )
     try:
         await asyncio.wait_for(started.wait(), timeout=2)
         task.cancel()
@@ -56,7 +65,9 @@ async def test_cancelling_render_reaps_native_process(tmp_path: Path, monkeypatc
 
 @pytest.mark.parametrize("cancel_count", [1, 2])
 async def test_cancelling_during_process_creation_reaps_child(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel_count: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cancel_count: int,
 ) -> None:
     """tmp_path 隔离会话；monkeypatch 延迟句柄，cancel_count 模拟连续任务取消。"""
     spawn = asyncio.create_subprocess_exec
@@ -74,7 +85,9 @@ async def test_cancelling_during_process_creation_reaps_child(
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", delayed_spawn)
     session = RenderSession(tmp_path)
-    task = asyncio.create_task(session.paginate("<p>文本</p>", stylesheet="", images={}, width=480, height=640))
+    task = asyncio.create_task(
+        session.paginate("<p>文本</p>", stylesheet="", images={}, width=480, height=640)
+    )
     try:
         await asyncio.wait_for(started.wait(), 2)
         for _ in range(cancel_count):
@@ -102,7 +115,10 @@ async def test_renderer_only_reads_explicit_image_mapping(tmp_path: Path, approv
     try:
         await session.paginate(
             f'<html><body><img src="{reference}" style="position:fixed;left:0;top:0;width:100px;height:100px"></body></html>',
-            stylesheet="", images={reference: path} if approved else {}, width=480, height=640,
+            stylesheet="",
+            images={reference: path} if approved else {},
+            width=480,
+            height=640,
         )
         with Image.open(await session.page(0)) as rendered:
             pixel = rendered.getpixel((50, 50))

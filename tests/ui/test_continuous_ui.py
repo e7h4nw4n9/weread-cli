@@ -9,31 +9,36 @@ import pytest
 from textual.app import App
 from textual.pilot import Pilot
 from textual_image._terminal import CellSize, get_cell_size
-from textual_image.widget import Image
 
-from weread_tui.ui.graphics_screen import GraphicsScreen
 from weread_tui.account.credentials import Credentials
-from weread_tui.core.models import Book
-from weread_tui.core.models import Chapter
-from weread_tui.core.models import ChapterDocument
+from weread_tui.core.models import Book, Chapter, ChapterDocument
 from weread_tui.storage.progress import ProgressStore
-from weread_tui.weread.provider import WereadProvider
 from weread_tui.terminal.terminal import TerminalCapabilities
+from weread_tui.ui.graphics_screen import GraphicsScreen
+from weread_tui.weread.provider import WereadProvider
 
 
 @pytest.fixture
 async def continuous_view(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> AsyncIterator[tuple[App[None], Pilot[None], GraphicsScreen, ProgressStore]]:
     """tmp_path 隔离真缓存/进度；monkeypatch 仅指定终端单元格像素，正文与分页真实。"""
     monkeypatch.setattr(get_cell_size, "_result", CellSize(8, 16), raising=False)
-    provider = WereadProvider(Credentials(vid="reader", skey="session"),
-                              httpx.MockTransport(lambda request: httpx.Response(200, json={})), tmp_path / "resources")
-    document = ChapterDocument(Book("reader", "1", "书"), Chapter("2", "长章"), "中文连续阅读 English。" * 500, "txt")
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="session"),
+        httpx.MockTransport(lambda request: httpx.Response(200, json={})),
+        tmp_path / "resources",
+    )
+    document = ChapterDocument(
+        Book("reader", "1", "书"), Chapter("2", "长章"), "中文连续阅读 English。" * 500, "txt"
+    )
     store = ProgressStore(tmp_path / "progress.sqlite3")
     app = App[None]()
     async with app.run_test(size=(80, 30)) as pilot:
-        screen = GraphicsScreen(provider, document, TerminalCapabilities(8, 16, True), progress=store)
+        screen = GraphicsScreen(
+            provider, document, TerminalCapabilities(8, 16, True), progress=store
+        )
         await app.push_screen(screen)
         await pilot.pause()
         await asyncio.wait_for(app.workers.wait_for_complete(), 15)
@@ -119,19 +124,25 @@ async def test_page_jump_followed_immediately_by_reflow_keeps_the_requested_cont
 
 
 async def test_failed_far_page_returns_to_last_displayed_content(
-    continuous_view: tuple[App[None], Pilot[None], GraphicsScreen, ProgressStore], monkeypatch: pytest.MonkeyPatch,
+    continuous_view: tuple[App[None], Pilot[None], GraphicsScreen, ProgressStore],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """外部栅格进程失败时恢复最后成功画面，不把空白目标记成阅读进度。"""
     import sys
     from typing import Any
+
     app, pilot, screen, store = continuous_view
     before = screen.pages.scroll_offset.y
     saved = store.load("reader", "1")
     await screen.render_worker.close()
     spawn = asyncio.create_subprocess_exec
+
     async def fail(*command: str, **options: Any) -> asyncio.subprocess.Process:
         """仅替换真实进程边界，保留管道与进程回收。"""
-        return await spawn(sys.executable, "-c", "import sys; sys.stdin.readline(); raise SystemExit(1)", **options)
+        return await spawn(
+            sys.executable, "-c", "import sys; sys.stdin.readline(); raise SystemExit(1)", **options
+        )
+
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fail)
     for _ in range(5):
         app.simulate_key("l")
@@ -148,7 +159,9 @@ async def test_reading_keys_turn_pages_without_cursor(
     """普通阅读只翻页，移除的按键不移动或刷新阅读位置。"""
     app, pilot, screen, store = continuous_view
     assert screen.session.page_map is not None
-    assert screen.session.page_map.characters[0].width == pytest.approx(1.8 * screen.capabilities.cell_width, abs=0.01)
+    assert screen.session.page_map.characters[0].width == pytest.approx(
+        1.8 * screen.capabilities.cell_width, abs=0.01
+    )
     saved = store.load("reader", "1")
     await pilot.press("j", "k", "up", "down", "H", "L", "pageup", "pagedown")
     assert screen.current_page == 0 and store.load("reader", "1") == saved

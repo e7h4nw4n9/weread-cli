@@ -2,22 +2,32 @@
 
 import asyncio
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 from typing import Any
 
-from PIL import Image
 import pypdfium2 as pdfium  # type: ignore[import-untyped]
 import pytest
+from PIL import Image
 
 from weread_tui.reading.source_positions import prepare_document
-from weread_tui.rendering.graphics_render import RenderError, RenderSession, RenderWorkerProcess, render_environment
+from weread_tui.rendering.graphics_render import (
+    RenderError,
+    RenderSession,
+    RenderWorkerProcess,
+    render_environment,
+)
 
 
-async def test_persistent_worker_handles_multiple_requests_and_exits_cleanly_on_eof(tmp_path: Path) -> None:
+async def test_persistent_worker_handles_multiple_requests_and_exits_cleanly_on_eof(
+    tmp_path: Path,
+) -> None:
     """长驻模式应通过单个进程顺序处理多条逐行 JSON 请求，并在 stdin 关闭后正常退出。"""
     process = await asyncio.create_subprocess_exec(
-        sys.executable, "-m", "weread_tui.rendering.render_worker", "--persistent",
+        sys.executable,
+        "-m",
+        "weread_tui.rendering.render_worker",
+        "--persistent",
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
@@ -66,7 +76,9 @@ async def test_persistent_worker_handles_multiple_requests_and_exits_cleanly_on_
 async def test_oneshot_worker_keeps_legacy_stdin_contract(tmp_path: Path) -> None:
     """不传 --persistent 时保留原有单次 stdin 调用契约，并生成完整 chapter.pdf 与目标页。"""
     process = await asyncio.create_subprocess_exec(
-        sys.executable, "-m", "weread_tui.rendering.render_worker",
+        sys.executable,
+        "-m",
+        "weread_tui.rendering.render_worker",
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
@@ -91,21 +103,26 @@ async def test_oneshot_worker_keeps_legacy_stdin_contract(tmp_path: Path) -> Non
         assert len(pdf) == 2
 
 
-async def test_persistent_paginate_slices_target_anchor_page_without_writing_full_pdf(tmp_path: Path) -> None:
+async def test_persistent_paginate_slices_target_anchor_page_without_writing_full_pdf(
+    tmp_path: Path,
+) -> None:
     """长驻分页按中后段锚点仅切片栅格化目标页，不阻塞写整章 PDF，并支持内存单页栅格化与 export_pdf 归档。"""
     source = (
-        '<html><body>'
-        '<p>第零页首段</p>'
+        "<html><body>"
+        "<p>第零页首段</p>"
         '<p style="break-before:page">第一页中段</p>'
         '<p style="break-before:page">第二页锚点目标</p>'
         '<p style="break-before:page">第三页结尾</p>'
-        '</body></html>'
+        "</body></html>"
     )
     prepared = prepare_document(source)
     anchor = prepared.anchor_from_source(source.index("锚点"))
 
     process = await asyncio.create_subprocess_exec(
-        sys.executable, "-m", "weread_tui.rendering.render_worker", "--persistent",
+        sys.executable,
+        "-m",
+        "weread_tui.rendering.render_worker",
+        "--persistent",
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
@@ -139,12 +156,19 @@ async def test_persistent_paginate_slices_target_anchor_page_without_writing_ful
         assert not (tmp_path / "page-1.png").exists()
 
         # 未归档 chapter.pdf 前仍可直接由内存文档切片栅格化任意其他页。
-        process.stdin.write((json.dumps({
-            "action": "rasterize",
-            "directory": str(tmp_path),
-            "index": 1,
-            "doc_token": doc_token,
-        }) + "\n").encode())
+        process.stdin.write(
+            (
+                json.dumps(
+                    {
+                        "action": "rasterize",
+                        "directory": str(tmp_path),
+                        "index": 1,
+                        "doc_token": doc_token,
+                    }
+                )
+                + "\n"
+            ).encode()
+        )
         await process.stdin.drain()
         rasterize_res = json.loads(await asyncio.wait_for(process.stdout.readline(), timeout=15))
         assert "error" not in rasterize_res
@@ -153,11 +177,18 @@ async def test_persistent_paginate_slices_target_anchor_page_without_writing_ful
         assert not (tmp_path / "chapter.pdf").exists()
 
         # 归档动作将内存文档完整写出为 chapter.pdf，后续可脱离内存直接栅格化。
-        process.stdin.write((json.dumps({
-            "action": "export_pdf",
-            "directory": str(tmp_path),
-            "doc_token": doc_token,
-        }) + "\n").encode())
+        process.stdin.write(
+            (
+                json.dumps(
+                    {
+                        "action": "export_pdf",
+                        "directory": str(tmp_path),
+                        "doc_token": doc_token,
+                    }
+                )
+                + "\n"
+            ).encode()
+        )
         await process.stdin.drain()
         export_res = json.loads(await asyncio.wait_for(process.stdout.readline(), timeout=15))
         assert export_res.get("exported") is True
@@ -175,11 +206,18 @@ async def test_persistent_paginate_slices_target_anchor_page_without_writing_ful
             assert "第二页锚点目标" in texts[2]
             assert "第三页结尾" in texts[3]
 
-        process.stdin.write((json.dumps({
-            "action": "rasterize",
-            "directory": str(tmp_path),
-            "index": 3,
-        }) + "\n").encode())
+        process.stdin.write(
+            (
+                json.dumps(
+                    {
+                        "action": "rasterize",
+                        "directory": str(tmp_path),
+                        "index": 3,
+                    }
+                )
+                + "\n"
+            ).encode()
+        )
         await process.stdin.drain()
         after_export = json.loads(await asyncio.wait_for(process.stdout.readline(), timeout=15))
         assert "error" not in after_export
@@ -196,7 +234,10 @@ async def test_persistent_paginate_slices_target_anchor_page_without_writing_ful
 async def test_persistent_paginate_landing_end_renders_last_page_only(tmp_path: Path) -> None:
     """章末落点提示仅切片生成末页位图，不生成无关首页。"""
     process = await asyncio.create_subprocess_exec(
-        sys.executable, "-m", "weread_tui.rendering.render_worker", "--persistent",
+        sys.executable,
+        "-m",
+        "weread_tui.rendering.render_worker",
+        "--persistent",
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
@@ -208,11 +249,11 @@ async def test_persistent_paginate_landing_end_renders_last_page_only(tmp_path: 
             "action": "paginate",
             "directory": str(tmp_path),
             "source": (
-                '<html><body>'
-                '<p>第一页</p>'
+                "<html><body>"
+                "<p>第一页</p>"
                 '<p style="break-before:page">第二页</p>'
                 '<p style="break-before:page">第三页末尾</p>'
-                '</body></html>'
+                "</body></html>"
             ),
             "stylesheet": "",
             "images": {},
@@ -239,7 +280,8 @@ async def test_persistent_paginate_landing_end_renders_last_page_only(tmp_path: 
 
 
 async def test_render_session_reuses_persistent_worker_across_paginate_rasterize_and_export(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """同一长驻进程应在连续分页、按需翻页栅格化、归档完整 PDF 与共享会话间复用，只启动一次子进程。"""
     spawn = asyncio.create_subprocess_exec
@@ -257,11 +299,11 @@ async def test_render_session_reuses_persistent_worker_across_paginate_rasterize
     second = RenderSession(tmp_path / "second", worker=worker)
     try:
         source = (
-            '<html><body>'
-            '<p>首页</p>'
+            "<html><body>"
+            "<p>首页</p>"
             '<p style="break-before:page">次页</p>'
             '<p style="break-before:page">末页</p>'
-            '</body></html>'
+            "</body></html>"
         )
         assert await first.paginate(source, stylesheet="", images={}, width=320, height=400) == 3
         first_pid = worker.pid
@@ -277,7 +319,12 @@ async def test_render_session_reuses_persistent_worker_across_paginate_rasterize
         assert len(spawned) == 1
 
         # 共享同一 worker 的第二个会话同样复用该进程，关闭单会话不终止共享 worker。
-        assert await second.paginate(source, stylesheet="", images={}, width=320, height=400, landing="end") == 3
+        assert (
+            await second.paginate(
+                source, stylesheet="", images={}, width=320, height=400, landing="end"
+            )
+            == 3
+        )
         assert worker.pid == first_pid
         assert len(spawned) == 1
         await second.close()
@@ -290,7 +337,8 @@ async def test_render_session_reuses_persistent_worker_across_paginate_rasterize
 
 
 async def test_render_worker_recovers_after_cancellation_and_unexpected_crash(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """任务取消或子进程异常崩溃时立即终止回收旧进程，后续任务自动拉起新子进程恢复工作。"""
     spawn = asyncio.create_subprocess_exec
@@ -301,12 +349,22 @@ async def test_render_worker_recovers_after_cancellation_and_unexpected_crash(
     async def scripted_spawn(*command: str, **options: Any) -> asyncio.subprocess.Process:
         """按 mode 分别模拟长任务挂起、子进程崩溃与真实渲染进程。"""
         if mode == "slow":
-            process = await spawn(sys.executable, "-c", "import sys, time; sys.stdin.readline(); time.sleep(60)", **options)
+            process = await spawn(
+                sys.executable,
+                "-c",
+                "import sys, time; sys.stdin.readline(); time.sleep(60)",
+                **options,
+            )
             children.append(process)
             slow_started.set()
             return process
         if mode == "crash":
-            process = await spawn(sys.executable, "-c", "import sys; sys.stdin.readline(); raise SystemExit(2)", **options)
+            process = await spawn(
+                sys.executable,
+                "-c",
+                "import sys; sys.stdin.readline(); raise SystemExit(2)",
+                **options,
+            )
             children.append(process)
             return process
         process = await spawn(*command, **options)
@@ -318,7 +376,9 @@ async def test_render_worker_recovers_after_cancellation_and_unexpected_crash(
     session = RenderSession(tmp_path, worker=worker)
     try:
         # 1. 任务取消：立即终止并回收旧进程。
-        task = asyncio.create_task(session.paginate("<p>甲</p>", stylesheet="", images={}, width=320, height=400))
+        task = asyncio.create_task(
+            session.paginate("<p>甲</p>", stylesheet="", images={}, width=320, height=400)
+        )
         await asyncio.wait_for(slow_started.wait(), timeout=5)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -335,7 +395,10 @@ async def test_render_worker_recovers_after_cancellation_and_unexpected_crash(
 
         # 3. 后续任务透明拉起新进程并正常完成排版与出图。
         mode = "real"
-        assert await session.paginate("<p>丙</p>", stylesheet="", images={}, width=320, height=400) == 1
+        assert (
+            await session.paginate("<p>丙</p>", stylesheet="", images={}, width=320, height=400)
+            == 1
+        )
         assert worker.pid == children[2].pid
         assert (await session.page(0)).is_file()
     finally:
@@ -347,12 +410,12 @@ async def test_render_worker_recovers_after_cancellation_and_unexpected_crash(
 async def test_render_session_paginate_slices_target_anchor_and_landing_end(tmp_path: Path) -> None:
     """RenderSession.paginate 接收目标锚点与章末落点时直出目标页，不阻塞写整章 PDF，并支持归档。"""
     source = (
-        '<html><body>'
-        '<p>第一页内容</p>'
+        "<html><body>"
+        "<p>第一页内容</p>"
         '<p style="break-before:page">第二页内容</p>'
         '<p style="break-before:page">第三页目标词</p>'
         '<p style="break-before:page">第四页收尾</p>'
-        '</body></html>'
+        "</body></html>"
     )
     prepared = prepare_document(source)
     anchor = prepared.anchor_from_source(source.index("目标词"))

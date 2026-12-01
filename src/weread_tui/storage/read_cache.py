@@ -1,7 +1,7 @@
 """账号隔离的已读内容缓存，供网络不可用时恢复本地阅读。"""
 
-from hashlib import sha256
 import json
+from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
@@ -29,7 +29,9 @@ class ReadCache:
     def save(self, key: tuple[str, ...], data: dict[str, Any]) -> None:
         """将 key 的已验证 data 原子替换，避免取消或并发留下半份内容。"""
         self.directory.mkdir(parents=True, exist_ok=True)
-        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.directory, delete=False) as stream:
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=self.directory, delete=False
+        ) as stream:
             temporary = Path(stream.name)
             json.dump(data, stream, ensure_ascii=False)
         temporary.replace(self.path(key))

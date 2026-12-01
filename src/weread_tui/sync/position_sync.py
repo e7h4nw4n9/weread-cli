@@ -1,44 +1,30 @@
 """当前书籍的位置同步；写入意图先落盘，未知结果只读回，不重放旧报文。"""
 
 import asyncio
+import json
 from collections.abc import Callable
 from secrets import randbelow
-from weread_tui.storage.reading_time import TimeInterval
-from weread_tui.weread.write_protocol import reading_payload
-from typing import Literal
-from dataclasses import asdict
-import json
 from time import time
+from typing import Literal
 
 import httpx
 
-from weread_tui.weread.client import create_web_client
-from weread_tui.sync.models import CloudProgress
-from weread_tui.sync.policy import choose_progress
-from weread_tui.reading.cloud_positions import cloud_anchor
 from weread_tui.core.diagnostics import debug, failure, info, warning
-from weread_tui.core.models import Book
-from weread_tui.core.models import ChapterDocument
-from weread_tui.core.positions import ContentAnchor
-from weread_tui.core.positions import PositionError
-from weread_tui.storage.progress import ProgressStore
-from weread_tui.sync.models import ReadingProgress
-from weread_tui.weread.provider import AuthenticationExpired
-from weread_tui.weread.provider import ProviderError
-from weread_tui.weread.provider import WereadProvider
+from weread_tui.core.models import Book, ChapterDocument
+from weread_tui.core.positions import ContentAnchor, PositionError
+from weread_tui.reading.cloud_positions import cloud_anchor
 from weread_tui.reading.source_positions import prepare_document
-from weread_tui.sync.models import PendingPosition
-from weread_tui.weread.web_reader import WebSessionExpired
+from weread_tui.storage.progress import ProgressStore
+from weread_tui.storage.reading_time import TimeInterval
+from weread_tui.sync.models import CloudProgress, PendingPosition, ReadingProgress
+from weread_tui.sync.policy import choose_progress, cloud_fingerprint, matches_position
 from weread_tui.weread.chapter_protocol import ContentError
-from weread_tui.weread.write_client import WriteClient
-from weread_tui.weread.write_client import matching_account
-from weread_tui.weread.write_client import renew_session
+from weread_tui.weread.client import create_web_client
+from weread_tui.weread.provider import AuthenticationExpired, ProviderError, WereadProvider
+from weread_tui.weread.web_reader import WebSessionExpired
+from weread_tui.weread.write_client import WriteClient, matching_account, renew_session
 from weread_tui.weread.write_context import position_context
-from weread_tui.weread.write_protocol import enter_payload
-from weread_tui.weread.write_protocol import utf16_length
-
-
-from weread_tui.sync.policy import cloud_fingerprint, matches_position
+from weread_tui.weread.write_protocol import enter_payload, reading_payload, utf16_length
 
 
 class PositionSync:
@@ -50,7 +36,9 @@ class PositionSync:
         self.documents: dict[str, ChapterDocument] = {}
         self.lock = asyncio.Lock()
         self.notice_level: Literal["information", "warning", "error"] = "information"
-        self.status = "待同步" if store.pending_position(book.account_id, book.book_id) else "本地已保存"
+        self.status = (
+            "待同步" if store.pending_position(book.account_id, book.book_id) else "本地已保存"
+        )
         if store.pending_position(book.account_id, book.book_id, attempt=True) is not None:
             self.notice_level = "warning"
             self.status = "待确认：上次写入需要读回核实"
@@ -60,18 +48,32 @@ class PositionSync:
 
     def attach(self, document: ChapterDocument) -> None:
         """注册已读取的 document 以核对版本，不产生新的阅读事件。"""
-        if document.book.account_id != self.book.account_id or document.book.book_id != self.book.book_id:
+        if (
+            document.book.account_id != self.book.account_id
+            or document.book.book_id != self.book.book_id
+        ):
             raise PositionError("同步正文不属于当前账号或书籍。")
         self.documents[document.chapter.uid] = document
 
-    def record(self, document: ChapterDocument, anchor: ContentAnchor, *, updated_at: float | None = None) -> ReadingProgress:
+    def record(
+        self, document: ChapterDocument, anchor: ContentAnchor, *, updated_at: float | None = None
+    ) -> ReadingProgress:
         """实际阅读 document 的 anchor，原子保存本地位置与最新待同步事件。"""
         self.attach(document)
         offset = prepare_document(document.source, document.format).source_offset(anchor)
-        saved = self.store.save(document, anchor, updated_at=updated_at, sync_offset=utf16_length(document.source[:offset]))
+        saved = self.store.save(
+            document,
+            anchor,
+            updated_at=updated_at,
+            sync_offset=utf16_length(document.source[:offset]),
+        )
         self.notice_level = "information"
         self.status = "本地已保存 · 待同步"
-        debug("sync.position.recorded", book_id=document.book.book_id, chapter_uid=document.chapter.uid)
+        debug(
+            "sync.position.recorded",
+            book_id=document.book.book_id,
+            chapter_uid=document.chapter.uid,
+        )
         return saved
 
     async def sync(self, *, manual: bool = False) -> None:
@@ -94,24 +96,45 @@ class PositionSync:
                 self.notice_level = "error"
                 self.status = "同步失败：登录已失效，请返回首页重新登录；本地记录保留"
             except httpx.HTTPStatusError as error:
-                failure("sync.position.http", error, book_id=self.book.book_id, status_code=error.response.status_code)
+                failure(
+                    "sync.position.http",
+                    error,
+                    book_id=self.book.book_id,
+                    status_code=error.response.status_code,
+                )
                 self.authentication_expired = error.response.status_code in (401, 403)
                 self.notice_level = "error"
-                self.status = ("同步失败：登录已失效，请返回首页重新登录；本地记录保留" if self.authentication_expired
-                               else "同步失败：服务暂不可用；本地记录保留")
+                self.status = (
+                    "同步失败：登录已失效，请返回首页重新登录；本地记录保留"
+                    if self.authentication_expired
+                    else "同步失败：服务暂不可用；本地记录保留"
+                )
             except (ContentError, PositionError, ValueError) as error:
                 failure("sync.position.content", error, book_id=self.book.book_id)
                 self.notice_level = "error"
                 self.status = f"同步失败：{error}；本地记录保留"
             except (TimeoutError, httpx.RequestError, ProviderError) as error:
-                attempt = self.store.pending_position(self.book.account_id, self.book.book_id, attempt=True)
-                warning("sync.position.deferred", book_id=self.book.book_id,
-                        exception=type(error).__name__, has_attempt=attempt is not None)
+                attempt = self.store.pending_position(
+                    self.book.account_id, self.book.book_id, attempt=True
+                )
+                warning(
+                    "sync.position.deferred",
+                    book_id=self.book.book_id,
+                    exception=type(error).__name__,
+                    has_attempt=attempt is not None,
+                )
                 self.notice_level = "warning" if attempt else "error"
-                self.status = "待确认：稍后读回核实，未重发" if attempt else "同步失败：本地已保存，等待重试"
+                self.status = (
+                    "待确认：稍后读回核实，未重发" if attempt else "同步失败：本地已保存，等待重试"
+                )
 
-    async def _sync(self, *, manual: bool, interval: TimeInterval | None = None,
-                    current: Callable[[], bool] = lambda: True) -> None:
+    async def _sync(
+        self,
+        *,
+        manual: bool,
+        interval: TimeInterval | None = None,
+        current: Callable[[], bool] = lambda: True,
+    ) -> None:
         """读取回执、比较真实时间，再使用已验证的位置报文写入一次。"""
         account, book = self.book.account_id, self.book.book_id
         event = self.store.pending_position(account, book)
@@ -122,7 +145,11 @@ class PositionSync:
             if matches_position(attempt, cloud):
                 assert cloud is not None
                 self.store.finish_attempt(attempt, cloud_fingerprint(cloud))
-                info("sync.position.completed", book_id=book, chapter_uid=attempt.position.chapter_uid)
+                info(
+                    "sync.position.completed",
+                    book_id=book,
+                    chapter_uid=attempt.position.chapter_uid,
+                )
             else:
                 warning("sync.position.unconfirmed", book_id=book)
                 self.notice_level = "warning"
@@ -138,7 +165,9 @@ class PositionSync:
                 return
             if event is None:
                 offset = prepare_document(document.source, document.format).source_offset(anchor)
-                event = PendingPosition(interval.interval_id, position, utf16_length(document.source[:offset]))
+                event = PendingPosition(
+                    interval.interval_id, position, utf16_length(document.source[:offset])
+                )
         if event is None:
             self.status = "暂无待同步进度"
             self.notice_level = "information"
@@ -154,27 +183,52 @@ class PositionSync:
             if matches_position(attempt, cloud):
                 assert cloud is not None
                 self.store.finish_attempt(attempt, cloud_fingerprint(cloud))
-                info("sync.position.completed", book_id=book, chapter_uid=attempt.position.chapter_uid)
+                info(
+                    "sync.position.completed",
+                    book_id=book,
+                    chapter_uid=attempt.position.chapter_uid,
+                )
                 self.notice_level = "information"
                 self.status = "同步成功"
                 event = self.store.pending_position(account, book)
                 if event is None:
                     return
             else:
-                if cloud is not None and choose_progress(event.position, cloud, now=time(), receipt=self.store.sync_receipt(account, book)) == "cloud":
-                    await self.adopt_remote(event, cloud, allow_no_pending=interval is not None and original is None)
+                if (
+                    cloud is not None
+                    and choose_progress(
+                        event.position,
+                        cloud,
+                        now=time(),
+                        receipt=self.store.sync_receipt(account, book),
+                    )
+                    == "cloud"
+                ):
+                    await self.adopt_remote(
+                        event, cloud, allow_no_pending=interval is not None and original is None
+                    )
                 else:
                     warning("sync.position.unconfirmed", book_id=book)
                     self.notice_level = "warning"
                     self.status = "待确认：上次写入尚未核实，未重发"
                 return
-        if cloud is not None and choose_progress(event.position, cloud, now=time(), receipt=self.store.sync_receipt(account, book)) == "cloud":
-            await self.adopt_remote(event, cloud, allow_no_pending=interval is not None and original is None)
+        if (
+            cloud is not None
+            and choose_progress(
+                event.position, cloud, now=time(), receipt=self.store.sync_receipt(account, book)
+            )
+            == "cloud"
+        ):
+            await self.adopt_remote(
+                event, cloud, allow_no_pending=interval is not None and original is None
+            )
             return
         document = self.documents.get(event.position.chapter_uid)
         if document is None or not document.verified_online:
             chapters = await self.provider.get_chapters(self.book)
-            chapter = next((item for item in chapters if item.uid == event.position.chapter_uid), None)
+            chapter = next(
+                (item for item in chapters if item.uid == event.position.chapter_uid), None
+            )
             if chapter is None:
                 raise PositionError("待同步章节不在当前目录中。")
             document = await self.provider.get_chapter(self.book, chapter)
@@ -193,12 +247,24 @@ class PositionSync:
                 raise ValueError("网页会话续期未确认，未写入位置。")
             if not await matching_account(client, self.provider.credentials.api_key):
                 raise WebSessionExpired("续期后账号未匹配。")
-            context = await position_context(client, book, event.position.chapter_uid, require_timing_token=interval is not None)
+            context = await position_context(
+                client, book, event.position.chapter_uid, require_timing_token=interval is not None
+            )
             # 准备后再次比较跨端进度；服务未提供条件写入，仍不能承诺原子冲突保护。
             latest_cloud = await self.provider.get_cloud_progress(self.book)
-            if (latest_cloud is not None and choose_progress(event.position, latest_cloud, now=time(),
-                        receipt=self.store.sync_receipt(account, book)) == "cloud"):
-                await self.adopt_remote(event, latest_cloud, allow_no_pending=interval is not None and original is None)
+            if (
+                latest_cloud is not None
+                and choose_progress(
+                    event.position,
+                    latest_cloud,
+                    now=time(),
+                    receipt=self.store.sync_receipt(account, book),
+                )
+                == "cloud"
+            ):
+                await self.adopt_remote(
+                    event, latest_cloud, allow_no_pending=interval is not None and original is None
+                )
                 return
             # 准备上下文时可能又阅读了新位置；过期事件不再发出。
             if self.store.pending_position(account, book) != original or not current():
@@ -207,8 +273,14 @@ class PositionSync:
                 payload = enter_payload(context, event.offset, cloud.percentage, int(time()))
                 self.store.start_attempt(event)
             else:
-                payload = reading_payload(context, event.offset, cloud.percentage, int(interval.seconds),
-                                          int(time() * 1000), randbelow(1_000_000_000))
+                payload = reading_payload(
+                    context,
+                    event.offset,
+                    cloud.percentage,
+                    int(interval.seconds),
+                    int(time() * 1000),
+                    randbelow(1_000_000_000),
+                )
                 if not self.store.start_time_attempt(interval, event):
                     return
             try:
@@ -218,17 +290,34 @@ class PositionSync:
                     self.store.set_time_status(interval.interval_id, "unknown")
                 raise
             if interval is not None:
-                self.store.set_time_status(interval.interval_id,
-                    "accepted" if result.status == "confirmed" else "local" if result.status in ("not_sent", "rejected") else "unknown")
+                self.store.set_time_status(
+                    interval.interval_id,
+                    "accepted"
+                    if result.status == "confirmed"
+                    else "local"
+                    if result.status in ("not_sent", "rejected")
+                    else "unknown",
+                )
             if result.status in ("not_sent", "rejected"):
                 self.store.finish_attempt(event)
                 if result.status == "rejected":
                     self.store.block_sync(event)
-                if result.http_status in (401, 403) or result.data.get("errCode", result.data.get("errcode")) in (-2010, -2012, -2013):
+                if result.http_status in (401, 403) or result.data.get(
+                    "errCode", result.data.get("errcode")
+                ) in (-2010, -2012, -2013):
                     raise WebSessionExpired("网页会话已失效。")
-                warning("sync.position.rejected", book_id=book, result=result.status, http_status=result.http_status)
+                warning(
+                    "sync.position.rejected",
+                    book_id=book,
+                    result=result.status,
+                    http_status=result.http_status,
+                )
                 self.notice_level = "error"
-                self.status = "同步失败：确定未发送，稍后重试" if result.status == "not_sent" else "同步失败：服务拒绝，等待手动重试"
+                self.status = (
+                    "同步失败：确定未发送，稍后重试"
+                    if result.status == "not_sent"
+                    else "同步失败：服务拒绝，等待手动重试"
+                )
                 return
         returned = await self.provider.get_cloud_progress(self.book)
         if matches_position(event, returned):
@@ -236,13 +325,19 @@ class PositionSync:
             self.store.finish_attempt(event, cloud_fingerprint(returned))
             info("sync.position.completed", book_id=book, chapter_uid=event.position.chapter_uid)
             self.notice_level = "information"
-            self.status = "同步成功" if self.store.pending_position(account, book) is None else "本地已保存 · 待同步"
+            self.status = (
+                "同步成功"
+                if self.store.pending_position(account, book) is None
+                else "本地已保存 · 待同步"
+            )
         else:
             warning("sync.position.unconfirmed", book_id=book)
             self.notice_level = "warning"
             self.status = "待确认：云端尚未匹配，未重发"
 
-    async def adopt_remote(self, event: PendingPosition, cloud: CloudProgress, *, allow_no_pending: bool = False) -> None:
+    async def adopt_remote(
+        self, event: PendingPosition, cloud: CloudProgress, *, allow_no_pending: bool = False
+    ) -> None:
         """核实 cloud 正文后恢复，event 在网络等待后已过期则不修改本地。"""
         document = self.documents.get(cloud.chapter_uid)
         if document is None or not document.verified_online:
@@ -254,7 +349,9 @@ class PositionSync:
         if not document.verified_online or cloud.updated_at is None:
             raise PositionError("不能以缓存正文核实新云端位置。")
         anchor = cloud_anchor(document, cloud)
-        if self.store.adopt_cloud(event, document, anchor, cloud.updated_at, allow_no_pending=allow_no_pending):
+        if self.store.adopt_cloud(
+            event, document, anchor, cloud.updated_at, allow_no_pending=allow_no_pending
+        ):
             info("sync.position.adopted", book_id=self.book.book_id, chapter_uid=cloud.chapter_uid)
             self.remote = cloud
             self.notice_level = "information"

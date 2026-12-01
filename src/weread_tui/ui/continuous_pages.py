@@ -4,22 +4,20 @@ import asyncio
 from functools import partial
 from pathlib import Path
 
-from textual_image._terminal import get_cell_size
-from weread_tui.terminal.terminal import terminal_capabilities
-from weread_tui.rendering.terminal_image import prepare_sixel
 from textual import events
 from textual.app import ComposeResult
 from textual.containers import Vertical, VerticalScroll
 from textual.message import Message
 from textual.worker import WorkType
+from textual_image._terminal import get_cell_size
 from textual_image.widget import AutoImage, Image, SixelImage
 
 from weread_tui.core.annotations import Annotation
 from weread_tui.core.diagnostics import failure, warning
-from weread_tui.rendering.graphics_render import RenderError
-from weread_tui.rendering.graphics_render import RenderSession
-from weread_tui.core.positions import CharacterBox, PageSpan
-from weread_tui.core.positions import VisibleLine
+from weread_tui.core.positions import CharacterBox, PageSpan, VisibleLine
+from weread_tui.rendering.graphics_render import RenderError, RenderSession
+from weread_tui.rendering.terminal_image import prepare_sixel
+from weread_tui.terminal.terminal import terminal_capabilities
 from weread_tui.ui.annotation_overlay import AnnotationOverlay
 from weread_tui.ui.cursor_overlay import CursorOverlay
 
@@ -39,7 +37,18 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
     class FrameChanged(Message):
         """已显示的一帧；remember 只对用户滚动为真，重排/恢复不刷新阅读时间。"""
 
-        def __init__(self, generation: int, version: int, page: int, row: int, lines: list[VisibleLine], remember: bool, rolled_back: bool = False, processed: asyncio.Event | None = None, readable_images: list[PageSpan] | None = None) -> None:
+        def __init__(
+            self,
+            generation: int,
+            version: int,
+            page: int,
+            row: int,
+            lines: list[VisibleLine],
+            remember: bool,
+            rolled_back: bool = False,
+            processed: asyncio.Event | None = None,
+            readable_images: list[PageSpan] | None = None,
+        ) -> None:
             """generation/version 隔离布局与视口，page/row 标识画面，lines/readable_images 为可读内容，processed 确认首帧处理。"""
             super().__init__()
             self.generation, self.version, self.page, self.row = generation, version, page, row
@@ -98,9 +107,14 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
         last = min((row + self.content_size.height - 1) // page_rows, count - 1)
         return range(first, last + 1)
 
-    async def load_visible(self, session: RenderSession, row: int, page_rows: int) -> dict[int, Path]:
+    async def load_visible(
+        self, session: RenderSession, row: int, page_rows: int
+    ) -> dict[int, Path]:
         """先验证 session 中 row 处可见页全部可用，失败时不替换原布局。"""
-        return {index: await session.page(index) for index in self.visible_pages(row, page_rows, session.page_count)}
+        return {
+            index: await session.page(index)
+            for index in self.visible_pages(row, page_rows, session.page_count)
+        }
 
     async def mount_window(self, row: int, paths: dict[int, Path]) -> range:
         """按 row 和已生成的 paths 更新可见/邻页窗口，离开窗口即释放协议图像。"""
@@ -118,7 +132,11 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
             path = paths.get(index, self.session.directory / f"page-{index}.png")
             if Image is SixelImage and path.is_file():
                 cell = get_cell_size()
-                path = prepare_sixel(path, (self.content_size.width * cell.width, self.page_rows * cell.height), terminal_capabilities().background)
+                path = prepare_sixel(
+                    path,
+                    (self.content_size.width * cell.width, self.page_rows * cell.height),
+                    terminal_capabilities().background,
+                )
             if index not in self.images:
                 image = Image(path if path.is_file() else None, classes="book-page")
                 image.styles.height = self.page_rows
@@ -208,19 +226,50 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
         work: WorkType[None] = partial(self.show_row, self.target_row, self.view_version, False)
         self.run_worker(work, group="viewport", exclusive=True)
 
-    def frame(self, row: int, remember: bool, *, rolled_back: bool = False, processed: asyncio.Event | None = None) -> None:
+    def frame(
+        self,
+        row: int,
+        remember: bool,
+        *,
+        rolled_back: bool = False,
+        processed: asyncio.Event | None = None,
+    ) -> None:
         """提交 row 已完成的画面；remember 标记用户滚动，processed 用于等待首帧位置落盘。"""
-        visible = self.visible_pages(row, self.page_rows, self.session.page_count) if self.session else range(0)
-        available = all(index in self.images and self.images[index].image is not None for index in visible)
+        visible = (
+            self.visible_pages(row, self.page_rows, self.session.page_count)
+            if self.session
+            else range(0)
+        )
+        available = all(
+            index in self.images and self.images[index].image is not None for index in visible
+        )
         if available:
             self.displayed_row = row
-        self.post_message(self.FrameChanged(self.generation, self.view_version, row // self.page_rows, row,
-                                            self.lines_at(row) if available else [], remember, rolled_back, processed,
-                                            self.readable_images_at(row) if available else []))
+        self.post_message(
+            self.FrameChanged(
+                self.generation,
+                self.view_version,
+                row // self.page_rows,
+                row,
+                self.lines_at(row) if available else [],
+                remember,
+                rolled_back,
+                processed,
+                self.readable_images_at(row) if available else [],
+            )
+        )
 
-    async def install(self, session: RenderSession, page_rows: int, cell_height: int,
-                      generation: int, row: int, paths: dict[int, Path], *,
-                      start_neighbors: bool = True) -> range:
+    async def install(
+        self,
+        session: RenderSession,
+        page_rows: int,
+        cell_height: int,
+        generation: int,
+        row: int,
+        paths: dict[int, Path],
+        *,
+        start_neighbors: bool = True,
+    ) -> range:
         """安装已验证的 session/paths；page_rows/cell_height 决定比例，generation/row 指定布局与恢复点，start_neighbors 控制是否立即后台补齐邻页。"""
         self.release_images()
         self.session, self.page_rows, self.cell_height = session, page_rows, cell_height
@@ -228,6 +277,7 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
         self.query_one("#page-canvas", Vertical).styles.height = session.page_count * page_rows
         resident = await self.mount_window(row, paths)
         refreshed, processed = asyncio.Event(), asyncio.Event()
+
         def restore() -> None:
             """布局刷新后定位；只检查实际画布代次，不让更新中的排版抢先改写旧图位置。"""
             if self.generation == generation:
@@ -237,6 +287,7 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
             else:
                 processed.set()
             refreshed.set()
+
         self.call_after_refresh(restore)
         await refreshed.wait()
         # 首帧的位置及阅读事件处理完毕，才对外宣告排版完成。
@@ -244,11 +295,15 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
         if generation == self.requested_generation:
             session.keep_pages(set(resident))
             if start_neighbors:
-                work: WorkType[None] = partial(self.warm_neighbors, session, resident, generation, self.view_version)
+                work: WorkType[None] = partial(
+                    self.warm_neighbors, session, resident, generation, self.view_version
+                )
                 self.run_worker(work, group="viewport", exclusive=True)
         return resident
 
-    async def warm_neighbors(self, session: RenderSession, resident: range, generation: int, version: int) -> None:
+    async def warm_neighbors(
+        self, session: RenderSession, resident: range, generation: int, version: int
+    ) -> None:
         """后台补齐 resident 邻页；generation/version 隔离过期失败，不阻塞可见书页。"""
         self.viewport_busy = True
         try:
@@ -261,7 +316,9 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
             if version == self.view_version:
                 self.viewport_busy = False
 
-    async def prefetch(self, session: RenderSession, resident: range, generation: int, version: int) -> None:
+    async def prefetch(
+        self, session: RenderSession, resident: range, generation: int, version: int
+    ) -> None:
         """只为 resident 补齐邻页；generation/version 过期后不触碰新图或删除新缓存。"""
         for index in resident:
             if generation != self.requested_generation or version != self.view_version:
@@ -284,7 +341,9 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
                 if self.user_scrolling:
                     self.user_scroll_pending = True
                     self.view_version += 1
-                    work: WorkType[None] = partial(self.show_row, self.target_row, self.view_version)
+                    work: WorkType[None] = partial(
+                        self.show_row, self.target_row, self.view_version
+                    )
                     self.run_worker(work, group="viewport", exclusive=True)
                 else:
                     # 布局钳制等程序滚动仅刷新可见统计，不伪造用户阅读时间。
@@ -303,11 +362,13 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
             if version != self.view_version or generation != self.requested_generation:
                 return
             refreshed = asyncio.Event()
+
             def publish() -> None:
                 """布局刷新后再次核对任务，晚到的滚动消息不能保存错误位置。"""
                 if version == self.view_version and generation == self.requested_generation:
                     self.frame(self.scroll_offset.y, remember)
                 refreshed.set()
+
             self.call_after_refresh(publish)
             await refreshed.wait()
             await self.prefetch(session, resident, generation, version)
@@ -318,8 +379,11 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
                 self.user_scroll_pending = False
                 self.scroll_to(y=self.displayed_row, animate=False, immediate=True, force=True)
                 self.target_row = self.scroll_offset.y
-                warning("render.page.rollback", page=self.displayed_row // self.page_rows if self.page_rows else 0,
-                        row=self.displayed_row)
+                warning(
+                    "render.page.rollback",
+                    page=self.displayed_row // self.page_rows if self.page_rows else 0,
+                    row=self.displayed_row,
+                )
                 self.frame(self.target_row, False, rolled_back=True)
         finally:
             if version == self.view_version:
@@ -339,8 +403,12 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
         """判断 cell 的原生矩形是否位于已显示的图像与当前视口中。"""
         top = cell.page * self.page_rows + cell.top / self.cell_height
         bottom = top + cell.height / self.cell_height
-        return (cell.page in self.images and self.images[cell.page].image is not None
-                and bottom > self.scroll_offset.y and top < self.scroll_offset.y + self.content_size.height)
+        return (
+            cell.page in self.images
+            and self.images[cell.page].image is not None
+            and bottom > self.scroll_offset.y
+            and top < self.scroll_offset.y + self.content_size.height
+        )
 
     def paint_cursor(self, cell: CharacterBox | None, foreground: str) -> bool:
         """仅为当前可见 cell 生成像素覆盖层；foreground 取终端配色。"""

@@ -2,21 +2,18 @@
 
 import asyncio
 import io
-import zipfile
 import tarfile
+import zipfile
 from pathlib import Path
 
 import httpx
-from PIL import Image
 import pytest
+from PIL import Image
 
-from weread_tui.weread.client import create_web_client
 from weread_tui.account.credentials import Credentials
-from weread_tui.core.models import Book
-from weread_tui.core.models import Chapter
-from weread_tui.core.models import ChapterDocument
-from weread_tui.weread.resources import load_images
-from weread_tui.weread.resources import verify_image
+from weread_tui.core.models import Book, Chapter, ChapterDocument
+from weread_tui.weread.client import create_web_client
+from weread_tui.weread.resources import load_images, verify_image
 
 
 async def test_zip_images_are_cached_by_account_without_extracting_paths(tmp_path: Path) -> None:
@@ -32,19 +29,37 @@ async def test_zip_images_are_cached_by_account_without_extracting_paths(tmp_pat
         """为 request 提供章节级资源地址及 ZIP 二进制。"""
         nonlocal downloads
         if request.url.path == "/web/book/chapterInfos":
-            return httpx.Response(200, json=[{"bookId": "1", "updated": [
-                {"chapterUid": 2, "tar": "https://res.weread.qq.com/chapter-assets"},
-            ]}])
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "bookId": "1",
+                        "updated": [
+                            {"chapterUid": 2, "tar": "https://res.weread.qq.com/chapter-assets"},
+                        ],
+                    }
+                ],
+            )
         assert request.url.host == "res.weread.qq.com"
         assert "x-skey" not in request.headers
         downloads += 1
         return httpx.Response(200, content=archive.getvalue())
 
-    document = ChapterDocument(Book("reader", "1", "书"), Chapter("2", "章"),
-                               '<p>正文</p><img src="Images/picture-key">', "epub")
-    async with create_web_client(Credentials(vid="reader", skey="secret"), httpx.MockTransport(respond)) as client:
-        resources = await load_images(client, document, tmp_path, transport=httpx.MockTransport(respond))
-        cached = await load_images(client, document, tmp_path, transport=httpx.MockTransport(respond))
+    document = ChapterDocument(
+        Book("reader", "1", "书"),
+        Chapter("2", "章"),
+        '<p>正文</p><img src="Images/picture-key">',
+        "epub",
+    )
+    async with create_web_client(
+        Credentials(vid="reader", skey="secret"), httpx.MockTransport(respond)
+    ) as client:
+        resources = await load_images(
+            client, document, tmp_path, transport=httpx.MockTransport(respond)
+        )
+        cached = await load_images(
+            client, document, tmp_path, transport=httpx.MockTransport(respond)
+        )
     assert not resources.missing
     assert resources.paths["Images/picture-key"].is_relative_to(tmp_path)
     assert cached.paths == resources.paths
@@ -52,15 +67,22 @@ async def test_zip_images_are_cached_by_account_without_extracting_paths(tmp_pat
     assert not (tmp_path.parent / "picture-key").exists()
 
 
-async def test_missing_images_do_not_trigger_local_or_arbitrary_network_access(tmp_path: Path) -> None:
+async def test_missing_images_do_not_trigger_local_or_arbitrary_network_access(
+    tmp_path: Path,
+) -> None:
     """tmp_path 是隔离缓存；正文不能指定任意主机或本地文件读取。"""
+
     def respond(request: httpx.Request) -> httpx.Response:
         """只允许 request 查询官方资源目录，其余访问使测试失败。"""
         assert request.url.path == "/web/book/chapterInfos"
         return httpx.Response(200, json=[{"bookId": "1", "updated": []}])
 
-    document = ChapterDocument(Book("reader", "1", "书"), Chapter("2", "章"),
-        '<img src="file:///etc/passwd"><img src="https://example.invalid/private">', "epub")
+    document = ChapterDocument(
+        Book("reader", "1", "书"),
+        Chapter("2", "章"),
+        '<img src="file:///etc/passwd"><img src="https://example.invalid/private">',
+        "epub",
+    )
     transport = httpx.MockTransport(respond)
     async with create_web_client(Credentials(vid="reader", skey="secret"), transport) as client:
         resources = await load_images(client, document, tmp_path, transport)
@@ -82,16 +104,28 @@ async def test_tar_picture_cache_is_not_shared_between_accounts(tmp_path: Path) 
     def respond(request: httpx.Request) -> httpx.Response:
         """按 request 返回相同图包，缓存仍须保持账号隔离。"""
         if request.url.path == "/web/book/chapterInfos":
-            return httpx.Response(200, json=[{"bookId": "1", "updated": [
-                {"chapterUid": 2, "tar": "https://res.weread.qq.com/assets"},
-            ]}])
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "bookId": "1",
+                        "updated": [
+                            {"chapterUid": 2, "tar": "https://res.weread.qq.com/assets"},
+                        ],
+                    }
+                ],
+            )
         return httpx.Response(200, content=archive.getvalue())
 
     paths = []
     transport = httpx.MockTransport(respond)
     for account_id in ("first", "second"):
-        document = ChapterDocument(Book(account_id, "1", "书"), Chapter("2", "章"), '<img src="picture-key">', "epub")
-        async with create_web_client(Credentials(vid=account_id, skey="secret"), transport) as client:
+        document = ChapterDocument(
+            Book(account_id, "1", "书"), Chapter("2", "章"), '<img src="picture-key">', "epub"
+        )
+        async with create_web_client(
+            Credentials(vid=account_id, skey="secret"), transport
+        ) as client:
             resources = await load_images(client, document, tmp_path, transport)
         paths.append(resources.paths["picture-key"])
     assert paths[0] != paths[1]
@@ -105,11 +139,16 @@ def test_truncated_jpeg_cannot_enter_image_cache() -> None:
         verify_image(picture.getvalue()[:-100])
 
 
-@pytest.mark.parametrize("target", [
-    "https://res.weread.qq.com/current-name.png",
-    "https://wrco-40036.sh.gfp.tencent-cloud.com/current-name.png",
-])
-async def test_image_url_redirect_is_followed_without_auth_headers(tmp_path: Path, target: str) -> None:
+@pytest.mark.parametrize(
+    "target",
+    [
+        "https://res.weread.qq.com/current-name.png",
+        "https://wrco-40036.sh.gfp.tencent-cloud.com/current-name.png",
+    ],
+)
+async def test_image_url_redirect_is_followed_without_auth_headers(
+    tmp_path: Path, target: str
+) -> None:
     """tmp_path 隔离缓存，target 覆盖同源及实际观察到的腾讯云重定向。"""
     picture = io.BytesIO()
     Image.new("RGB", (8, 8), "green").save(picture, format="PNG")
@@ -131,7 +170,9 @@ async def test_image_url_redirect_is_followed_without_auth_headers(tmp_path: Pat
         return httpx.Response(200, content=picture.getvalue())
 
     transport = httpx.MockTransport(respond)
-    document = ChapterDocument(Book("reader", "1", "书"), Chapter("2", "章"), f'<img src="{reference}">', "epub")
+    document = ChapterDocument(
+        Book("reader", "1", "书"), Chapter("2", "章"), f'<img src="{reference}">', "epub"
+    )
     async with create_web_client(Credentials(vid="reader", skey="secret"), transport) as client:
         resources = await load_images(client, document, tmp_path, transport)
     assert not resources.missing
@@ -141,6 +182,7 @@ async def test_image_url_redirect_is_followed_without_auth_headers(tmp_path: Pat
 
 async def test_image_redirect_cannot_request_an_unapproved_host(tmp_path: Path) -> None:
     """tmp_path 为隔离缓存；重定向不能扩大正文的资源访问范围。"""
+
     def respond(request: httpx.Request) -> httpx.Response:
         """原图 request 跳到非允许域，目标请求不应真正发生。"""
         assert request.url.host != "example.invalid"
@@ -149,30 +191,44 @@ async def test_image_redirect_cannot_request_an_unapproved_host(tmp_path: Path) 
         return httpx.Response(302, headers={"Location": "https://example.invalid/private.png"})
 
     transport = httpx.MockTransport(respond)
-    document = ChapterDocument(Book("reader", "1", "书"), Chapter("2", "章"),
-                               '<img src="https://res.weread.qq.com/redirect.png">', "epub")
+    document = ChapterDocument(
+        Book("reader", "1", "书"),
+        Chapter("2", "章"),
+        '<img src="https://res.weread.qq.com/redirect.png">',
+        "epub",
+    )
     async with create_web_client(Credentials(vid="reader", skey="secret"), transport) as client:
         resources = await load_images(client, document, tmp_path, transport)
     assert resources.missing
     assert "允许" in resources.warning
 
 
-@pytest.mark.parametrize('code', [-2012, -2010, 401])
+@pytest.mark.parametrize("code", [-2012, -2010, 401])
 async def test_session_expiry_is_not_reported_as_missing_images(tmp_path: Path, code: int) -> None:
     """code 为真实业务错误，失效必须传递到登录恢复边界。"""
     from weread_tui.weread.web_reader import WebSessionExpired
-    transport = httpx.MockTransport(lambda request: httpx.Response(401 if code == 401 else 200, json={'errCode': code}))
-    document = ChapterDocument(Book('reader', '1', ''), Chapter('2', ''), '<img src="https://res.weread.qq.com/a.png">', 'epub')
-    async with create_web_client(Credentials(vid='reader', skey='test'), transport) as client:
+
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(401 if code == 401 else 200, json={"errCode": code})
+    )
+    document = ChapterDocument(
+        Book("reader", "1", ""),
+        Chapter("2", ""),
+        '<img src="https://res.weread.qq.com/a.png">',
+        "epub",
+    )
+    async with create_web_client(Credentials(vid="reader", skey="test"), transport) as client:
         with pytest.raises(WebSessionExpired):
             await load_images(client, document, tmp_path, transport)
 
 
 async def test_image_loading_logs_levels_and_redacts_sensitive_urls(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """验证 tar 失败、单图拒绝/HTTP/解码失败及缓存命中均按级记录且不泄露完整 URL 或文件名。"""
     import json
+
     from weread_tui.core import diagnostics
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -181,9 +237,20 @@ async def test_image_loading_logs_levels_and_redacts_sensitive_urls(
     def respond(request: httpx.Request) -> httpx.Response:
         """提供损坏资源包与单图 HTTP 403/坏图响应，用于检查分级日志与脱敏。"""
         if request.url.path == "/web/book/chapterInfos":
-            return httpx.Response(200, json=[{"bookId": "b1", "updated": [
-                {"chapterUid": 2, "tar": "https://res.weread.qq.com/secret-archive-name.tar"},
-            ]}])
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "bookId": "b1",
+                        "updated": [
+                            {
+                                "chapterUid": 2,
+                                "tar": "https://res.weread.qq.com/secret-archive-name.tar",
+                            },
+                        ],
+                    }
+                ],
+            )
         if request.url.path.endswith(".tar"):
             return httpx.Response(200, content=b"not-a-valid-tar")
         if request.url.path.endswith("forbidden-secret.png"):
@@ -199,27 +266,54 @@ async def test_image_loading_logs_levels_and_redacts_sensitive_urls(
         '<img src="https://res.weread.qq.com/private/broken-secret.jpg">',
         "epub",
     )
-    async with create_web_client(Credentials(vid="reader", skey="cookie-secret"), transport) as client:
+    async with create_web_client(
+        Credentials(vid="reader", skey="cookie-secret"), transport
+    ) as client:
         resources = await load_images(client, document, tmp_path / "cache", transport)
     assert len(resources.missing) == 3
 
     content = (tmp_path / ".local/state/weread-tui/weread.log").read_text()
-    for sensitive in ("secret-archive-name", "secret-note", "forbidden-secret", "broken-secret", "机密书名", "机密章节", "cookie-secret"):
+    for sensitive in (
+        "secret-archive-name",
+        "secret-note",
+        "forbidden-secret",
+        "broken-secret",
+        "机密书名",
+        "机密章节",
+        "cookie-secret",
+    ):
         assert sensitive not in content
-    entries = [(line.split(" ", 3)[2], json.loads(line.split(" ", 3)[3])) for line in content.splitlines() if line.strip()]
+    entries = [
+        (line.split(" ", 3)[2], json.loads(line.split(" ", 3)[3]))
+        for line in content.splitlines()
+        if line.strip()
+    ]
     level_stages = {(level, record["stage"]) for level, record in entries}
-    assert {("DEBUG", "render.images.cache"), ("WARNING", "render.images.tar"), ("WARNING", "render.images.item")} <= level_stages
-    item_records = [record for level, record in entries if level == "WARNING" and record["stage"] == "render.images.item"]
+    assert {
+        ("DEBUG", "render.images.cache"),
+        ("WARNING", "render.images.tar"),
+        ("WARNING", "render.images.item"),
+    } <= level_stages
+    item_records = [
+        record
+        for level, record in entries
+        if level == "WARNING" and record["stage"] == "render.images.item"
+    ]
     assert len(item_records) == 3
     assert {record["reason"] for record in item_records} >= {"disallowed_host", "http", "decode"}
-    assert any(record.get("status_code") == 403 and record.get("suffix") == ".png" for record in item_records)
+    assert any(
+        record.get("status_code") == 403 and record.get("suffix") == ".png"
+        for record in item_records
+    )
 
 
 async def test_image_fetch_failure_and_provider_fallbacks_are_logged(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """验证 chapterInfos 故障、get_images 不可用降级、离线缓存回退及账号验证告警按级记录。"""
     import json
+
     from weread_tui.account.account import AccountService
     from weread_tui.account.credentials import CredentialStore
     from weread_tui.core import diagnostics
@@ -229,10 +323,18 @@ async def test_image_fetch_failure_and_provider_fallbacks_are_logged(
     assert diagnostics.configure(level="info")
 
     # 1. chapterInfos 返回 500 -> ERROR render.images.fetch
-    fail_transport = httpx.MockTransport(lambda request: httpx.Response(500, text="secret-server-error"))
-    document = ChapterDocument(Book("reader", "b1", "书"), Chapter("2", "章"),
-                               '<img src="https://res.weread.qq.com/x.png">', "epub")
-    async with create_web_client(Credentials(vid="reader", skey="skey-secret"), fail_transport) as client:
+    fail_transport = httpx.MockTransport(
+        lambda request: httpx.Response(500, text="secret-server-error")
+    )
+    document = ChapterDocument(
+        Book("reader", "b1", "书"),
+        Chapter("2", "章"),
+        '<img src="https://res.weread.qq.com/x.png">',
+        "epub",
+    )
+    async with create_web_client(
+        Credentials(vid="reader", skey="skey-secret"), fail_transport
+    ) as client:
         await load_images(client, document, tmp_path / "img1", fail_transport)
 
     # 2. provider.get_images 遇 ChapterUnavailable -> ERROR render.images.unavailable
@@ -268,14 +370,22 @@ async def test_image_fetch_failure_and_provider_fallbacks_are_logged(
     # 4. AccountService 恢复与网络验证失败 -> INFO account.restore & WARNING account.validate
     store = CredentialStore()
     store.save(Credentials(vid="reader", skey="skey-secret", api_key="key-secret"))
-    account = AccountService(store, httpx.MockTransport(lambda request: (_ for _ in ()).throw(httpx.ConnectError("offline", request=request))))
+    account = AccountService(
+        store,
+        httpx.MockTransport(
+            lambda request: (_ for _ in ()).throw(httpx.ConnectError("offline", request=request))
+        ),
+    )
     await account.restore()
 
     content = (tmp_path / ".local/state/weread-tui/weread.log").read_text()
     for sensitive in ("secret-server-error", "skey-secret", "key-secret", "示例书"):
         assert sensitive not in content
-    level_stages = {(line.split(" ", 3)[2], json.loads(line.split(" ", 3)[3])["stage"])
-                    for line in content.splitlines() if line.strip()}
+    level_stages = {
+        (line.split(" ", 3)[2], json.loads(line.split(" ", 3)[3])["stage"])
+        for line in content.splitlines()
+        if line.strip()
+    }
     assert {
         ("ERROR", "render.images.fetch"),
         ("ERROR", "render.images.unavailable"),
@@ -285,8 +395,11 @@ async def test_image_fetch_failure_and_provider_fallbacks_are_logged(
     } <= level_stages
 
 
-async def test_footnote_only_chapter_skips_network_and_reports_no_missing_images(tmp_path: Path) -> None:
+async def test_footnote_only_chapter_skips_network_and_reports_no_missing_images(
+    tmp_path: Path,
+) -> None:
     """tmp_path 隔离缓存；仅含 qqreader-footnote 的章节不发起网络请求且不产生缺图警告。"""
+
     def deny_network(request: httpx.Request) -> httpx.Response:
         """request 到达网络边界即直接失败。"""
         raise AssertionError("footnote marker should not trigger network request")
@@ -304,7 +417,9 @@ async def test_footnote_only_chapter_skips_network_and_reports_no_missing_images
     assert resources.warning == ""
 
 
-async def test_mixed_chapter_downloads_only_real_images_and_ignores_footnotes(tmp_path: Path) -> None:
+async def test_mixed_chapter_downloads_only_real_images_and_ignores_footnotes(
+    tmp_path: Path,
+) -> None:
     """tmp_path 隔离缓存；同时含真实插图与脚注标记时只下载真实插图且无缺图告警。"""
     picture = io.BytesIO()
     Image.new("RGB", (8, 8), "green").save(picture, format="PNG")
@@ -335,6 +450,7 @@ async def test_mixed_chapter_downloads_only_real_images_and_ignores_footnotes(tm
 
 async def test_load_images_reuses_book_tar_cache_across_chapters(tmp_path: Path) -> None:
     """tmp_path 隔离缓存；同书多章缺图复用 tar_cache，只请求一次 chapterInfos。"""
+
     def make_archive(member_name: str, color: str) -> bytes:
         """构造含单张 PNG 成员 member_name 与颜色 color 的 ZIP 归档。"""
         picture = io.BytesIO()
@@ -353,10 +469,18 @@ async def test_load_images_reuses_book_tar_cache_across_chapters(tmp_path: Path)
         nonlocal chapter_infos_calls
         if request.url.path == "/web/book/chapterInfos":
             chapter_infos_calls += 1
-            return httpx.Response(200, json=[{"bookId": "b1", "updated": [
-                {"chapterUid": 2, "tar": "https://res.weread.qq.com/ch2.zip"},
-                {"chapterUid": 3, "tar": "https://res.weread.qq.com/ch3.zip"},
-            ]}])
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "bookId": "b1",
+                        "updated": [
+                            {"chapterUid": 2, "tar": "https://res.weread.qq.com/ch2.zip"},
+                            {"chapterUid": 3, "tar": "https://res.weread.qq.com/ch3.zip"},
+                        ],
+                    }
+                ],
+            )
         if request.url.path == "/ch2.zip":
             assert "wr_skey=secret" in request.headers.get("cookie", "")
             assert "x-skey" not in request.headers
@@ -374,17 +498,25 @@ async def test_load_images_reuses_book_tar_cache_across_chapters(tmp_path: Path)
 
     async with (
         create_web_client(Credentials(vid="reader", skey="secret"), transport) as client,
-        httpx.AsyncClient(transport=transport, timeout=20, headers={"User-Agent": client.headers["User-Agent"]}) as downloader,
+        httpx.AsyncClient(
+            transport=transport, timeout=20, headers={"User-Agent": client.headers["User-Agent"]}
+        ) as downloader,
     ):
-        res2 = await load_images(client, doc2, tmp_path, transport, tar_cache=tar_cache, downloader=downloader)
-        res3 = await load_images(client, doc3, tmp_path, transport, tar_cache=tar_cache, downloader=downloader)
+        res2 = await load_images(
+            client, doc2, tmp_path, transport, tar_cache=tar_cache, downloader=downloader
+        )
+        res3 = await load_images(
+            client, doc3, tmp_path, transport, tar_cache=tar_cache, downloader=downloader
+        )
 
     assert chapter_infos_calls == 1
     assert not res2.missing and "Images/ch2.png" in res2.paths
     assert not res3.missing and "Images/ch3.png" in res3.paths
 
 
-async def test_load_images_downloads_with_bounded_concurrency_and_isolates_external_hosts(tmp_path: Path) -> None:
+async def test_load_images_downloads_with_bounded_concurrency_and_isolates_external_hosts(
+    tmp_path: Path,
+) -> None:
     """tmp_path 隔离缓存；多张缺失独立图片按有界并发下载校验，单图失败隔离且外链不泄露 Cookie/认证头。"""
     picture = io.BytesIO()
     Image.new("RGB", (8, 8), "green").save(picture, format="PNG")
@@ -430,7 +562,9 @@ async def test_load_images_downloads_with_bounded_concurrency_and_isolates_exter
 
     async with (
         create_web_client(Credentials(vid="reader", skey="secret"), transport) as client,
-        httpx.AsyncClient(transport=transport, timeout=20, headers={"User-Agent": client.headers["User-Agent"]}) as downloader,
+        httpx.AsyncClient(
+            transport=transport, timeout=20, headers={"User-Agent": client.headers["User-Agent"]}
+        ) as downloader,
     ):
         resources = await load_images(client, document, tmp_path, transport, downloader=downloader)
 

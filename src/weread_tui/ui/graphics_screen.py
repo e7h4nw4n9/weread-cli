@@ -1,61 +1,53 @@
 """以整页图像显示 XHTML/CSS 排版结果。"""
 
-from time import monotonic
-from weread_tui.core.diagnostics import debug, failure, info, warning
-from weread_tui.weread.web_reader import WebSessionExpired
-from weread_tui.ui.session_recovery import ReadingReady
 import asyncio
-from collections.abc import Callable
-from typing import Literal
-
-from weread_tui.core.annotations import Annotation, assign_hint_labels
-from weread_tui.reading.navigation import ChapterTarget, JumpOrigin
-from functools import partial
 import sqlite3
+from collections.abc import Callable
+from functools import partial
+from time import monotonic
+from typing import ClassVar, Literal
 
 from textual import events
 from textual.app import ComposeResult
 from textual.await_complete import AwaitComplete
+from textual.binding import BindingType
 from textual.containers import Container
-from weread_tui.ui.loading import LoadingState
-from weread_tui.ui.task_messages import report
-from weread_tui.ui.task_messages import MessageHost, TaskNotice
 from textual.screen import Screen
 from textual.widgets import Static
 from textual.worker import WorkType
 from textual_image.widget import AutoImage, Image, SixelImage
 
-from weread_tui.weread.chapter_protocol import ContentError
+from weread_tui.core.annotations import Annotation, assign_hint_labels
+from weread_tui.core.diagnostics import debug, failure, info, warning
+from weread_tui.core.models import Chapter, ChapterDocument
+from weread_tui.core.positions import ContentAnchor, PositionError, VisibleLine
+from weread_tui.reading.navigation import ChapterTarget, JumpOrigin
 from weread_tui.reading.reading_clock import ReadingClock
-from weread_tui.rendering.graphics_render import RenderError
-from weread_tui.rendering.graphics_render import RenderSession
-from weread_tui.rendering.graphics_render import RenderWorkerProcess
-from weread_tui.rendering.session_render_cache import SessionRenderWorkspace
-from weread_tui.core.positions import ContentAnchor
-from weread_tui.core.positions import PositionError
-from weread_tui.core.positions import VisibleLine
-from weread_tui.ui.continuous_pages import ContinuousPages
+from weread_tui.reading.reading_resume import ResumePoint
 from weread_tui.reading.source_positions import prepare_document
-from weread_tui.weread.resources import ImageResources
-from weread_tui.core.models import Chapter
-from weread_tui.core.models import ChapterDocument
-from weread_tui.ui.annotation_modal import AnnotationModal
-from weread_tui.ui.catalogue import CatalogueScreen
-from weread_tui.ui.help_screen import HelpScreen
-from weread_tui.ui.navigation import GRAPHICS_BINDINGS
-from weread_tui.weread.provider import ProviderError
-from weread_tui.weread.provider import WereadProvider
+from weread_tui.rendering.graphics_render import RenderError, RenderSession, RenderWorkerProcess
+from weread_tui.rendering.session_render_cache import SessionRenderWorkspace
 from weread_tui.storage.progress import ProgressStore
 from weread_tui.sync.position_sync import PositionSync
-from weread_tui.reading.reading_resume import ResumePoint
-from weread_tui.terminal.terminal import TerminalCapabilities
-from weread_tui.terminal.terminal import refresh_terminal_capabilities
+from weread_tui.terminal.terminal import TerminalCapabilities, refresh_terminal_capabilities
+from weread_tui.ui.annotation_modal import AnnotationModal
+from weread_tui.ui.catalogue import CatalogueScreen
+from weread_tui.ui.continuous_pages import ContinuousPages
+from weread_tui.ui.help_screen import HelpScreen
+from weread_tui.ui.loading import LoadingState
+from weread_tui.ui.navigation import GRAPHICS_BINDINGS
+from weread_tui.ui.session_recovery import ReadingReady
+from weread_tui.ui.task_messages import MessageHost, report
+from weread_tui.weread.chapter_protocol import ContentError
+from weread_tui.weread.provider import ProviderError, WereadProvider
+from weread_tui.weread.resources import ImageResources
+from weread_tui.weread.web_reader import WebSessionExpired
 
 
 class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
     """分页与栅格化在子进程执行，界面只读取已完成的页面图片。"""
 
-    BINDINGS = [*GRAPHICS_BINDINGS]
+    BINDINGS: ClassVar[list[BindingType]] = [*GRAPHICS_BINDINGS]
     DEFAULT_CSS = """
     GraphicsScreen #graphics-status { height: auto; padding: 0 1; }
     GraphicsScreen #graphics-error { height: auto; }
@@ -77,16 +69,31 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
     }
     """
 
-    def __init__(self, provider: WereadProvider, document: ChapterDocument, capabilities: TerminalCapabilities,
-                 progress: ProgressStore | None = None, resume: ResumePoint | None = None, *, from_start: bool = False,
-                 chapters: list[Chapter] | None = None, sync: PositionSync | None = None, record_start: bool = False,
-                 reading_changed: Callable[[], None] | None = None, reading_clock: ReadingClock | None = None,
-                 reading_time_status: Callable[[], str] | None = None, retry_sync: Callable[[], None] | None = None,
-                 landing: Literal["start", "end"] = "start", session_expired: Callable[[], None] | None = None,
-                 catalogue_closed: Callable[[], None] | None = None, load_notice: tuple[str, int] | None = None,
-                 prefer_cache: bool = True, reading_ready: Callable[[], None] | None = None,
-                 worker: RenderWorkerProcess | None = None,
-                 workspace: SessionRenderWorkspace | None = None) -> None:
+    def __init__(
+        self,
+        provider: WereadProvider,
+        document: ChapterDocument,
+        capabilities: TerminalCapabilities,
+        progress: ProgressStore | None = None,
+        resume: ResumePoint | None = None,
+        *,
+        from_start: bool = False,
+        chapters: list[Chapter] | None = None,
+        sync: PositionSync | None = None,
+        record_start: bool = False,
+        reading_changed: Callable[[], None] | None = None,
+        reading_clock: ReadingClock | None = None,
+        reading_time_status: Callable[[], str] | None = None,
+        retry_sync: Callable[[], None] | None = None,
+        landing: Literal["start", "end"] = "start",
+        session_expired: Callable[[], None] | None = None,
+        catalogue_closed: Callable[[], None] | None = None,
+        load_notice: tuple[str, int] | None = None,
+        prefer_cache: bool = True,
+        reading_ready: Callable[[], None] | None = None,
+        worker: RenderWorkerProcess | None = None,
+        workspace: SessionRenderWorkspace | None = None,
+    ) -> None:
         """provider/document 提供正文，capabilities 描述终端，progress/resume 控制保存及续读，from_start 忽略旧进度，landing 指定无锚点时的首尾落点，chapters 提供目录导航；sync/record_start 控制实际阅读入队，reading_clock/reading_time_status 提供本地计时及状态，prefer_cache 控制原书样式是否优先读取本地缓存，reading_ready 在首帧安装完成后触发一次回调，worker/workspace 可注入跨章复用的长驻子进程与会话渲染工作区，阅读及会话回调交由阅读控制器处理，catalogue_closed 通知目录取消。"""
         super().__init__()
         self.landing = landing
@@ -149,18 +156,27 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         if sync is not None:
             sync.attach(document)
         self.resume_position = resume
-        self.saved_progress = progress.load(document.book.account_id, document.book.book_id, document.chapter.uid) if progress and not from_start else None
+        self.saved_progress = (
+            progress.load(document.book.account_id, document.book.book_id, document.chapter.uid)
+            if progress and not from_start
+            else None
+        )
         self.position_notice = resume.notice if resume else ""
-        if resume is not None and resume.source == "cloud":
-            self.reading_anchor = resume.anchor
-        elif resume is not None and self.saved_progress is None:
+        if (resume is not None and resume.source == "cloud") or (
+            resume is not None and self.saved_progress is None
+        ):
             self.reading_anchor = resume.anchor
         elif self.saved_progress is not None:
             anchor = resume.anchor if resume else self.saved_progress.anchor
             try:
                 self.prepared.source_offset(anchor)
             except PositionError as error:
-                failure("render.locate", error, book_id=document.book.book_id, chapter_uid=document.chapter.uid)
+                failure(
+                    "render.locate",
+                    error,
+                    book_id=document.book.book_id,
+                    chapter_uid=document.chapter.uid,
+                )
                 self.position_notice += f"无法准确恢复本地位置：{error}旧记录已保留。"
             else:
                 self.reading_anchor = anchor
@@ -189,7 +205,9 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             yield self.pages
             yield LoadingState("正在加载书页…", id="graphics-loading")
         debug_bar = Static("", id="debug-status", markup=False)
-        debug_bar.display = bool(getattr(self.app, "debug_mode", False)) and self.reading_time_status is not None
+        debug_bar.display = (
+            bool(getattr(self.app, "debug_mode", False)) and self.reading_time_status is not None
+        )
         yield debug_bar
 
     def on_mount(self) -> None:
@@ -211,15 +229,18 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
 
     def is_idle_for_prerender(self) -> bool:
         """判断当前图形书页是否处于稳定可读且无渲染/翻页占用的空闲态，允许低优先级预渲染下一章。"""
-        if not self._can_render() or self.rendering or self._pipeline_busy or not self.has_displayed_content:
+        if (
+            not self._can_render()
+            or self.rendering
+            or self._pipeline_busy
+            or not self.has_displayed_content
+        ):
             return False
         if not self.session.has_pdf or self.pages.viewport_busy or self.pages.user_scroll_pending:
             return False
         if self.pages.displayed_row != self.pages.target_row or self.app.screen is not self:
             return False
-        if self.render_workspace is not None and self.render_workspace.foreground_busy:
-            return False
-        return True
+        return not (self.render_workspace is not None and self.render_workspace.foreground_busy)
 
     def prerender_viewport(self) -> tuple[int, int, float, float, str] | None:
         """当前书页空闲且像素视口有效时，返回下一章预渲染所需的 (宽, 高, 字号, 行距, 前景色)。"""
@@ -297,18 +318,24 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         label = "正在重新排版…" if self.has_displayed_content else "正在加载书页…"
         for loading in self.query("#graphics-loading").results(LoadingState):
             loading.show(label)
-        work: WorkType[None] = partial(self.render_chapter, self.reading_anchor, self.render_version)
+        work: WorkType[None] = partial(
+            self.render_chapter, self.reading_anchor, self.render_version
+        )
         self.run_worker(work, group="graphics", exclusive=True)
 
     async def _prepare_chapter_assets(self, version: int) -> bool:
         """并发准备当前章的正文插图与原书样式，保持单边失败降级语义；过期或关闭时返回 False。"""
         images_task: asyncio.Task[ImageResources] | None = (
             asyncio.create_task(self.provider.get_images(self.document))
-            if self.resources is None else None
+            if self.resources is None
+            else None
         )
         stylesheet_task: asyncio.Task[str] | None = (
-            asyncio.create_task(self.provider.get_stylesheet(self.document, prefer_cache=self.prefer_cache))
-            if self.stylesheet is None else None
+            asyncio.create_task(
+                self.provider.get_stylesheet(self.document, prefer_cache=self.prefer_cache)
+            )
+            if self.stylesheet is None
+            else None
         )
         tasks: list[asyncio.Task[object]] = [
             task for task in (images_task, stylesheet_task) if task is not None
@@ -341,10 +368,20 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 raise image_error
             self.resources = images_task.result()
             if self.resources.missing:
-                warning("render.images", book_id=self.document.book.book_id, chapter_uid=self.document.chapter.uid,
-                        missing_count=len(self.resources.missing),
-                        total_count=len(self.resources.paths) + len(self.resources.missing))
-                report(self, "render", version, f"{len(self.resources.missing)} 张图片不可用，继续排版…", level="warning")
+                warning(
+                    "render.images",
+                    book_id=self.document.book.book_id,
+                    chapter_uid=self.document.chapter.uid,
+                    missing_count=len(self.resources.missing),
+                    total_count=len(self.resources.paths) + len(self.resources.missing),
+                )
+                report(
+                    self,
+                    "render",
+                    version,
+                    f"{len(self.resources.missing)} 张图片不可用，继续排版…",
+                    level="warning",
+                )
         if stylesheet_task is not None:
             style_error = stylesheet_task.exception()
             if style_error is None:
@@ -381,10 +418,13 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 return
             assert self.resources is not None and self.stylesheet is not None
             await pending.paginate(
-                self.prepared, stylesheet=self.stylesheet, images=self.resources.paths,
+                self.prepared,
+                stylesheet=self.stylesheet,
+                images=self.resources.paths,
                 width=area.width * self.capabilities.cell_width,
                 height=area.height * self.capabilities.cell_height,
-                font_size=font_size, line_height=line_height,
+                font_size=font_size,
+                line_height=line_height,
                 foreground=self.capabilities.foreground,
                 target_anchor=anchor,
                 landing=self.landing,
@@ -396,9 +436,17 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 return
             assert pending.page_map is not None
             try:
-                index = pending.page_map.locate(anchor) if anchor is not None else (pending.page_count - 1 if self.landing == "end" else 0)
+                index = (
+                    pending.page_map.locate(anchor)
+                    if anchor is not None
+                    else (pending.page_count - 1 if self.landing == "end" else 0)
+                )
             except PositionError as error:
-                if self.resume_position is not None and self.resume_position.source == "cloud" and not self.session.page_count:
+                if (
+                    self.resume_position is not None
+                    and self.resume_position.source == "cloud"
+                    and not self.session.page_count
+                ):
                     failure("render.locate", error)
                     self.dismiss(f"云端字符无法在书页准确定位：{error}")
                     return
@@ -417,9 +465,17 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             previous = self.session
             self.session = pending
             self.current_page = self.target_page = row // area.height
-            self.reading_anchor = anchor if anchor is not None else pending.page_map.first_anchor(index)
+            self.reading_anchor = (
+                anchor if anchor is not None else pending.page_map.first_anchor(index)
+            )
             resident = await self.pages.install(
-                pending, area.height, self.capabilities.cell_height, version, row, paths, start_neighbors=False
+                pending,
+                area.height,
+                self.capabilities.cell_height,
+                version,
+                row,
+                paths,
+                start_neighbors=False,
             )
             if version == self.render_version and self._can_render():
                 for loading in self.query("#graphics-loading").results(LoadingState):
@@ -433,7 +489,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                     self.capabilities.foreground,
                 )
                 if self.reading_ready is not None and (
-                    not self._reading_ready_notified or current_viewport != self._last_ready_viewport
+                    not self._reading_ready_notified
+                    or current_viewport != self._last_ready_viewport
                 ):
                     self._reading_ready_notified = True
                     self._last_ready_viewport = current_viewport
@@ -443,11 +500,25 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                     error_bar.display = False
                 self.update_status()
                 has_warning = bool(self.resources.missing) or self.stylesheet_failed
-                info("render.completed", book_id=self.document.book.book_id, chapter_uid=self.document.chapter.uid,
-                     page_count=pending.page_count, font_scale=font_scale, line_height=line_height,
-                     cache_hit=pending.cache_hit, elapsed_ms=round((monotonic() - started) * 1000))
+                info(
+                    "render.completed",
+                    book_id=self.document.book.book_id,
+                    chapter_uid=self.document.chapter.uid,
+                    page_count=pending.page_count,
+                    font_scale=font_scale,
+                    line_height=line_height,
+                    cache_hit=pending.cache_hit,
+                    elapsed_ms=round((monotonic() - started) * 1000),
+                )
                 if has_warning:
-                    report(self, "render", version, "部分图片或原书样式不可用。", finished=True, level="warning")
+                    report(
+                        self,
+                        "render",
+                        version,
+                        "部分图片或原书样式不可用。",
+                        finished=True,
+                        level="warning",
+                    )
                 # 首帧已完整上屏：立刻释放旧会话并恢复交互；先归档完整临时 PDF 再补齐邻页，
                 # 避免邻页任务被快速翻页取消时连带销毁尚未归档的内存文档。
                 if previous is not None:
@@ -459,8 +530,12 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 self.pages.activate()
                 view_version = self.pages.view_version
                 await self._archive_session_pdf(pending, version)
-                if (version == self.render_version and not self.closing
-                        and pending is self.session and view_version == self.pages.view_version):
+                if (
+                    version == self.render_version
+                    and not self.closing
+                    and pending is self.session
+                    and view_version == self.pages.view_version
+                ):
                     await self.pages.warm_neighbors(pending, resident, version, view_version)
         except WebSessionExpired as error:
             if version == self.render_version and not self.closing:
@@ -494,7 +569,12 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
 
     async def _archive_session_pdf(self, session: RenderSession, version: int) -> None:
         """首帧上屏后在后台将当前已排版文档归档为会话临时 chapter.pdf，保障后续翻页稳定可用。"""
-        if self.closing or version != self.render_version or session is not self.session or session.has_pdf:
+        if (
+            self.closing
+            or version != self.render_version
+            or session is not self.session
+            or session.has_pdf
+        ):
             return
         try:
             await session.export_pdf()
@@ -511,7 +591,11 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         if status is None or debug_bar is None:
             return
         count = self.session.page_count
-        text = f"{self.document.chapter.title} · 第 {self.current_page + 1}/{count} 页" if count else self.document.chapter.title
+        text = (
+            f"{self.document.chapter.title} · 第 {self.current_page + 1}/{count} 页"
+            if count
+            else self.document.chapter.title
+        )
         if self.hint_active:
             if self.hint_buffer:
                 text += f" · 选取注释 [{self.hint_buffer}]（Esc 取消）"
@@ -521,7 +605,9 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             depth = f"({len(self.jump_stack)})" if len(self.jump_stack) > 1 else ""
             text += f" · 可按 Ctrl+o 返回{depth}"
         status.update(text)
-        show_debug = bool(getattr(self.app, "debug_mode", False)) and self.reading_time_status is not None
+        show_debug = (
+            bool(getattr(self.app, "debug_mode", False)) and self.reading_time_status is not None
+        )
         debug_bar.display = show_debug
         if show_debug and self.reading_time_status is not None:
             debug_bar.update(self.reading_time_status())
@@ -535,9 +621,16 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                     if self.reading_changed is not None:
                         self.reading_changed()
                 else:
-                    self.saved_progress = self.progress.save(self.document, self.reading_anchor, updated_at=updated_at)
+                    self.saved_progress = self.progress.save(
+                        self.document, self.reading_anchor, updated_at=updated_at
+                    )
             except sqlite3.Error as error:
-                failure("progress.storage", error, book_id=self.document.book.book_id, chapter_uid=self.document.chapter.uid)
+                failure(
+                    "progress.storage",
+                    error,
+                    book_id=self.document.book.book_id,
+                    chapter_uid=self.document.chapter.uid,
+                )
                 self.notify(f"本地阅读位置保存失败：{error}", severity="error")
 
     def reflow(self) -> None:
@@ -551,8 +644,13 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             return
         if self.reading_clock is not None:
             self.reading_clock.activity()
-        info("reader.reflow", book_id=self.document.book.book_id, chapter_uid=self.document.chapter.uid,
-             font_scale=self.font_scale, line_height=self.line_height)
+        info(
+            "reader.reflow",
+            book_id=self.document.book.book_id,
+            chapter_uid=self.document.chapter.uid,
+            font_scale=self.font_scale,
+            line_height=self.line_height,
+        )
         self.start_render()
 
     @property
@@ -592,11 +690,21 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
     def on_continuous_pages_frame_changed(self, message: ContinuousPages.FrameChanged) -> None:
         """message 来自实际显示帧；只为用户改变的可见内容更新时间。"""
         try:
-            if (self.closing or message.generation != self.pages.requested_generation
-                    or message.version != self.pages.view_version):
+            if (
+                self.closing
+                or message.generation != self.pages.requested_generation
+                or message.version != self.pages.view_version
+            ):
                 return
-            debug("reader.frame", book_id=self.document.book.book_id, chapter_uid=self.document.chapter.uid,
-                  page=message.page, row=message.row, remember=message.remember, rolled_back=message.rolled_back)
+            debug(
+                "reader.frame",
+                book_id=self.document.book.book_id,
+                chapter_uid=self.document.chapter.uid,
+                page=message.page,
+                row=message.row,
+                remember=message.remember,
+                rolled_back=message.rolled_back,
+            )
             picture = self.pages.images.get(message.page)
             if picture is not None and picture.image is not None:
                 self.displayed_frame = (message.generation, message.version, message.row)
@@ -604,7 +712,11 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             self.visible_lines = message.lines
             self.visible_characters = sum(line.nonblank_characters for line in message.lines)
             if self.reading_clock is not None:
-                self.reading_clock.frame(self.visible_characters, bool(message.readable_images), activity=message.remember)
+                self.reading_clock.frame(
+                    self.visible_characters,
+                    bool(message.readable_images),
+                    activity=message.remember,
+                )
             anchor = message.lines[0].anchor if message.lines else None
             if anchor is None and message.readable_images and self.session.page_map is not None:
                 image = message.readable_images[0]
@@ -633,8 +745,12 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 if message.row == self.pages.target_row:
                     self.pages.user_scroll_pending = False
                     self.pending_scroll_anchor = None
-            elif (not message.remember and self._pending_jump_display and not self.rendering
-                  and (message.lines or message.readable_images)):
+            elif (
+                not message.remember
+                and self._pending_jump_display
+                and not self.rendering
+                and (message.lines or message.readable_images)
+            ):
                 # 注释跳转或返回只更新重排基准锚点，不覆写持久化阅读进度或触发云端同步。
                 if self._pending_return_anchor is not None:
                     self.reading_anchor = self._pending_return_anchor
@@ -642,17 +758,26 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                     self.reading_anchor = anchor
                 self._pending_jump_display = False
                 self._pending_return_anchor = None
-            elif (not message.remember and self.pending_scroll_anchor is not None
-                  and self.session.page_map is not None
-                  and self.session.page_map.line_for(self.pending_scroll_anchor) in message.lines):
+            elif (
+                not message.remember
+                and self.pending_scroll_anchor is not None
+                and self.session.page_map is not None
+                and self.session.page_map.line_for(self.pending_scroll_anchor) in message.lines
+            ):
                 # 用户刚滚动就重排：实际显示新图后才提交请求的字符，而非记录重排时间。
-                if self.saved_progress is None or self.saved_progress.anchor != self.pending_scroll_anchor:
+                if (
+                    self.saved_progress is None
+                    or self.saved_progress.anchor != self.pending_scroll_anchor
+                ):
                     self.save_position()
                 self.pages.user_scroll_pending = False
                 self.pending_scroll_anchor = None
             self.pages.cursor.clear()
-            if (self.pending_cursor_anchor is not None and self.cursor_anchor == self.pending_cursor_anchor
-                    and self.pages.cursor.widget.display):
+            if (
+                self.pending_cursor_anchor is not None
+                and self.cursor_anchor == self.pending_cursor_anchor
+                and self.pages.cursor.widget.display
+            ):
                 self.save_position()
                 self.pending_cursor_anchor = None
             if not self.has_displayed_content and (message.lines or message.readable_images):
@@ -675,11 +800,20 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         if mapping is None:
             return
         cell = mapping.character_for(self.reading_anchor) if self.reading_anchor else None
-        if self.pending_cursor_anchor is not None and (cell is None or not self.pages.character_visible(cell)):
+        if self.pending_cursor_anchor is not None and (
+            cell is None or not self.pages.character_visible(cell)
+        ):
             self.pages.paint_cursor(None, self.capabilities.foreground)
             return
         if cell is None or not self.pages.character_visible(cell):
-            cell = next((character for character in mapping.characters if self.pages.character_visible(character)), None)
+            cell = next(
+                (
+                    character
+                    for character in mapping.characters
+                    if self.pages.character_visible(character)
+                ),
+                None,
+            )
         shown = self.pages.paint_cursor(cell, self.capabilities.foreground)
         self.cursor_anchor = cell.anchor if cell is not None and shown else None
 
@@ -694,7 +828,9 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             if lines:
                 cell = mapping.character_for(lines[0].anchor)
                 self.cursor_anchor = cell.anchor if cell else None
-        target = mapping.adjacent_character(self.cursor_anchor, offset) if self.cursor_anchor else None
+        target = (
+            mapping.adjacent_character(self.cursor_anchor, offset) if self.cursor_anchor else None
+        )
         if target is None:
             self.notify("当前没有可继续移动的文字。")
             return
@@ -721,13 +857,17 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         else:
             boundary = 0 if offset < 0 else (self.session.page_count - 1) * self.pages.page_rows
             frame = (self.pages.requested_generation, self.pages.view_version, boundary)
-            if (self.pages.target_row == self.pages.displayed_row == boundary
-                    and self.displayed_frame == frame):
+            if (
+                self.pages.target_row == self.pages.displayed_row == boundary
+                and self.displayed_frame == frame
+            ):
                 index = self.chapters.index(self.document.chapter) + offset
                 if 0 <= index < len(self.chapters):
                     # 先封锁本页输入，避免卸载前的连按重复请求切章。
                     self.chapter_requested = True
-                    self.dismiss(ChapterTarget(self.chapters[index], "end" if offset < 0 else "start"))
+                    self.dismiss(
+                        ChapterTarget(self.chapters[index], "end" if offset < 0 else "start")
+                    )
                 else:
                     self.notify("已到章节边界。")
 
@@ -756,7 +896,14 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         if self.rendering and not self.session.page_count:
             self.notify("正在完成首次排版，请稍候。")
             return
-        self.app.push_screen(CatalogueScreen(self.chapters, self.document.chapter.uid, activity=self.reading_clock.activity if self.reading_clock else None), self.chapter_selected)
+        self.app.push_screen(
+            CatalogueScreen(
+                self.chapters,
+                self.document.chapter.uid,
+                activity=self.reading_clock.activity if self.reading_clock else None,
+            ),
+            self.chapter_selected,
+        )
 
     def chapter_selected(self, chapter: Chapter | None) -> None:
         """chapter 为明确选择的目标；取消时通知控制器处理等待中的云端恢复。"""
@@ -842,17 +989,26 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
 
     def action_select_annotation(self) -> None:
         """按 c 进入注释选取模式，在当前视口内为有效可交互注释绘制角标。"""
-        if (self.rendering or self.session.page_map is None or not self.pages.page_rows
-                or self.pages.displayed_row != self.pages.target_row or self.displayed_frame is None):
+        if (
+            self.rendering
+            or self.session.page_map is None
+            or not self.pages.page_rows
+            or self.pages.displayed_row != self.pages.target_row
+            or self.displayed_frame is None
+        ):
             self.notify("正在加载书页，请稍候。")
             return
         if self.hint_active:
             return
         visible = self.pages.annotations_at(self.pages.displayed_row)
-        visible_page_indices = set(self.pages.visible_pages(
-            self.pages.displayed_row, self.pages.page_rows, self.session.page_count
-        ))
-        has_cross_chapter = bool(visible_page_indices.intersection(self.session.page_map.cross_chapter_pages))
+        visible_page_indices = set(
+            self.pages.visible_pages(
+                self.pages.displayed_row, self.pages.page_rows, self.session.page_count
+            )
+        )
+        has_cross_chapter = bool(
+            visible_page_indices.intersection(self.session.page_map.cross_chapter_pages)
+        )
         debug(
             "annotations.select",
             book_id=self.document.book.book_id,
@@ -878,7 +1034,9 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             self.reading_clock.activity()
         self.update_status()
 
-    def _dispatch_jump(self, target_row: int, *, return_anchor: ContentAnchor | None = None) -> None:
+    def _dispatch_jump(
+        self, target_row: int, *, return_anchor: ContentAnchor | None = None
+    ) -> None:
         """跳转到 target_row 并同步状态栏，return_anchor 保留返回时的重排基准锚点。"""
         self._cancel_background_prerender()
         self.displayed_frame = None
@@ -900,12 +1058,20 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 self._modal_closed,
             )
             return
-        if annotation.target_page is None or annotation.target_top is None or not self.pages.page_rows:
+        if (
+            annotation.target_page is None
+            or annotation.target_top is None
+            or not self.pages.page_rows
+        ):
             self.notify("该注释目标位置不可用。")
             return
-        origin = JumpOrigin(self._current_visible_anchor(), self.pages.displayed_row, self.pages.generation)
+        origin = JumpOrigin(
+            self._current_visible_anchor(), self.pages.displayed_row, self.pages.generation
+        )
         self.jump_stack.append(origin)
-        target_row = annotation.target_page * self.pages.page_rows + int(annotation.target_top // self.capabilities.cell_height)
+        target_row = annotation.target_page * self.pages.page_rows + int(
+            annotation.target_top // self.capabilities.cell_height
+        )
         self._dispatch_jump(target_row)
 
     def action_jump_back(self) -> None:
@@ -926,11 +1092,18 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 page = self.session.page_map.locate(origin.anchor)
                 line = self.session.page_map.line_for(origin.anchor)
             except PositionError as error:
-                failure("annotation.jump_back", error, book_id=self.document.book.book_id, chapter_uid=self.document.chapter.uid)
+                failure(
+                    "annotation.jump_back",
+                    error,
+                    book_id=self.document.book.book_id,
+                    chapter_uid=self.document.chapter.uid,
+                )
                 self.notify(f"重排后无法精确定位原阅读位置：{error}")
                 self.update_status()
                 return
-            target_row = page * self.pages.page_rows + int(line.top // self.capabilities.cell_height)
+            target_row = page * self.pages.page_rows + int(
+                line.top // self.capabilities.cell_height
+            )
         else:
             target_row = origin.row
         self._dispatch_jump(target_row, return_anchor=origin.anchor)

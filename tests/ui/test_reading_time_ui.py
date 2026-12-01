@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from weread_tui.account.account import AccountService
-from weread_tui.account.credentials import CredentialStore, Credentials
+from weread_tui.account.credentials import Credentials, CredentialStore
 from weread_tui.core.models import Book, Chapter, ChapterDocument
 from weread_tui.core.positions import ContentAnchor
 from weread_tui.reading.reading_clock import ReadingClock
@@ -26,13 +26,17 @@ def test_reader_cross_chapter_checkpoint_and_debug(tmp_path: Path, monkeypatch: 
     current = [0.0]
     reader.reading_clock = ReadingClock(lambda: current[0])
     reader.document = ChapterDocument(book, first, "<p>正文</p>", "html")
-    reader.graphic_screen = SimpleNamespace(reading_anchor=ContentAnchor("r1", 0, reader.document.revision))  # type: ignore[assignment]
+    reader.graphic_screen = SimpleNamespace(
+        reading_anchor=ContentAnchor("r1", 0, reader.document.revision)
+    )  # type: ignore[assignment]
     reader.reading_clock.frame(300, False)
     current[0] = 5.25
     closed = reader.close_time_interval()
     reader.reading_clock.pause("加载")
     reader.document = ChapterDocument(book, second, "<p>正文</p>", "html")
-    reader.graphic_screen = SimpleNamespace(reading_anchor=ContentAnchor("r2", 1, reader.document.revision))  # type: ignore[assignment]
+    reader.graphic_screen = SimpleNamespace(
+        reading_anchor=ContentAnchor("r2", 1, reader.document.revision)
+    )  # type: ignore[assignment]
     current[0] = 50
     reader.reading_clock.frame(300, False, activity=True)
     current[0] = 55.5

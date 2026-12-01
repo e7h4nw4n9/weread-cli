@@ -3,10 +3,10 @@
 import ctypes
 from pathlib import Path
 
-from PIL import Image
 import pypdfium2 as pdfium  # type: ignore[import-untyped]
 import pypdfium2.raw as pdfium_c  # type: ignore[import-untyped]
 import pytest
+from PIL import Image
 
 from weread_tui.reading.source_positions import prepare_document
 from weread_tui.rendering.graphics_render import RenderSession
@@ -22,10 +22,14 @@ def _pdf_char_fonts(pdf_path: Path) -> dict[str, str]:
             content = text.get_text_range()
             flags = ctypes.c_int()
             for index, character in enumerate(content):
-                length = pdfium_c.FPDFText_GetFontInfo(text.raw, index, None, 0, ctypes.byref(flags))
+                length = pdfium_c.FPDFText_GetFontInfo(
+                    text.raw, index, None, 0, ctypes.byref(flags)
+                )
                 if length > 1:
                     buffer = ctypes.create_string_buffer(length)
-                    pdfium_c.FPDFText_GetFontInfo(text.raw, index, buffer, length, ctypes.byref(flags))
+                    pdfium_c.FPDFText_GetFontInfo(
+                        text.raw, index, buffer, length, ctypes.byref(flags)
+                    )
                     result[character] = buffer.value.decode("latin1")
         finally:
             text.close()
@@ -33,7 +37,9 @@ def _pdf_char_fonts(pdf_path: Path) -> dict[str, str]:
     return result
 
 
-async def test_book_annotations_render_with_mapped_fonts_relative_sizes_and_terminal_color(tmp_path: Path) -> None:
+async def test_book_annotations_render_with_mapped_fonts_relative_sizes_and_terminal_color(
+    tmp_path: Path,
+) -> None:
     """《资治通鉴》式批注应保留正文清晰黑体与宽大英文，胡注/章校中文为楷体且英文为 Verdana，同时保持终端前景色与锚点准确。"""
     stylesheet = """
     .content { font-family: "汉仪旗黑50S", "HYQiHei-50s"; font-size: 1em; text-indent: 2em; }
@@ -43,9 +49,9 @@ async def test_book_annotations_render_with_mapped_fonts_relative_sizes_and_term
     source = (
         '<html><body><p class="content">兄弟忠孝 A1，'
         '<span class="color-5">章校小字 B2。</span>'
-        '社稷是賴；'
+        "社稷是賴；"
         '<span class="color-1">賢曰胡注 C3。</span>'
-        '</p></body></html>'
+        "</p></body></html>"
     )
     prepared = prepare_document(source)
     body_anchor = prepared.anchor_from_source(source.index("兄"))
@@ -89,7 +95,7 @@ async def test_book_annotations_render_with_mapped_fonts_relative_sizes_and_term
         with Image.open(await session.page(0)) as page:
             assert page.getchannel("A").getextrema()[0] == 0
             data = page.convert("RGB").tobytes()
-            colors = set(zip(data[0::3], data[1::3], data[2::3]))
+            colors = set(zip(data[0::3], data[1::3], data[2::3], strict=True))
             assert (192, 202, 245) in colors
             assert (38, 142, 71) not in colors
             assert (150, 57, 147) not in colors
@@ -100,14 +106,14 @@ async def test_book_annotations_render_with_mapped_fonts_relative_sizes_and_term
 async def test_inline_styles_follow_font_zoom_and_user_line_height(tmp_path: Path) -> None:
     """文档内 <style> 与内联 style 的绝对像素字号应随用户字号等比缩放，且原书 line-height 不覆盖用户行距。"""
     source = (
-        '<html><head><style>'
-        'p { line-height: 1.0 !important; }'
+        "<html><head><style>"
+        "p { line-height: 1.0 !important; }"
         '.px-note { font-family: "DK-FANGSONG"; font-size: 12px; }'
-        '</style></head><body>'
-        '<p>第一行正文内容测试换行距离用字甲乙丙丁戊己庚辛壬癸</p>'
+        "</style></head><body>"
+        "<p>第一行正文内容测试换行距离用字甲乙丙丁戊己庚辛壬癸</p>"
         '<p class="px-note">仿宋小字 D4</p>'
         '<p><span style="font-size: 24px; line-height: 1.0;">大号内联</span></p>'
-        '</body></html>'
+        "</body></html>"
     )
     prepared = prepare_document(source)
     px_anchor = prepared.anchor_from_source(source.index("仿"))
@@ -116,8 +122,12 @@ async def test_inline_styles_follow_font_zoom_and_user_line_height(tmp_path: Pat
     session_tight = RenderSession(tmp_path / "tight")
     session_loose = RenderSession(tmp_path / "loose")
     try:
-        await session_tight.paginate(prepared, stylesheet="", images={}, width=240, height=600, font_size=20, line_height=1.2)
-        await session_loose.paginate(prepared, stylesheet="", images={}, width=240, height=600, font_size=30, line_height=2.0)
+        await session_tight.paginate(
+            prepared, stylesheet="", images={}, width=240, height=600, font_size=20, line_height=1.2
+        )
+        await session_loose.paginate(
+            prepared, stylesheet="", images={}, width=240, height=600, font_size=30, line_height=2.0
+        )
 
         assert session_tight.page_map is not None and session_loose.page_map is not None
         tight_px = session_tight.page_map.character_for(px_anchor)
@@ -132,7 +142,9 @@ async def test_inline_styles_follow_font_zoom_and_user_line_height(tmp_path: Pat
         tight_lines = session_tight.page_map.visible_lines(0, 0, 600)
         loose_lines = session_loose.page_map.visible_lines(0, 0, 600)
         assert len(tight_lines) >= 2 and len(loose_lines) >= 2
-        assert (loose_lines[1].top - loose_lines[0].top) > (tight_lines[1].top - tight_lines[0].top) * 1.5
+        assert (loose_lines[1].top - loose_lines[0].top) > (
+            tight_lines[1].top - tight_lines[0].top
+        ) * 1.5
 
         char_fonts = _pdf_char_fonts(await session_tight.export_pdf())
         assert "Fangsong" in char_fonts["仿"] or "FANGSO" in char_fonts["仿"].upper(), char_fonts

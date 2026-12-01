@@ -2,32 +2,35 @@
 
 import asyncio
 import sqlite3
-
-from weread_tui.core.diagnostics import failure, info, warning
+from typing import ClassVar
 from uuid import uuid4
+
 from textual.app import ComposeResult
-from weread_tui.ui.loading import LoadingState
-from weread_tui.ui.task_messages import report
-from weread_tui.ui.task_messages import MessageHost, TaskNotice
-from weread_tui.ui.sync_notice import SyncNotice
-from textual.message import Message
+from textual.binding import BindingType
 from textual.containers import Horizontal
+from textual.message import Message
 from textual.screen import Screen
 from textual.widgets import Label, ListItem, ListView, Static
 
 from weread_tui.account.account import AccountService
-from weread_tui.weread.provider import AuthenticationExpired
-from weread_tui.weread.provider import Book
-from weread_tui.weread.provider import Chapter
-from weread_tui.weread.provider import ProviderError
-from weread_tui.weread.provider import WereadProvider
-from weread_tui.ui.help_screen import HelpScreen
-from weread_tui.ui.reader import ReaderScreen
-from weread_tui.ui.navigation import LIBRARY_BINDINGS, NavigationList
-from weread_tui.ui.search import SearchBar, matches_query
-from weread_tui.storage.progress import ProgressStore
+from weread_tui.core.diagnostics import failure, info, warning
 from weread_tui.reading.reading_resume import ResumePlan, select_resume
+from weread_tui.storage.progress import ProgressStore
 from weread_tui.sync.position_sync import PositionSync
+from weread_tui.ui.help_screen import HelpScreen
+from weread_tui.ui.loading import LoadingState
+from weread_tui.ui.navigation import LIBRARY_BINDINGS, NavigationList
+from weread_tui.ui.reader import ReaderScreen
+from weread_tui.ui.search import SearchBar, matches_query
+from weread_tui.ui.sync_notice import SyncNotice
+from weread_tui.ui.task_messages import MessageHost, report
+from weread_tui.weread.provider import (
+    AuthenticationExpired,
+    Book,
+    Chapter,
+    ProviderError,
+    WereadProvider,
+)
 
 
 class LibraryScreen(Screen[None]):
@@ -36,7 +39,7 @@ class LibraryScreen(Screen[None]):
     class KeyRequired(Message):
         """首页收到明确密钥拒绝，通知应用提供补充入口。"""
 
-    BINDINGS = [*LIBRARY_BINDINGS]
+    BINDINGS: ClassVar[list[BindingType]] = [*LIBRARY_BINDINGS]
     CATALOGUE_LOADING_WIDTH = 28
     CATALOGUE_LOADING_HEIGHT = 7
 
@@ -67,14 +70,23 @@ class LibraryScreen(Screen[None]):
     LibraryScreen .book-title { width: 1fr; padding: 0; }
     """
 
-    def __init__(self, account: AccountService, progress: ProgressStore | None = None, *, home: bool = False, debug_mode: bool = False) -> None:
+    def __init__(
+        self,
+        account: AccountService,
+        progress: ProgressStore | None = None,
+        *,
+        home: bool = False,
+        debug_mode: bool = False,
+    ) -> None:
         """account 提供账号边界，progress 为隔离的位置存储，home 表示书架是首页，debug_mode 控制诊断信息。"""
         super().__init__()
         self.account = account
         self.home = home
         self.debug_mode = debug_mode
         self.progress = progress
-        self.provider = WereadProvider(account.credentials, account.transport, cache_reads=progress is not None)
+        self.provider = WereadProvider(
+            account.credentials, account.transport, cache_reads=progress is not None
+        )
         self.all_books: list[Book] = []
         self.books: list[Book] = []
         self.search_query = ""
@@ -167,8 +179,11 @@ class LibraryScreen(Screen[None]):
             self.source_books = await self.provider.get_bookshelf()
             if version != self.notice_version or not self.is_attached or not self.app.is_running:
                 return
-            info("library.loaded", count=sum(1 for book in self.source_books if book.kind == "book"),
-                 using_cache=self.provider.using_cache)
+            info(
+                "library.loaded",
+                count=sum(1 for book in self.source_books if book.kind == "book"),
+                using_cache=self.provider.using_cache,
+            )
             await self.render_books()
             if version != self.notice_version or not self.is_attached or not self.app.is_running:
                 return
@@ -198,14 +213,24 @@ class LibraryScreen(Screen[None]):
         if not self.is_attached or not self.app.is_running:
             return
         try:
-            times = self.progress.reading_times(self.provider.account_id) if self.progress is not None else {}
+            times = (
+                self.progress.reading_times(self.provider.account_id)
+                if self.progress is not None
+                else {}
+            )
         except sqlite3.Error as error:
             failure("library.order", error)
-            self.notify("本地阅读时间暂不可读；暂按云端阅读时间排序，请稍后重试。", severity="warning")
+            self.notify(
+                "本地阅读时间暂不可读；暂按云端阅读时间排序，请稍后重试。", severity="warning"
+            )
             times = {}
-        self.all_books = sorted((book for book in self.source_books if book.kind == "book"), key=lambda book: (
-            not book.pinned, -max(book.read_updated_at, times.get(book.book_id, 0))
-        ))
+        self.all_books = sorted(
+            (book for book in self.source_books if book.kind == "book"),
+            key=lambda book: (
+                not book.pinned,
+                -max(book.read_updated_at, times.get(book.book_id, 0)),
+            ),
+        )
         await self.apply_book_filter()
         if not self.is_attached or not self.app.is_running:
             return
@@ -217,14 +242,26 @@ class LibraryScreen(Screen[None]):
             if not self.is_attached or not self.app.is_running:
                 return
             shelf = self.query_one("#books", ListView)
-            selected = self.books[shelf.index] if shelf.index is not None and shelf.index < len(self.books) else None
-            self.books = [book for book in self.all_books if matches_query(book.title, self.search_query)]
+            selected = (
+                self.books[shelf.index]
+                if shelf.index is not None and shelf.index < len(self.books)
+                else None
+            )
+            self.books = [
+                book for book in self.all_books if matches_query(book.title, self.search_query)
+            ]
             signature = [(book.book_id, book.title, book.pinned) for book in self.books]
             if signature != self._rendered_books:
-                items = [ListItem(Horizontal(
-                    Static("📌" if book.pinned else "", classes="book-pin"),
-                    Label(book.title, classes="book-title", markup=False), classes="book-row"))
-                    for book in self.books]
+                items = [
+                    ListItem(
+                        Horizontal(
+                            Static("📌" if book.pinned else "", classes="book-pin"),
+                            Label(book.title, classes="book-title", markup=False),
+                            classes="book-row",
+                        )
+                    )
+                    for book in self.books
+                ]
                 await shelf.clear()
                 if not self.is_attached or not self.app.is_running:
                     return
@@ -232,7 +269,14 @@ class LibraryScreen(Screen[None]):
                     await shelf.extend(items)
                     if not self.is_attached or not self.app.is_running:
                         return
-                    shelf.index = next((index for index, book in enumerate(self.books) if selected is not None and book.book_id == selected.book_id), 0)
+                    shelf.index = next(
+                        (
+                            index
+                            for index, book in enumerate(self.books)
+                            if selected is not None and book.book_id == selected.book_id
+                        ),
+                        0,
+                    )
                 self._rendered_books = signature
             state = self.query_one("#library-state", Static)
             if not self.all_books:
@@ -280,7 +324,9 @@ class LibraryScreen(Screen[None]):
         if event.list_view.id == "books":
             self.notice_version += 1
             self.workers.cancel_group(self, "pending-sync")
-            self.run_worker(self.load_chapters(self.books[event.index]), group="catalogue", exclusive=True)
+            self.run_worker(
+                self.load_chapters(self.books[event.index]), group="catalogue", exclusive=True
+            )
 
     async def load_chapters(self, book: Book) -> None:
         """并发获取 book 目录与续读决策后直接阅读；后一次选书取消前次请求，不在首页渲染章节。"""
@@ -292,7 +338,11 @@ class LibraryScreen(Screen[None]):
         self.show_status()
         try:
             resume_result: ResumePlan | BaseException | None = None
-            if self.progress is not None and book.kind == "book" and book.account_id == self.provider.account_id:
+            if (
+                self.progress is not None
+                and book.kind == "book"
+                and book.account_id == self.provider.account_id
+            ):
                 chapters_result, resume_result = await asyncio.gather(
                     self.provider.get_chapters(book),
                     select_resume(self.provider, self.progress, book),
@@ -305,13 +355,25 @@ class LibraryScreen(Screen[None]):
                 self.chapters = await self.provider.get_chapters(book)
             self.selected_book = book
             if not self.chapters:
-                report(self, "open", version, f"《{book.title}》暂无可读章节。", finished=True, level="warning")
+                report(
+                    self,
+                    "open",
+                    version,
+                    f"《{book.title}》暂无可读章节。",
+                    finished=True,
+                    level="warning",
+                )
                 return
             if self.progress is not None:
                 if isinstance(resume_result, AuthenticationExpired):
                     raise resume_result
                 if isinstance(resume_result, ProviderError):
-                    warning("library.resume", book_id=book.book_id, exception=type(resume_result).__name__, fallback="start")
+                    warning(
+                        "library.resume",
+                        book_id=book.book_id,
+                        exception=type(resume_result).__name__,
+                        fallback="start",
+                    )
                     self.notify("云端进度暂不可用，且没有本地位置；从首章开始。")
                     plan: ResumePlan | None = None
                 elif isinstance(resume_result, BaseException):
@@ -321,28 +383,77 @@ class LibraryScreen(Screen[None]):
                 if self.selected_book != book:
                     return
                 if plan is not None:
-                    saved_chapter = next((chapter for chapter in self.chapters if chapter.uid == plan.position.chapter_uid), None)
+                    saved_chapter = next(
+                        (
+                            chapter
+                            for chapter in self.chapters
+                            if chapter.uid == plan.position.chapter_uid
+                        ),
+                        None,
+                    )
                     if saved_chapter is None:
                         fallback = plan.local_fallback("云端章节已不在目录中。")
                         if fallback is not None:
                             plan = fallback
-                            saved_chapter = next((chapter for chapter in self.chapters if chapter.uid == plan.position.chapter_uid), None)
+                            saved_chapter = next(
+                                (
+                                    chapter
+                                    for chapter in self.chapters
+                                    if chapter.uid == plan.position.chapter_uid
+                                ),
+                                None,
+                            )
                     if saved_chapter is None:
                         self.notify("保存的章节已不在目录中；旧记录保留，从首章开始。")
                     else:
-                        info("library.open_book", book_id=book.book_id, chapter_uid=saved_chapter.uid, chapters=len(self.chapters))
+                        info(
+                            "library.open_book",
+                            book_id=book.book_id,
+                            chapter_uid=saved_chapter.uid,
+                            chapters=len(self.chapters),
+                        )
                         self._refresh_on_resume = True
-                        self.app.push_screen(ReaderScreen(self.provider, self.account, book, saved_chapter, self.chapters,
-                                                         progress=self.progress, resume_plan=plan, load_notice=self.load_notice))
+                        self.app.push_screen(
+                            ReaderScreen(
+                                self.provider,
+                                self.account,
+                                book,
+                                saved_chapter,
+                                self.chapters,
+                                progress=self.progress,
+                                resume_plan=plan,
+                                load_notice=self.load_notice,
+                            )
+                        )
                         return
-            info("library.open_book", book_id=book.book_id, chapter_uid=self.chapters[0].uid, chapters=len(self.chapters))
+            info(
+                "library.open_book",
+                book_id=book.book_id,
+                chapter_uid=self.chapters[0].uid,
+                chapters=len(self.chapters),
+            )
             self._refresh_on_resume = True
-            self.app.push_screen(ReaderScreen(self.provider, self.account, book, self.chapters[0], self.chapters,
-                                             progress=self.progress, load_notice=self.load_notice))
+            self.app.push_screen(
+                ReaderScreen(
+                    self.provider,
+                    self.account,
+                    book,
+                    self.chapters[0],
+                    self.chapters,
+                    progress=self.progress,
+                    load_notice=self.load_notice,
+                )
+            )
         except sqlite3.Error as error:
             failure("library.open", error)
-            report(self, "open", version, "本地阅读记录暂不可读，未打开书籍；请稍后重试。",
-                   finished=True, level="error")
+            report(
+                self,
+                "open",
+                version,
+                "本地阅读记录暂不可读，未打开书籍；请稍后重试。",
+                finished=True,
+                level="error",
+            )
         except ProviderError as error:
             self.show_error(error, task="open")
         finally:
@@ -360,9 +471,14 @@ class LibraryScreen(Screen[None]):
 
     def retry_pending_books(self) -> None:
         """仅在书架可见时补传已有队列，进入阅读前取消，避免同书并发发送。"""
-        if self.progress is not None and self.app.screen is self:
-            if not any(worker.group == "pending-sync" and not worker.is_finished for worker in self.workers):
-                self.run_worker(self.sync_pending_books(), group="pending-sync")
+        if (
+            self.progress is not None
+            and self.app.screen is self
+            and not any(
+                worker.group == "pending-sync" and not worker.is_finished for worker in self.workers
+            )
+        ):
+            self.run_worker(self.sync_pending_books(), group="pending-sync")
 
     async def sync_pending_books(self) -> None:
         """按当前账号补传 source_books 中的待同步位置，未知结果只读回核实。"""
@@ -383,11 +499,15 @@ class LibraryScreen(Screen[None]):
                 if sync.authentication_expired or sync.key_expired:
                     self.post_message(self.KeyRequired())
                     return
-                self.app.post_message(SyncNotice(book.account_id, book.book_id, sync.status, sync.notice_level, False))
+                self.app.post_message(
+                    SyncNotice(book.account_id, book.book_id, sync.status, sync.notice_level, False)
+                )
                 self.show_status()
         except sqlite3.Error as error:
             failure("library.sync", error)
-            self.notify("本地同步记录暂不可读或写入失败；本次同步已停止，请稍后重试。", severity="warning")
+            self.notify(
+                "本地同步记录暂不可读或写入失败；本次同步已停止，请稍后重试。", severity="warning"
+            )
 
     def show_status(self) -> None:
         """在调试模式更新底部账号与缓存诊断信息。"""

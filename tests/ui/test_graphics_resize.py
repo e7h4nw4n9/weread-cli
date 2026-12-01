@@ -2,37 +2,42 @@
 
 import asyncio
 import json
-from collections.abc import AsyncIterator
-from pathlib import Path
 import sys
+from collections.abc import AsyncIterator
+from contextlib import suppress
+from pathlib import Path
 from typing import Any
 
 import httpx
-from PIL import Image
 import pytest
+from PIL import Image
 from textual import events
+from textual.app import App
 from textual.pilot import Pilot
 from textual_image._terminal import CellSize, get_cell_size
 
-from textual.app import App
 from weread_tui.account.credentials import Credentials
-from weread_tui.ui.graphics_screen import GraphicsScreen
-from weread_tui.core.models import Book
-from weread_tui.core.models import Chapter
-from weread_tui.core.models import ChapterDocument
-from weread_tui.weread.provider import WereadProvider
-from weread_tui.terminal.terminal import TerminalCapabilities
+from weread_tui.core.models import Book, Chapter, ChapterDocument
 from weread_tui.terminal import terminal
+from weread_tui.terminal.terminal import TerminalCapabilities
+from weread_tui.ui.graphics_screen import GraphicsScreen
+from weread_tui.weread.provider import WereadProvider
 
 
 @pytest.fixture
-async def reading_view(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[tuple[App[None], Pilot[None], GraphicsScreen]]:
+async def reading_view(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[tuple[App[None], Pilot[None], GraphicsScreen]]:
     """tmp_path 隔离资源；monkeypatch 固定终端像素缓存，HTTP 使用测试响应。"""
     monkeypatch.setattr(get_cell_size, "_result", CellSize(8, 16), raising=False)
     transport = httpx.MockTransport(lambda request: httpx.Response(200, json={}))
     app = App[None]()
-    provider = WereadProvider(Credentials(vid="reader", skey="session"), transport, tmp_path / "resources")
-    document = ChapterDocument(Book("reader", "1", "书"), Chapter("2", "长章"), "重复文字 English。" * 400, "txt")
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="session"), transport, tmp_path / "resources"
+    )
+    document = ChapterDocument(
+        Book("reader", "1", "书"), Chapter("2", "长章"), "重复文字 English。" * 400, "txt"
+    )
     async with app.run_test(size=(80, 30)) as pilot:
         screen = GraphicsScreen(provider, document, TerminalCapabilities(8, 16, True))
         await app.push_screen(screen)
@@ -80,7 +85,8 @@ async def test_pixel_density_change_with_same_grid_updates_page_and_image_cache(
 
 
 async def test_pixel_size_poll_detects_changes_without_resize_event(
-    reading_view: tuple[App[None], Pilot[None], GraphicsScreen], monkeypatch: pytest.MonkeyPatch,
+    reading_view: tuple[App[None], Pilot[None], GraphicsScreen],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """reading_view 没有收到 Resize；monkeypatch 模拟跨屏后 ioctl 返回新像素。"""
     app, pilot, screen = reading_view
@@ -96,7 +102,8 @@ async def test_pixel_size_poll_detects_changes_without_resize_event(
 
 
 async def test_rapid_settings_only_launch_final_render(
-    reading_view: tuple[App[None], Pilot[None], GraphicsScreen], monkeypatch: pytest.MonkeyPatch,
+    reading_view: tuple[App[None], Pilot[None], GraphicsScreen],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """reading_view 连续调整字号；monkeypatch 统计真实外部进程，验证防抖效果与长驻复用。"""
     app, pilot, screen = reading_view
@@ -138,7 +145,8 @@ async def test_rapid_settings_only_launch_final_render(
 
 @pytest.mark.parametrize("partial_output", [False, True])
 async def test_native_crash_keeps_current_page_and_next_attempt_recovers(
-    reading_view: tuple[App[None], Pilot[None], GraphicsScreen], monkeypatch: pytest.MonkeyPatch,
+    reading_view: tuple[App[None], Pilot[None], GraphicsScreen],
+    monkeypatch: pytest.MonkeyPatch,
     partial_output: bool,
 ) -> None:
     """reading_view 保留可读页；monkeypatch 模拟崩溃，partial_output 决定是否输出半截结果。"""
@@ -181,7 +189,9 @@ async def test_native_crash_keeps_current_page_and_next_attempt_recovers(
 
 @pytest.mark.parametrize("old_error", [False, True])
 async def test_late_result_cannot_replace_new_settings(
-    reading_view: tuple[App[None], Pilot[None], GraphicsScreen], monkeypatch: pytest.MonkeyPatch, old_error: bool,
+    reading_view: tuple[App[None], Pilot[None], GraphicsScreen],
+    monkeypatch: pytest.MonkeyPatch,
+    old_error: bool,
 ) -> None:
     """reading_view 启动新排版；延迟旧外部响应交付，old_error 区分旧结果与旧错误。"""
     from weread_tui.rendering.graphics_render import RenderError
@@ -202,10 +212,8 @@ async def test_late_result_cannot_replace_new_settings(
         if is_first_paginate:
             old_ready.set()
             while not release_old.is_set():
-                try:
+                with suppress(asyncio.CancelledError):
                     await release_old.wait()
-                except asyncio.CancelledError:
-                    pass
             if old_error:
                 raise RenderError("late failure")
         elif job.get("action") == "paginate":
@@ -236,7 +244,8 @@ async def test_late_result_cannot_replace_new_settings(
 
 
 async def test_close_during_debounce_does_not_launch_process(
-    reading_view: tuple[App[None], Pilot[None], GraphicsScreen], monkeypatch: pytest.MonkeyPatch,
+    reading_view: tuple[App[None], Pilot[None], GraphicsScreen],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """reading_view 刚收到设置就返回；monkeypatch 确保取消后不启动系统进程。"""
     app, pilot, screen = reading_view
@@ -255,7 +264,8 @@ async def test_close_during_debounce_does_not_launch_process(
 
 
 async def test_late_neighbour_page_cannot_delete_current_image(
-    reading_view: tuple[App[None], Pilot[None], GraphicsScreen], monkeypatch: pytest.MonkeyPatch,
+    reading_view: tuple[App[None], Pilot[None], GraphicsScreen],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """reading_view 已翻到新位置时，延迟的旧邻页完成不能清理新图像。"""
     app, pilot, screen = reading_view
@@ -273,10 +283,8 @@ async def test_late_neighbour_page_cannot_delete_current_image(
         if delay_this:
             old_ready.set()
             while not release_old.is_set():
-                try:
+                with suppress(asyncio.CancelledError):
                     await release_old.wait()
-                except asyncio.CancelledError:
-                    pass
         return result
 
     monkeypatch.setattr(screen.render_worker, "request", delay_first_rasterize)
@@ -312,13 +320,17 @@ async def test_late_neighbour_page_cannot_delete_current_image(
 
 @pytest.mark.parametrize("close_action", ["back", "chapter", "refresh", "boundary"])
 async def test_resize_and_pixel_poll_during_dismiss_unmount_window_do_not_rerender(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, close_action: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    close_action: str,
 ) -> None:
     """tmp_path/monkeypatch 隔离环境，close_action 覆盖返回/切章/强刷/边界翻章；关闭后卸载窗口期尺寸回调不重启渲染。"""
     monkeypatch.setattr(get_cell_size, "_result", CellSize(8, 16), raising=False)
     transport = httpx.MockTransport(lambda request: httpx.Response(200, json={}))
     app = App[None]()
-    provider = WereadProvider(Credentials(vid="reader", skey="session"), transport, tmp_path / "resources")
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="session"), transport, tmp_path / "resources"
+    )
     first_chapter = Chapter("2", "第一章")
     second_chapter = Chapter("3", "第二章")
     document = ChapterDocument(Book("reader", "1", "书"), first_chapter, "短章正文。", "txt")
@@ -326,7 +338,9 @@ async def test_resize_and_pixel_poll_during_dismiss_unmount_window_do_not_rerend
 
     async with app.run_test(size=(80, 30)) as pilot:
         screen = GraphicsScreen(
-            provider, document, TerminalCapabilities(8, 16, True),
+            provider,
+            document,
+            TerminalCapabilities(8, 16, True),
             chapters=[first_chapter, second_chapter],
         )
         await app.push_screen(screen, dismissed.append)
@@ -363,12 +377,13 @@ async def test_resize_and_pixel_poll_during_dismiss_unmount_window_do_not_rerend
 
 
 async def test_loading_state_and_resize_survive_depth_first_child_unmount(
-    reading_view: tuple[App[None], Pilot[None], GraphicsScreen], monkeypatch: pytest.MonkeyPatch,
+    reading_view: tuple[App[None], Pilot[None], GraphicsScreen],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """reading_view/monkeypatch 模拟深度优先卸载先移除子标签与加载层时，LoadingState.show 与书页尺寸回调不抛 NoMatches。"""
     from weread_tui.ui.loading import LoadingState
 
-    app, pilot, screen = reading_view
+    _app, pilot, screen = reading_view
     loading = screen.query_one("#graphics-loading", LoadingState)
     version_before = screen.render_version
 

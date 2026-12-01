@@ -2,7 +2,8 @@
 
 from pathlib import Path
 
-from PIL import Image as PillowImage, ImageDraw
+from PIL import Image as PillowImage
+from PIL import ImageDraw
 from textual_image.widget import Image
 
 from weread_tui.core.positions import CharacterBox
@@ -26,7 +27,9 @@ class CursorOverlay:
             with PillowImage.open(path) as page:
                 bitmap = page.convert("RGBA")
             x, top = round(cell.x), round(cell.top)
-            ImageDraw.Draw(bitmap).line((x, top, x, round(cell.top + cell.height)), fill=foreground, width=2)
+            ImageDraw.Draw(bitmap).line(
+                (x, top, x, round(cell.top + cell.height)), fill=foreground, width=2
+            )
             self.bitmap, self.key = bitmap, key
             self.widget.image = bitmap
         self.widget.display = True

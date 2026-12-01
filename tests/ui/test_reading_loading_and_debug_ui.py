@@ -45,12 +45,26 @@ def _build_reading_app(
             return httpx.Response(200, json={})
         if path.startswith("/web/reader/"):
             uid = uids[path.rsplit("k", 1)[1]]
-            return httpx.Response(200, text="window.__INITIAL_STATE__=" + json.dumps({"reader": {
-                "psvts": "state", "bookInfo": {"bookId": "1"}, "currentChapter": {"chapterUid": uid}}}))
+            return httpx.Response(
+                200,
+                text="window.__INITIAL_STATE__="
+                + json.dumps(
+                    {
+                        "reader": {
+                            "psvts": "state",
+                            "bookInfo": {"bookId": "1"},
+                            "currentChapter": {"chapterUid": uid},
+                        }
+                    }
+                ),
+            )
         if path.startswith("/web/book/chapter/"):
             name = path.rsplit("/", 1)[1]
-            return httpx.Response(200, json={}) if name == "e_2" else httpx.Response(
-                200, text=fixture["parts"][("e_0", "e_1", "e_3").index(name)])
+            return (
+                httpx.Response(200, json={})
+                if name == "e_2"
+                else httpx.Response(200, text=fixture["parts"][("e_0", "e_1", "e_3").index(name)])
+            )
         api = json.loads(request.content)["api_name"]
         if api == "/shelf/sync":
             return httpx.Response(200, json={"books": [{"bookId": "1", "title": "测试书"}]})
@@ -88,17 +102,24 @@ async def test_app_restore_shows_centered_loading_without_top_right_toast() -> N
         assert loading.display
         assert "正在恢复登录" in str(loading.query_one(".loading-label", Static).content)
         assert not app.query_one("#account-status").display
-        assert not any("正在恢复登录" in str(w.content) for w in app.screen.query("MessageHost Static").results(Static))
+        assert not any(
+            "正在恢复登录" in str(w.content)
+            for w in app.screen.query("MessageHost Static").results(Static)
+        )
 
         release.set()
         await pilot.pause()
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=5)
         assert isinstance(app.screen, LibraryScreen)
-        assert not any("登录状态已恢复" in str(w.content) for w in app.screen.query("MessageHost Static").results(Static))
+        assert not any(
+            "登录状态已恢复" in str(w.content)
+            for w in app.screen.query("MessageHost Static").results(Static)
+        )
 
 
 async def test_chapter_switch_shows_loading_immediately_before_settlement_finishes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """切上下章时在旧章结算阻塞期间立刻展示居中『正在切换章节…』，无空屏等待。"""
     app = _build_reading_app(
@@ -111,7 +132,11 @@ async def test_chapter_switch_shows_loading_immediately_before_settlement_finish
         await pilot.pause()
         await pilot.press("enter")
         async with asyncio.timeout(15):
-            while not (isinstance(app.screen, GraphicsScreen) and not app.screen.rendering and app.screen.picture.image is not None):
+            while not (
+                isinstance(app.screen, GraphicsScreen)
+                and not app.screen.rendering
+                and app.screen.picture.image is not None
+            ):
                 await pilot.pause(0.02)
         reader = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
         entered = asyncio.Event()
@@ -134,12 +159,17 @@ async def test_chapter_switch_shows_loading_immediately_before_settlement_finish
         finally:
             release.set()
         async with asyncio.timeout(15):
-            while not (isinstance(app.screen, GraphicsScreen) and app.screen.document.chapter.uid == "3" and not app.screen.rendering):
+            while not (
+                isinstance(app.screen, GraphicsScreen)
+                and app.screen.document.chapter.uid == "3"
+                and not app.screen.rendering
+            ):
                 await pilot.pause(0.02)
 
 
 async def test_graphics_loading_replaces_toasts_and_docks_debug_bar_at_bottom(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """首次排版与重排均显示居中 loading 且不弹『正在排版…』/『书页已显示』，--debug 停靠底部。"""
     from weread_tui.weread.resources import ImageResources
@@ -172,13 +202,19 @@ async def test_graphics_loading_replaces_toasts_and_docks_debug_bar_at_bottom(
             loading = app.screen.query_one("#graphics-loading", LoadingState)
             assert loading.display
             assert "正在加载书页" in str(loading.query_one(".loading-label", Static).content)
-            initial_messages = [str(w.content) for w in app.screen.query("MessageHost Static").results(Static)]
+            initial_messages = [
+                str(w.content) for w in app.screen.query("MessageHost Static").results(Static)
+            ]
             assert not any("正在排版" in text for text in initial_messages)
         finally:
             first_render_release.set()
 
         async with asyncio.timeout(15):
-            while not (isinstance(app.screen, GraphicsScreen) and not app.screen.rendering and app.screen.picture.image is not None):
+            while not (
+                isinstance(app.screen, GraphicsScreen)
+                and not app.screen.rendering
+                and app.screen.picture.image is not None
+            ):
                 await pilot.pause(0.02)
         screen = app.screen
         assert isinstance(screen, GraphicsScreen)
@@ -201,7 +237,9 @@ async def test_graphics_loading_replaces_toasts_and_docks_debug_bar_at_bottom(
         assert loading.display
         assert "正在重新排版" in str(loading.query_one(".loading-label", Static).content)
         assert screen.get_widget_at(50, 20)[0] in (loading, *loading.walk_children())
-        reflow_messages = [str(w.content) for w in screen.query("MessageHost Static").results(Static)]
+        reflow_messages = [
+            str(w.content) for w in screen.query("MessageHost Static").results(Static)
+        ]
         assert not any("正在排版" in text for text in reflow_messages)
 
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=15)
@@ -214,7 +252,11 @@ async def test_graphics_loading_replaces_toasts_and_docks_debug_bar_at_bottom(
 
 async def test_graphics_update_status_is_safe_when_unmounted_or_closing(tmp_path: Path) -> None:
     """卸载瞬间或未挂载时调用 update_status 不应抛出 NoMatches。"""
-    provider = WereadProvider(Credentials(vid="reader", skey="session"), httpx.MockTransport(lambda r: httpx.Response(200, json={})), tmp_path)
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="session"),
+        httpx.MockTransport(lambda r: httpx.Response(200, json={})),
+        tmp_path,
+    )
     document = ChapterDocument(Book("reader", "1", "书"), Chapter("2", "章"), "正文", "txt")
     screen = GraphicsScreen(provider, document, TerminalCapabilities(8, 16, True))
     screen.update_status()

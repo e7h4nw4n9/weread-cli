@@ -6,14 +6,26 @@ from html import escape, unescape
 from html.parser import HTMLParser
 from types import MappingProxyType
 
-from weread_tui.core.positions import LAYOUT_WHITESPACE
-from weread_tui.core.positions import PreparedDocument
-from weread_tui.core.positions import SourceRun
+from weread_tui.core.positions import LAYOUT_WHITESPACE, PreparedDocument, SourceRun
 
-HTML_VOID_ELEMENTS = frozenset({
-    "area", "base", "br", "col", "embed", "hr", "img", "input",
-    "link", "meta", "param", "source", "track", "wbr",
-})
+HTML_VOID_ELEMENTS = frozenset(
+    {
+        "area",
+        "base",
+        "br",
+        "col",
+        "embed",
+        "hr",
+        "img",
+        "input",
+        "link",
+        "meta",
+        "param",
+        "source",
+        "track",
+        "wbr",
+    }
+)
 FOREIGN_ROOT_ELEMENTS = frozenset({"svg", "math"})
 _PREPARED_CACHE_LIMIT = 16
 _PREPARED_CACHE: OrderedDict[tuple[str, str], PreparedDocument] = OrderedDict()
@@ -46,7 +58,9 @@ class SourceParser(HTMLParser):
         """source 为未经显示转换的章节 XHTML。"""
         super().__init__(convert_charrefs=False)
         self.source = source
-        self.lines = [0] + [index + 1 for index, character in enumerate(source) if character == "\n"]
+        self.lines = [0] + [
+            index + 1 for index, character in enumerate(source) if character == "\n"
+        ]
         self.output: list[str] = []
         self.runs: dict[str, SourceRun] = {}
         self.characters: list[str] = []
@@ -69,7 +83,9 @@ class SourceParser(HTMLParser):
         elif run.text:
             run_id = f"t{len(self.runs)}"
             self.runs[run_id] = run
-            self.output.append(f'<weread-text data-weread-run="{run_id}">{escape(run.text, quote=False)}</weread-text>')
+            self.output.append(
+                f'<weread-text data-weread-run="{run_id}">{escape(run.text, quote=False)}</weread-text>'
+            )
 
     def handle_data(self, data: str) -> None:
         """data 是原始文本；隐藏范围保持原样但不产生阅读锚点。"""
@@ -84,7 +100,7 @@ class SourceParser(HTMLParser):
         """记录 prefix/name 组成的实体，展开字符共同指向原始实体范围。"""
         start = self.current_source_offset()
         end = start + len(prefix) + len(name)
-        if self.source[end:end + 1] == ";":
+        if self.source[end : end + 1] == ";":
             end += 1
         raw = self.source[start:end]
         if self.hidden:
@@ -136,7 +152,7 @@ class SourceParser(HTMLParser):
         """结束 tag 的作用范围，保留原始结束标签。"""
         self.flush_text()
         start = self.current_source_offset()
-        self.output.append(self.source[start:self.source.index(">", start) + 1])
+        self.output.append(self.source[start : self.source.index(">", start) + 1])
         if tag in ("head", "script", "style", "svg"):
             self.hidden = max(0, self.hidden - 1)
         if tag in FOREIGN_ROOT_ELEMENTS:
@@ -167,7 +183,9 @@ def prepare_document(source: str, format_name: str = "epub") -> PreparedDocument
         _PREPARED_CACHE.move_to_end(key)
         return cached
     if format_name == "txt":
-        run = normalize_characters(list(source), [(index, index + 1) for index in range(len(source))])
+        run = normalize_characters(
+            list(source), [(index, index + 1) for index in range(len(source))]
+        )
         html = f'<html><body><div style="white-space:pre-wrap"><weread-text data-weread-run="t0">{escape(run.text)}</weread-text></div></body></html>'
         prepared = PreparedDocument(html, MappingProxyType({"t0": run}), revision, len(source))
     else:
@@ -175,7 +193,9 @@ def prepare_document(source: str, format_name: str = "epub") -> PreparedDocument
         parser.feed(source)
         parser.close()
         parser.flush_text()
-        prepared = PreparedDocument("".join(parser.output), MappingProxyType(parser.runs), revision, len(source))
+        prepared = PreparedDocument(
+            "".join(parser.output), MappingProxyType(parser.runs), revision, len(source)
+        )
     _PREPARED_CACHE[key] = prepared
     if len(_PREPARED_CACHE) > _PREPARED_CACHE_LIMIT:
         _PREPARED_CACHE.popitem(last=False)

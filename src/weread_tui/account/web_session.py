@@ -1,12 +1,12 @@
 """当前账号的认证 Cookie 状态与单次续期协调。"""
 
 import asyncio
-from http.cookiejar import Cookie
-from http.cookies import SimpleCookie
-from email.utils import parsedate_to_datetime
-from time import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
+from http.cookiejar import Cookie
+from http.cookies import SimpleCookie
+from time import time
 from typing import Any
 
 import httpx
@@ -16,9 +16,15 @@ from weread_tui.core.diagnostics import debug
 
 def cookie_record(cookie: Cookie) -> dict[str, Any]:
     """提取Cookie的实际作用域与有效期，令牌值仅用于Keychain和请求。"""
-    return {"name": cookie.name, "value": cookie.value, "domain": cookie.domain,
-            "path": cookie.path, "expires": cookie.expires, "secure": cookie.secure,
-            "domain_specified": cookie.domain_specified}
+    return {
+        "name": cookie.name,
+        "value": cookie.value,
+        "domain": cookie.domain,
+        "path": cookie.path,
+        "expires": cookie.expires,
+        "secure": cookie.secure,
+        "domain_specified": cookie.domain_specified,
+    }
 
 
 def cookie_identity(cookie: dict[str, Any]) -> tuple[str, str, str]:
@@ -49,15 +55,31 @@ class WebSessionState:
         jar = httpx.Cookies()
         # CookieJar 根据实际域、路径及安全标志挑选 Cookie。
         for item in self.cookies:
-            jar.jar.set_cookie(Cookie(
-                0, item["name"], item["value"], None, False,
-                item["domain"], item["domain_specified"], item["domain"].startswith("."),
-                item["path"], True, item["secure"], item["expires"],
-                item["expires"] is None, None, None, {},
-            ))
+            jar.jar.set_cookie(
+                Cookie(
+                    0,
+                    item["name"],
+                    item["value"],
+                    None,
+                    False,
+                    item["domain"],
+                    item["domain_specified"],
+                    item["domain"].startswith("."),
+                    item["path"],
+                    True,
+                    item["secure"],
+                    item["expires"],
+                    item["expires"] is None,
+                    None,
+                    None,
+                    {},
+                )
+            )
         names = {item["name"] for item in self.cookies}
         existing = request.headers.get("cookie", "")
-        retained = [part for part in existing.split("; ") if part and part.split("=", 1)[0] not in names]
+        retained = [
+            part for part in existing.split("; ") if part and part.split("=", 1)[0] not in names
+        ]
         request.headers.pop("cookie", None)
         jar.set_cookie_header(request)
         current = request.headers.get("cookie", "")
@@ -70,12 +92,22 @@ class WebSessionState:
 
     async def capture(self, response: httpx.Response) -> None:
         """只合并微信读书认证响应 Cookie，不保存响应正文或完整请求。"""
-        if (not self.active or response.request.url.host != "weread.qq.com"
-                or response.request.extensions.get("weread_generation", self.generation) != self.generation):
+        if (
+            not self.active
+            or response.request.url.host != "weread.qq.com"
+            or response.request.extensions.get("weread_generation", self.generation)
+            != self.generation
+        ):
             return
-        response_vids = {cookie.value for cookie in response.cookies.jar if cookie.name == "wr_vid" and cookie.value}
+        response_vids = {
+            cookie.value
+            for cookie in response.cookies.jar
+            if cookie.name == "wr_vid" and cookie.value
+        }
         if self.account_id and any(vid != self.account_id for vid in response_vids):
-            raise httpx.RequestError("网页响应账号不匹配，已停止本次读取。", request=response.request)
+            raise httpx.RequestError(
+                "网页响应账号不匹配，已停止本次读取。", request=response.request
+            )
         incoming = [cookie_record(cookie) for cookie in response.cookies.jar]
         # CookieJar 不返回删除指令；保留过期墓碑，阻止旧凭据在重启后复活。
         for header in response.headers.get_list("set-cookie"):
@@ -85,7 +117,11 @@ class WebSessionState:
                 if name not in {"wr_vid", "wr_skey", "wr_rt", "wr_ql"}:
                     continue
                 try:
-                    expires = parsedate_to_datetime(morsel["expires"]).timestamp() if morsel["expires"] else None
+                    expires = (
+                        parsedate_to_datetime(morsel["expires"]).timestamp()
+                        if morsel["expires"]
+                        else None
+                    )
                 except (ValueError, TypeError):
                     expires = None
                 try:
@@ -98,17 +134,30 @@ class WebSessionState:
                     request_path = response.request.url.raw_path.split(b"?", 1)[0].decode("ascii")
                     default_path = request_path.rpartition("/")[0] or "/"
                     path = morsel["path"] if morsel["path"].startswith("/") else default_path
-                    incoming.append({"name": name, "value": "", "domain": morsel["domain"] or response.request.url.host,
-                                     "path": path, "expires": 0,
-                                     "secure": bool(morsel["secure"]), "domain_specified": bool(morsel["domain"])})
+                    incoming.append(
+                        {
+                            "name": name,
+                            "value": "",
+                            "domain": morsel["domain"] or response.request.url.host,
+                            "path": path,
+                            "expires": 0,
+                            "secure": bool(morsel["secure"]),
+                            "domain_specified": bool(morsel["domain"]),
+                        }
+                    )
         changed = False
         for item in incoming:
             if item["name"] not in {"wr_vid", "wr_skey", "wr_rt", "wr_ql"}:
                 continue
             identity = cookie_identity(item)
-            previous = next((existing for existing in self.cookies if cookie_identity(existing) == identity), None)
+            previous = next(
+                (existing for existing in self.cookies if cookie_identity(existing) == identity),
+                None,
+            )
             if previous != item:
-                self.cookies[:] = [existing for existing in self.cookies if cookie_identity(existing) != identity]
+                self.cookies[:] = [
+                    existing for existing in self.cookies if cookie_identity(existing) != identity
+                ]
                 self.cookies.append(item)
                 changed = True
         if changed:

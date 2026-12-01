@@ -1,7 +1,7 @@
 """失败时长在同一存储实例中保留原会话身份，不随阅读器移除丢失。"""
 
-from pathlib import Path
 import sqlite3
+from pathlib import Path
 
 import pytest
 
@@ -26,10 +26,17 @@ def test_next_reader_checkpoint_retries_original_session_snapshot(tmp_path: Path
     store.time_checkpoint("new-session", TimeInterval("new", "a", "book", "chapter-2", 1))
     old, new = store.time_intervals("a", "book")
     assert (old.interval_id, old.chapter_uid, old.anchor, old.seconds, old.status) == (
-        "old", "chapter-1", "old-anchor", 2.5, "local")
+        "old",
+        "chapter-1",
+        "old-anchor",
+        2.5,
+        "local",
+    )
     assert new.chapter_uid == "chapter-2"
     assert not store.unsaved_time
     store.flush_time_checkpoints()
     assert len(store.time_intervals("a", "book")) == 2
     with sqlite3.connect(store.path) as database:
-        assert database.execute("SELECT session_id FROM reading_time WHERE interval_id='old'").fetchone() == ("old-session",)
+        assert database.execute(
+            "SELECT session_id FROM reading_time WHERE interval_id='old'"
+        ).fetchone() == ("old-session",)

@@ -120,7 +120,8 @@ class PageMap:
     def visible_annotations(self, page: int, top: float, bottom: float) -> list[Annotation]:
         """返回 page 内与像素区间 top/bottom 相交的可交互注释，保持阅读顺序。"""
         return [
-            item for item in self.annotations
+            item
+            for item in self.annotations
             if item.page == page and (item.top + max(item.height, 1.0)) > top and item.top < bottom
         ]
 
@@ -138,7 +139,9 @@ class PageMap:
         candidates = [span for span in self.spans if span.page == page]
         if not candidates:
             return None
-        first = next((span for span in candidates if not span.run_id.startswith("i")), candidates[0])
+        first = next(
+            (span for span in candidates if not span.run_id.startswith("i")), candidates[0]
+        )
         return ContentAnchor(first.run_id, first.start, self.revision)
 
     @cached_property
@@ -148,33 +151,64 @@ class PageMap:
         for index, span in enumerate(self.spans):
             key = span.page, span.line if span.line >= 0 else -index - 1
             groups.setdefault(key, []).append(span)
-        return {key: VisibleLine(ContentAnchor(parts[0].run_id, parts[0].start, self.revision), parts[0].page,
-                            min(part.top for part in parts), max(part.bottom for part in parts),
-                            sum(part.nonblank_characters for part in parts)) for key, parts in groups.items()}
+        return {
+            key: VisibleLine(
+                ContentAnchor(parts[0].run_id, parts[0].start, self.revision),
+                parts[0].page,
+                min(part.top for part in parts),
+                max(part.bottom for part in parts),
+                sum(part.nonblank_characters for part in parts),
+            )
+            for key, parts in groups.items()
+        }
 
     def visible_lines(self, page: int, top: float, bottom: float) -> list[VisibleLine]:
         """返回 page 内与像素区间 top/bottom 相交的最终行，不按页比例估计字符。"""
-        return [line for line in self._lines.values() if line.page == page and line.bottom > top and line.top < bottom]
+        return [
+            line
+            for line in self._lines.values()
+            if line.page == page and line.bottom > top and line.top < bottom
+        ]
 
     def readable_images(self, page: int, top: float, bottom: float) -> list[PageSpan]:
         """返回 page 中与实际视口 top/bottom 相交的成功图片；缺图占位不计入。"""
-        return [span for span in self.spans if span.page == page and span.image_kind == "image"
-                and span.bottom > top and span.top < bottom]
+        return [
+            span
+            for span in self.spans
+            if span.page == page
+            and span.image_kind == "image"
+            and span.bottom > top
+            and span.top < bottom
+        ]
 
     def line_for(self, anchor: ContentAnchor) -> VisibleLine:
         """定位实际包含 anchor 的布局行；版本不符或内容不可见时拒绝猜测。"""
         page = self.locate(anchor)
-        index, span = next((index, span) for index, span in enumerate(self.spans)
-                           if span.page == page and span.run_id == anchor.run_id
-                           and span.start <= anchor.text_offset < span.end)
+        index, span = next(
+            (index, span)
+            for index, span in enumerate(self.spans)
+            if span.page == page
+            and span.run_id == anchor.run_id
+            and span.start <= anchor.text_offset < span.end
+        )
         return self._lines[page, span.line if span.line >= 0 else -index - 1]
 
     @cached_property
     def characters(self) -> list[CharacterBox]:
         """保留实际显示的字素顺序和源身份，图片不作为文字光标停靠点。"""
-        return [CharacterBox(ContentAnchor(span.run_id, int(cell["start"]), self.revision), int(cell["end"]),
-                             span.page, float(cell["x"]), float(cell["top"]), float(cell["width"]), float(cell["height"]))
-                for span in self.spans for cell in span.cells]
+        return [
+            CharacterBox(
+                ContentAnchor(span.run_id, int(cell["start"]), self.revision),
+                int(cell["end"]),
+                span.page,
+                float(cell["x"]),
+                float(cell["top"]),
+                float(cell["width"]),
+                float(cell["height"]),
+            )
+            for span in self.spans
+            for cell in span.cells
+        ]
 
     @cached_property
     def _character_indices(self) -> dict[ContentAnchor, int]:
@@ -188,8 +222,15 @@ class PageMap:
         index = self._character_indices.get(anchor)
         if index is not None:
             return self.characters[index]
-        return next((cell for cell in self.characters if cell.anchor.run_id == anchor.run_id
-                     and cell.anchor.text_offset <= anchor.text_offset < cell.end), None)
+        return next(
+            (
+                cell
+                for cell in self.characters
+                if cell.anchor.run_id == anchor.run_id
+                and cell.anchor.text_offset <= anchor.text_offset < cell.end
+            ),
+            None,
+        )
 
     def adjacent_character(self, anchor: ContentAnchor, offset: int) -> CharacterBox | None:
         """沿实际字素顺序从 anchor 移动 offset；边界不猜测其他章节内容。"""

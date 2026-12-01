@@ -13,7 +13,12 @@ class ImageCache:
     def __init__(self, root: Path, document: ChapterDocument) -> None:
         """root 为缓存根目录，document 确定账号和正文版本范围。"""
         self.directory = root / "v1"
-        for value in (document.book.account_id, document.book.book_id, document.chapter.uid, document.revision):
+        for value in (
+            document.book.account_id,
+            document.book.book_id,
+            document.chapter.uid,
+            document.revision,
+        ):
             self.directory /= sha256(value.encode()).hexdigest()
 
     def path(self, reference: str) -> Path:

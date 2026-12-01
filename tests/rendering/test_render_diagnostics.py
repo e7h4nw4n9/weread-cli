@@ -9,15 +9,25 @@ import pytest
 from weread_tui.rendering import graphics_render
 
 
-@pytest.mark.parametrize(("output", "code", "stage"), [
-    (b"", 0, "render.empty"), (b"[]", 0, "render.result"),
-    (b"not-json", 0, "render.result"), (b'{"error":"secret"}', 0, "render.worker_error"),
-    (b'{"error":"secret"}', 1, "render.worker_error"),
-    (b"", 1, "render.exit"), (b"", -9, "render.signal"),
-    (b'{"page_count": "bad", "spans": []}', 0, "render.result"),
-])
+@pytest.mark.parametrize(
+    ("output", "code", "stage"),
+    [
+        (b"", 0, "render.empty"),
+        (b"[]", 0, "render.result"),
+        (b"not-json", 0, "render.result"),
+        (b'{"error":"secret"}', 0, "render.worker_error"),
+        (b'{"error":"secret"}', 1, "render.worker_error"),
+        (b"", 1, "render.exit"),
+        (b"", -9, "render.signal"),
+        (b'{"page_count": "bad", "spans": []}', 0, "render.result"),
+    ],
+)
 async def test_render_fault_classification(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, output: bytes, code: int, stage: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    output: bytes,
+    code: int,
+    stage: str,
 ) -> None:
     """output/code 模拟进程结果，stage 是期望的安全诊断分类。"""
     stages: list[str] = []
@@ -66,7 +76,9 @@ async def test_render_fault_classification(
         return Process()
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-    monkeypatch.setattr(graphics_render, "failure", lambda name, error, **metadata: stages.append(name))
+    monkeypatch.setattr(
+        graphics_render, "failure", lambda name, error, **metadata: stages.append(name)
+    )
     session = graphics_render.RenderSession(tmp_path)
     try:
         with pytest.raises(graphics_render.RenderError) as error:
@@ -86,7 +98,9 @@ async def test_spawn_failure_is_reported(tmp_path: Path, monkeypatch: pytest.Mon
         raise OSError("secret")
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-    monkeypatch.setattr(graphics_render, "failure", lambda name, error, **metadata: stages.append(name))
+    monkeypatch.setattr(
+        graphics_render, "failure", lambda name, error, **metadata: stages.append(name)
+    )
     session = graphics_render.RenderSession(tmp_path)
     try:
         with pytest.raises(graphics_render.RenderError):
@@ -96,7 +110,9 @@ async def test_spawn_failure_is_reported(tmp_path: Path, monkeypatch: pytest.Mon
         await session.close()
 
 
-async def test_normal_cancellation_is_not_a_fault(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_normal_cancellation_is_not_a_fault(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """tmp_path 隔离缓存；创建任务被正常取消时不得写故障日志。"""
     stages: list[str] = []
     started = asyncio.Event()
@@ -147,7 +163,9 @@ async def test_normal_cancellation_is_not_a_fault(tmp_path: Path, monkeypatch: p
         return Process()
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-    monkeypatch.setattr(graphics_render, "failure", lambda name, error, **metadata: stages.append(name))
+    monkeypatch.setattr(
+        graphics_render, "failure", lambda name, error, **metadata: stages.append(name)
+    )
     session = graphics_render.RenderSession(tmp_path)
     task = asyncio.create_task(session._run({"action": "paginate"}))
     try:
@@ -160,7 +178,9 @@ async def test_normal_cancellation_is_not_a_fault(tmp_path: Path, monkeypatch: p
         await session.close()
 
 
-def test_render_environment_propagates_log_level(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_render_environment_propagates_log_level(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """render_environment 透传当前生效日志等级至 WEREAD_LOG_LEVEL。"""
     from weread_tui.core import diagnostics
 
@@ -171,23 +191,34 @@ def test_render_environment_propagates_log_level(tmp_path: Path, monkeypatch: py
     assert graphics_render.render_environment()[diagnostics.LOG_LEVEL_ENV] == "debug"
 
 
-@pytest.mark.parametrize(("level_name", "expect_native"), [
-    ("debug", True),
-    ("warning", False),
-])
+@pytest.mark.parametrize(
+    ("level_name", "expect_native"),
+    [
+        ("debug", True),
+        ("warning", False),
+    ],
+)
 def test_render_worker_reads_log_level_from_environment(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, level_name: str, expect_native: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    level_name: str,
+    expect_native: bool,
 ) -> None:
     """render_worker 按 WEREAD_LOG_LEVEL 同步日志级别，控制 render.native 阶段日志。"""
     import io
     import json
     import sys
+
     from weread_tui.core import diagnostics
     from weread_tui.rendering import render_worker
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv(diagnostics.LOG_LEVEL_ENV, level_name)
-    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"action": "rasterize", "directory": str(tmp_path), "index": 0})))
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        io.StringIO(json.dumps({"action": "rasterize", "directory": str(tmp_path), "index": 0})),
+    )
     monkeypatch.setattr(render_worker, "rasterize", lambda directory, index: None)
 
     render_worker.main()

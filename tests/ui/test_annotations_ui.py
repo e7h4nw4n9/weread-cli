@@ -26,6 +26,7 @@ from weread_tui.weread.provider import WereadProvider
 
 def _make_provider(tmp_path: Path) -> WereadProvider:
     """构建仅响应原书样式为空的隔离 WereadProvider，不访问真实网络。"""
+
     def respond(request: httpx.Request) -> httpx.Response:
         if request.method == "GET":
             state = {
@@ -35,7 +36,9 @@ def _make_provider(tmp_path: Path) -> WereadProvider:
                     "currentChapter": {"chapterUid": 2},
                 }
             }
-            return httpx.Response(200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>")
+            return httpx.Response(
+                200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
+            )
         return httpx.Response(200, json={})
 
     account = AccountService(CredentialStore(), transport=httpx.MockTransport(respond))
@@ -44,6 +47,7 @@ def _make_provider(tmp_path: Path) -> WereadProvider:
 
 async def _wait_for_ready(screen: GraphicsScreen, pilot: Pilot[None]) -> None:
     """等待图形书页完成排版并显示当前帧。"""
+
     async def ready() -> None:
         while screen.rendering or screen.picture.image is None or screen.displayed_frame is None:
             await pilot.pause(0.02)
@@ -51,10 +55,17 @@ async def _wait_for_ready(screen: GraphicsScreen, pilot: Pilot[None]) -> None:
     await asyncio.wait_for(ready(), timeout=15)
 
 
-async def _wait_for_page_index(screen: GraphicsScreen, pilot: Pilot[None], expected_page: int) -> None:
+async def _wait_for_page_index(
+    screen: GraphicsScreen, pilot: Pilot[None], expected_page: int
+) -> None:
     """等待图形书页完成异步视口更新并落到 expected_page。"""
+
     async def reached() -> None:
-        while screen.rendering or screen.current_page != expected_page or screen.displayed_frame is None:
+        while (
+            screen.rendering
+            or screen.current_page != expected_page
+            or screen.displayed_frame is None
+        ):
             await pilot.pause(0.02)
 
     await asyncio.wait_for(reached(), timeout=15)
@@ -64,12 +75,14 @@ async def test_no_annotations_shows_notice_without_entering_hint_mode(tmp_path: 
     """当前视口仅有不可交互标记（情况 3）时按 c 不进入选取模式并停留在阅读页。"""
     provider = _make_provider(tmp_path)
     source = (
-        '<p>普通正文<sup>[1]</sup>'
+        "<p>普通正文<sup>[1]</sup>"
         '<img alt="  " class="qqreader-footnote" src="../Images/note.png"/>'
         '<a href="#missing"><sup>[2]</sup></a>'
         '<a href="https://example.invalid">外链</a></p>'
     )
-    document = ChapterDocument(Book("reader", "1", "测试书"), Chapter("2", "第一章"), source, "epub")
+    document = ChapterDocument(
+        Book("reader", "1", "测试书"), Chapter("2", "第一章"), source, "epub"
+    )
     app = App[None]()
     async with app.run_test(size=(100, 32)) as pilot:
         screen = GraphicsScreen(provider, document, TerminalCapabilities(8, 16, True))
@@ -87,7 +100,9 @@ async def test_cross_chapter_only_page_notifies_explicit_reason(tmp_path: Path) 
     """当前页仅含跨章 .xhtml#id 链接时，按 c 不进入选取模式并给出明确跨章提示。"""
     provider = _make_provider(tmp_path)
     source = '<p>正文<a href="../Text/page_1_split_7.xhtml#c31077"><sup>[1]</sup></a></p>'
-    document = ChapterDocument(Book("reader", "1", "测试书"), Chapter("2", "第一章"), source, "epub")
+    document = ChapterDocument(
+        Book("reader", "1", "测试书"), Chapter("2", "第一章"), source, "epub"
+    )
     notices: list[str] = []
     app = App[None]()
     async with app.run_test(size=(100, 32)) as pilot:
@@ -102,20 +117,28 @@ async def test_cross_chapter_only_page_notifies_explicit_reason(tmp_path: Path) 
         assert notices == ["当前页注释为跨章链接，暂不支持跨章跳转。"]
 
 
-async def test_c_key_hint_mode_escape_cancels_and_opens_scrollable_popup_modal(tmp_path: Path) -> None:
+async def test_c_key_hint_mode_escape_cancels_and_opens_scrollable_popup_modal(
+    tmp_path: Path,
+) -> None:
     """按 c 显示角标，拦截误按键，Esc 仅取消选取；输入角标可打开居中可滚动注释弹窗。"""
     provider = _make_provider(tmp_path)
-    long_note = "\n".join(f"第 {index} 行详细注释内容，用于验证弹窗滚动。" for index in range(1, 45))
+    long_note = "\n".join(
+        f"第 {index} 行详细注释内容，用于验证弹窗滚动。" for index in range(1, 45)
+    )
     source = (
         f'<p>正文一<img alt="{long_note}" class="qqreader-footnote" src="../Images/note.png"/>'
         '正文二<a href="#hidden-note"><sup>[2]</sup></a>'
         '<a href="#missing"><sup>[3]</sup></a></p>'
         '<aside id="hidden-note" style="display: none;">隐藏的 EPUB3 注释正文 [含方括号]</aside>'
     )
-    document = ChapterDocument(Book("reader", "1", "测试书"), Chapter("2", "第一章"), source, "epub")
+    document = ChapterDocument(
+        Book("reader", "1", "测试书"), Chapter("2", "第一章"), source, "epub"
+    )
     app = App[None]()
     async with app.run_test(size=(90, 26)) as pilot:
-        screen = GraphicsScreen(provider, document, TerminalCapabilities(8, 16, True), reading_clock=ReadingClock())
+        screen = GraphicsScreen(
+            provider, document, TerminalCapabilities(8, 16, True), reading_clock=ReadingClock()
+        )
         await app.push_screen(screen)
         await _wait_for_ready(screen, pilot)
 
@@ -180,7 +203,9 @@ async def test_c_key_hint_mode_escape_cancels_and_opens_scrollable_popup_modal(t
         assert app.screen is screen
 
 
-async def test_jump_annotation_preserves_progress_supports_nested_stack_and_returns_across_reflow(tmp_path: Path) -> None:
+async def test_jump_annotation_preserves_progress_supports_nested_stack_and_returns_across_reflow(
+    tmp_path: Path,
+) -> None:
     """情况 2 跳转不覆写本地/云端进度，支持嵌套跳转与字号重排后通过 Backspace/Ctrl+o 逐级精确返回。"""
     provider = _make_provider(tmp_path)
     book = Book("reader", "1", "测试书")
@@ -234,7 +259,11 @@ async def test_jump_annotation_preserves_progress_supports_nested_stack_and_retu
         await pilot.press("plus")
 
         async def reflowed() -> None:
-            while screen.rendering or screen.pages.generation == old_generation or screen.displayed_frame is None:
+            while (
+                screen.rendering
+                or screen.pages.generation == old_generation
+                or screen.displayed_frame is None
+            ):
                 await pilot.pause(0.02)
 
         await asyncio.wait_for(reflowed(), timeout=15)
@@ -278,7 +307,9 @@ async def test_double_char_hint_prefix_backspace_and_c_as_hint_key(tmp_path: Pat
         f'字<img alt="批量注释-{index}" class="qqreader-footnote" src="../Images/note.png"/>'
         for index in range(1, 37)
     )
-    document = ChapterDocument(Book("reader", "1", "测试书"), Chapter("2", "第一章"), f"<p>{markers}</p>", "epub")
+    document = ChapterDocument(
+        Book("reader", "1", "测试书"), Chapter("2", "第一章"), f"<p>{markers}</p>", "epub"
+    )
     app = App[None]()
     async with app.run_test(size=(120, 40)) as pilot:
         screen = GraphicsScreen(provider, document, TerminalCapabilities(8, 16, True))
@@ -326,6 +357,7 @@ async def test_repeated_annotation_popups_do_not_leak_kitty_storage_or_evict_boo
     from textual_image._terminal import CellSize, get_cell_size
     from textual_image.renderable import tgp as tgp_mod
     from textual_image.widget import TGPImage
+
     from weread_tui.ui import annotation_overlay as ao_mod
     from weread_tui.ui import continuous_pages as cp_mod
     from weread_tui.ui import cursor_overlay as co_mod
@@ -360,41 +392,56 @@ async def test_repeated_annotation_popups_do_not_leak_kitty_storage_or_evict_boo
         f'字<img alt="弹窗-{index}" class="qqreader-footnote" src="../Images/note.png"/>'
         for index in range(1, 49)
     )
-    document = ChapterDocument(Book("reader", "1", "测试书"), Chapter("2", "第一章"), f"<p>{markers}</p>", "epub")
+    document = ChapterDocument(
+        Book("reader", "1", "测试书"), Chapter("2", "第一章"), f"<p>{markers}</p>", "epub"
+    )
     app = App[None]()
     async with app.run_test(size=(120, 42)) as pilot:
-        screen = GraphicsScreen(provider, document, TerminalCapabilities(8, 16, True, "#ffffff", "#1e1e2e"))
+        screen = GraphicsScreen(
+            provider, document, TerminalCapabilities(8, 16, True, "#ffffff", "#1e1e2e")
+        )
         await app.push_screen(screen)
         await _wait_for_ready(screen, pilot)
 
         page_widget = screen.pages.images[0]
-        page_image_id = getattr(getattr(page_widget, "_renderable", None), "terminal_image_id", None)
+        page_image_id = getattr(
+            getattr(page_widget, "_renderable", None), "terminal_image_id", None
+        )
         assert isinstance(page_image_id, int)
         assert page_image_id in live_store
 
+        orig_receive = ghostty_receive
         for cycle in range(1, 8):
             second = chr(ord("a") + (cycle - 1))
             await pilot.press("c")
             await pilot.pause(0.03)
             # 核实双字母模式按第 1 键 a 不触发删图或整页重传（零闪烁）。
             tgp_during_prefix: list[dict[str, Any]] = []
-            orig_receive = ghostty_receive
 
-            def spy_prefix(*, payload: str | None = None, **kwargs: Any) -> None:
+            def spy_prefix(
+                *,
+                payload: str | None = None,
+                captured: list[dict[str, Any]] = tgp_during_prefix,
+                **kwargs: Any,
+            ) -> None:
                 if kwargs.get("m") != 1:
-                    tgp_during_prefix.append(dict(kwargs))
+                    captured.append(dict(kwargs))
                 orig_receive(payload=payload, **kwargs)
 
             monkeypatch.setattr(tgp_mod, "_send_tgp_message", spy_prefix)
             await pilot.press("a")
             await pilot.pause(0.03)
             monkeypatch.setattr(tgp_mod, "_send_tgp_message", orig_receive)
-            assert tgp_during_prefix == [], f"第 {cycle} 轮双字母首按触发了图像删改/重传：{tgp_during_prefix}"
+            assert tgp_during_prefix == [], (
+                f"第 {cycle} 轮双字母首按触发了图像删改/重传：{tgp_during_prefix}"
+            )
             await pilot.press(second)
             await pilot.pause(0.03)
             assert isinstance(app.screen, AnnotationModal)
             await pilot.press("escape")
             await pilot.pause(0.03)
             assert app.screen_stack[-1] is screen
-            assert page_image_id in live_store, f"第 {cycle} 轮关闭弹窗后当前书页图像 {page_image_id} 被终端缓存淘汰"
+            assert page_image_id in live_store, (
+                f"第 {cycle} 轮关闭弹窗后当前书页图像 {page_image_id} 被终端缓存淘汰"
+            )
             assert len(live_store) <= 3, f"第 {cycle} 轮存在未释放的角标图像泄漏：{live_store}"

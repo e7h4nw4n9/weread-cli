@@ -20,6 +20,7 @@ def _make_bookshelf_app(
     shelf_calls: list[int] | None = None,
 ) -> WereadApp:
     """构造带合成书架数据的应用，不访问真实网络或凭据。"""
+
     def respond(request: httpx.Request) -> httpx.Response:
         """按 request 返回认证成功与合成书架响应。"""
         if request.url.path == "/api/userInfo":
@@ -40,7 +41,11 @@ def _make_bookshelf_app(
 async def test_bookshelf_vim_paging_half_paging_and_top_bottom_navigation() -> None:
     """书架列表支持 Ctrl+f/b、PageDown/Up、Ctrl+d/u、G/End、gg/Home 且单按 g 不吞后续键。"""
     books: list[dict[str, object]] = [
-        {"bookId": f"b{index:02d}", "title": f"测试书籍 {index:02d}", "readUpdateTime": 1000 - index}
+        {
+            "bookId": f"b{index:02d}",
+            "title": f"测试书籍 {index:02d}",
+            "readUpdateTime": 1000 - index,
+        }
         for index in range(35)
     ]
     app = _make_bookshelf_app(books)
@@ -116,6 +121,7 @@ async def test_bookshelf_vim_paging_half_paging_and_top_bottom_navigation() -> N
 async def test_vim_scroll_supports_vim_paging_half_paging_and_top_bottom() -> None:
     """可复用滚动容器 VimScroll 支持 j/k、整页/半页与 G/gg 滚动。"""
     from textual.app import App, ComposeResult
+
     from weread_tui.ui.navigation import VimScroll
 
     class _ScrollHarness(App[None]):
@@ -274,10 +280,15 @@ async def test_bookshelf_search_enter_and_down_focus_filtered_list_to_open_book(
             return httpx.Response(403)
         payload = json.loads(request.content)
         if payload.get("api_name") == "/shelf/sync":
-            return httpx.Response(200, json={"books": [
-                {"bookId": "first", "title": "第一本无关书", "readUpdateTime": 500},
-                {"bookId": "target", "title": "Deep Work 深度工作", "readUpdateTime": 100},
-            ]})
+            return httpx.Response(
+                200,
+                json={
+                    "books": [
+                        {"bookId": "first", "title": "第一本无关书", "readUpdateTime": 500},
+                        {"bookId": "target", "title": "Deep Work 深度工作", "readUpdateTime": 100},
+                    ]
+                },
+            )
         if payload.get("api_name") == "/book/chapterinfo":
             opened_book_ids.append(str(payload.get("bookId")))
             return httpx.Response(200, json={"chapters": [{"chapterUid": "c1", "title": "序章"}]})
@@ -316,5 +327,3 @@ async def test_bookshelf_search_enter_and_down_focus_filtered_list_to_open_book(
         assert isinstance(app.screen, ReaderScreen)
         assert app.screen.book.book_id == "target"
         assert opened_book_ids == ["target"]
-
-

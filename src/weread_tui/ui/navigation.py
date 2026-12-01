@@ -2,9 +2,10 @@
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import ClassVar
 
 from textual import events
-from textual.binding import Binding
+from textual.binding import Binding, BindingType
 from textual.containers import VerticalScroll
 from textual.timer import Timer
 from textual.widget import Widget
@@ -51,7 +52,7 @@ class _DoubleGState:
 class NavigationList(ListView):
     """为书架与目录统一提供 Vim 移动、整页/半页翻页及顶底跳转。"""
 
-    BINDINGS = [
+    BINDINGS: ClassVar[list[BindingType]] = [
         Binding("j", "cursor_down", show=False),
         Binding("k", "cursor_up", show=False),
         Binding("ctrl+f,pagedown", "page_down", show=False),
@@ -145,7 +146,7 @@ class NavigationList(ListView):
 class VimScroll(VerticalScroll):
     """为帮助弹窗等长内容区提供统一的 Vim 行/半页/整页与顶底滚动。"""
 
-    BINDINGS = [
+    BINDINGS: ClassVar[list[BindingType]] = [
         Binding("j", "line_down", show=False),
         Binding("k", "line_up", show=False),
         Binding("ctrl+f,pagedown", "vim_page_down", show=False),
@@ -267,7 +268,9 @@ GRAPHICS_BINDINGS = [
     Binding("s", "sync", "重试同步"),
     Binding("h,left", "previous_page", "上一页", key_display="h/←"),
     Binding("l,right,space", "next_page", "下一页", key_display="l/→/Space"),
-    Binding("plus,equals_sign,shift+plus,shift+equals_sign", "font(0.1)", "增大字号", key_display="+"),
+    Binding(
+        "plus,equals_sign,shift+plus,shift+equals_sign", "font(0.1)", "增大字号", key_display="+"
+    ),
     Binding("minus", "font(-0.1)", "缩小字号", key_display="-"),
     Binding("shift+up", "spacing(0.2)", "增大行距", key_display="Shift+↑"),
     Binding("shift+down", "spacing(-0.2)", "缩小行距", key_display="Shift+↓"),
@@ -310,7 +313,9 @@ def _entries_from_bindings(
         keys = grouped.setdefault(identity, [])
         if display not in keys:
             keys.append(display)
-    return tuple(HelpEntry("/".join(keys), description) for (_, description), keys in grouped.items())
+    return tuple(
+        HelpEntry("/".join(keys), description) for (_, description), keys in grouped.items()
+    )
 
 
 def build_help_sections(current_module: str | None = None) -> list[HelpSection]:
@@ -319,12 +324,18 @@ def build_help_sections(current_module: str | None = None) -> list[HelpSection]:
         HelpSection(
             "library",
             "书架",
-            (HelpEntry("Enter", "打开选中书籍"), *_entries_from_bindings(LIBRARY_BINDINGS, exclude_actions=_COMMON_HELP_ACTIONS)),
+            (
+                HelpEntry("Enter", "打开选中书籍"),
+                *_entries_from_bindings(LIBRARY_BINDINGS, exclude_actions=_COMMON_HELP_ACTIONS),
+            ),
         ),
         HelpSection(
             "catalogue",
             "目录",
-            (HelpEntry("Enter", "从选中章节起点阅读"), *_entries_from_bindings(CATALOGUE_BINDINGS, exclude_actions=_COMMON_HELP_ACTIONS)),
+            (
+                HelpEntry("Enter", "从选中章节起点阅读"),
+                *_entries_from_bindings(CATALOGUE_BINDINGS, exclude_actions=_COMMON_HELP_ACTIONS),
+            ),
         ),
         HelpSection(
             "graphics",

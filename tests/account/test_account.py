@@ -1,17 +1,20 @@
 """通过账号服务验证凭据的独立状态。"""
 
-import httpx
-import pytest
 import asyncio
 
+import httpx
+import pytest
+
 from weread_tui.account.account import AccountService
-from weread_tui.account.credentials import Credentials
-from weread_tui.account.credentials import CredentialStore
+from weread_tui.account.credentials import Credentials, CredentialStore
 
 
 @pytest.mark.parametrize("web_expired,key_expired", [(True, False), (False, True)])
-async def test_credentials_are_validated_independently(web_expired: bool, key_expired: bool) -> None:
+async def test_credentials_are_validated_independently(
+    web_expired: bool, key_expired: bool
+) -> None:
     """两个参数分别指定网页会话和 API Key 是否失效。"""
+
     def respond(request: httpx.Request) -> httpx.Response:
         """按 request 所用的凭据返回状态，不发出远程写操作。"""
         if request.url.host == "weread.qq.com":

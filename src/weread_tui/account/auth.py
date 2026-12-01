@@ -1,9 +1,5 @@
 """扫码握手，只从已授权响应中获取网页凭据。"""
 
-from weread_tui.weread.constants import WEB_ORIGIN
-from weread_tui.weread.constants import SKILLS_PAGE
-
-
 import asyncio
 from dataclasses import dataclass
 from time import monotonic
@@ -13,7 +9,7 @@ import httpx
 
 from weread_tui.account.credentials import Credentials
 from weread_tui.account.web_session import cookie_record
-
+from weread_tui.weread.constants import WEB_ORIGIN
 
 
 class LoginError(Exception):
@@ -58,7 +54,8 @@ class LoginAttempt:
         try:
             async with asyncio.timeout(remaining):
                 response = await self.client.get(
-                    "/api/auth/getLoginInfo", params={"uid": self.uid, "otp": otp},
+                    "/api/auth/getLoginInfo",
+                    params={"uid": self.uid, "otp": otp},
                     timeout=min(60, remaining),
                 )
         except TimeoutError:
@@ -70,18 +67,27 @@ class LoginAttempt:
         response.raise_for_status()
         data = response.json()
         if data.get("webLoginVid") and data.get("accessToken"):
-            return LoginResult(credentials=Credentials(
-                vid=str(data["webLoginVid"]), skey=str(data["accessToken"]),
-                user_agent=self.client.headers.get("User-Agent", ""),
-                refresh_token=str(data.get("refreshToken", "")),
-                cookies=[cookie_record(cookie) for cookie in self.client.cookies.jar
-                         if cookie.name in {"wr_vid", "wr_skey", "wr_rt", "wr_ql"}],
-            ))
+            return LoginResult(
+                credentials=Credentials(
+                    vid=str(data["webLoginVid"]),
+                    skey=str(data["accessToken"]),
+                    user_agent=self.client.headers.get("User-Agent", ""),
+                    refresh_token=str(data.get("refreshToken", "")),
+                    cookies=[
+                        cookie_record(cookie)
+                        for cookie in self.client.cookies.jar
+                        if cookie.name in {"wr_vid", "wr_skey", "wr_rt", "wr_ql"}
+                    ],
+                )
+            )
         code = data.get("logicCode", "")
         if code in ("NEED_OTP", "OTP_NOT_MATCH"):
             message = "请输入手机上的四位验证码" if code == "NEED_OTP" else "验证码不正确，请重试"
             return LoginResult(needs_otp=True, message=message)
-        if code in ("OTP_EXPIRED", "LOGIN_TIMEOUT") or data.get("errCode", data.get("errcode")) in (-2012, -2013):
+        if code in ("OTP_EXPIRED", "LOGIN_TIMEOUT") or data.get("errCode", data.get("errcode")) in (
+            -2012,
+            -2013,
+        ):
             raise LoginError("二维码或验证码已过期，请重新扫码。")
         if code or data.get("errCode", data.get("errcode", 0)):
             raise LoginError("登录服务拒绝了本次请求，请重新扫码。")

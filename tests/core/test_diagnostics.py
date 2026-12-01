@@ -30,7 +30,9 @@ def test_log_contains_only_safe_metadata(tmp_path: Path, monkeypatch: pytest.Mon
 
 @pytest.mark.parametrize("failure_point", ["write", "rollover"])
 def test_runtime_log_failure_does_not_escape(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_point: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_point: str,
 ) -> None:
     """failure_point 复现写入及轮转故障，stderr 同时失效也不打断业务。"""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -78,14 +80,20 @@ def test_parse_and_resolve_log_level() -> None:
     assert diagnostics.resolve_log_level(level=logging.INFO) == logging.INFO
 
 
-@pytest.mark.parametrize(("level_name", "expected_stages"), [
-    ("error", {"s.err"}),
-    ("warning", {"s.err", "s.warn"}),
-    ("info", {"s.err", "s.warn", "s.info"}),
-    ("debug", {"s.err", "s.warn", "s.info", "s.dbg", "s.phase"}),
-])
+@pytest.mark.parametrize(
+    ("level_name", "expected_stages"),
+    [
+        ("error", {"s.err"}),
+        ("warning", {"s.err", "s.warn"}),
+        ("info", {"s.err", "s.warn", "s.info"}),
+        ("debug", {"s.err", "s.warn", "s.info", "s.dbg", "s.phase"}),
+    ],
+)
 def test_log_level_filtering_and_safe_metadata(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, level_name: str, expected_stages: set[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    level_name: str,
+    expected_stages: set[str],
 ) -> None:
     """level_name 控制四级过滤，failure 附加安全元数据且不泄露原始异常文本。"""
     import json

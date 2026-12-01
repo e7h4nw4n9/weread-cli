@@ -3,7 +3,6 @@
 import asyncio
 import json
 from pathlib import Path
-import sys
 from typing import Any
 
 import httpx
@@ -26,18 +25,19 @@ from weread_tui.weread.web_reader import WebSessionExpired
 def _multi_page_document() -> ChapterDocument:
     """构造稳定分为 4 页的测试章节文档。"""
     source = (
-        '<html><body>'
-        '<p>第零页开头正文</p>'
+        "<html><body>"
+        "<p>第零页开头正文</p>"
         '<p style="break-before:page">第一页中段正文</p>'
         '<p style="break-before:page">第二页目标锚点正文</p>'
         '<p style="break-before:page">第三页末尾正文</p>'
-        '</body></html>'
+        "</body></html>"
     )
     return ChapterDocument(Book("reader", "1", "测试书"), Chapter("2", "多页章"), source, "epub")
 
 
 def _empty_stylesheet_provider(tmp_path: Path) -> WereadProvider:
     """创建原书无额外 CSS 的测试数据提供者，仅保留真实协议路径。"""
+
     def respond(request: httpx.Request) -> httpx.Response:
         """返回最小网页阅读页状态与空样式。"""
         if request.method == "GET":
@@ -48,10 +48,16 @@ def _empty_stylesheet_provider(tmp_path: Path) -> WereadProvider:
                     "currentChapter": {"chapterUid": 2},
                 }
             }
-            return httpx.Response(200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>")
+            return httpx.Response(
+                200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
+            )
         return httpx.Response(200, json={})
 
-    return WereadProvider(Credentials(vid="reader", skey="session"), httpx.MockTransport(respond), tmp_path / "resources")
+    return WereadProvider(
+        Credentials(vid="reader", skey="session"),
+        httpx.MockTransport(respond),
+        tmp_path / "resources",
+    )
 
 
 def _track_worker_jobs(
@@ -85,7 +91,8 @@ def _track_worker_jobs(
 
 
 async def test_mid_chapter_anchor_renders_target_page_directly_without_wasting_first_page(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """中后段续读打开图形页时，首帧直出目标页不浪费首页出图，同进程完成归档与后续翻页。"""
     spawned, sent_jobs = _track_worker_jobs(monkeypatch)
@@ -98,12 +105,15 @@ async def test_mid_chapter_anchor_renders_target_page_directly_without_wasting_f
     first_frame_snapshot: dict[str, Any] = {}
     app = App[None]()
     async with app.run_test(size=(80, 30)) as pilot:
+
         def on_ready() -> None:
             """在首帧完成上屏瞬间采样已生成的位图与已发出的子进程动作。"""
             first_frame_snapshot["actions"] = [job["action"] for job in sent_jobs]
             first_frame_snapshot["page"] = screen.current_page
             first_frame_snapshot["has_page_0"] = (screen.session.directory / "page-0.png").exists()
-            first_frame_snapshot["has_target_page"] = (screen.session.directory / "page-2.png").is_file()
+            first_frame_snapshot["has_target_page"] = (
+                screen.session.directory / "page-2.png"
+            ).is_file()
 
         screen = GraphicsScreen(
             provider,
@@ -138,7 +148,8 @@ async def test_mid_chapter_anchor_renders_target_page_directly_without_wasting_f
 
 
 async def test_landing_end_renders_last_page_directly_and_turns_back_with_same_worker(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """以章末落点打开图形页时首帧直出末页不生成无关首页，向前回翻复用同一长驻进程。"""
     spawned, sent_jobs = _track_worker_jobs(monkeypatch)
@@ -148,12 +159,15 @@ async def test_landing_end_renders_last_page_directly_and_turns_back_with_same_w
     first_frame_snapshot: dict[str, Any] = {}
     app = App[None]()
     async with app.run_test(size=(80, 30)) as pilot:
+
         def on_ready() -> None:
             """采样章末落点首帧上屏瞬间的状态。"""
             first_frame_snapshot["actions"] = [job["action"] for job in sent_jobs]
             first_frame_snapshot["page"] = screen.current_page
             first_frame_snapshot["has_page_0"] = (screen.session.directory / "page-0.png").exists()
-            first_frame_snapshot["has_last_page"] = (screen.session.directory / "page-3.png").is_file()
+            first_frame_snapshot["has_last_page"] = (
+                screen.session.directory / "page-3.png"
+            ).is_file()
 
         screen = GraphicsScreen(
             provider,
@@ -184,7 +198,8 @@ async def test_landing_end_renders_last_page_directly_and_turns_back_with_same_w
 
 
 async def test_shared_worker_passed_to_graphics_screen_survives_unmount(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """外部传入共享长驻子进程句柄时，关闭单章图形页不得销毁该共享进程，供跨章复用。"""
     spawned, _ = _track_worker_jobs(monkeypatch)
@@ -218,7 +233,8 @@ async def test_shared_worker_passed_to_graphics_screen_survives_unmount(
 
 
 async def test_first_render_skips_debounce_while_reflow_preserves_debounce(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """首次进入章节零防抖立即启动排版；已有显示内容后的连续重排保留 120ms 防抖合并输入。"""
     spawned, sent_jobs = _track_worker_jobs(monkeypatch)
@@ -265,7 +281,8 @@ async def test_first_render_skips_debounce_while_reflow_preserves_debounce(
 
 
 async def test_images_and_stylesheet_are_fetched_concurrently(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """排版前并发获取正文插图与原书样式，双方应同时启动而非串行等待。"""
     images_started = asyncio.Event()
@@ -278,7 +295,9 @@ async def test_images_and_stylesheet_are_fetched_concurrently(
         await asyncio.wait_for(stylesheet_started.wait(), timeout=1.5)
         return ImageResources()
 
-    async def concurrent_stylesheet(document: ChapterDocument, *, prefer_cache: bool = False) -> str:
+    async def concurrent_stylesheet(
+        document: ChapterDocument, *, prefer_cache: bool = False
+    ) -> str:
         """进入后等待插图请求同时启动，若串行则会超时失败。"""
         stylesheet_started.set()
         await asyncio.wait_for(images_started.wait(), timeout=1.5)
@@ -301,9 +320,13 @@ async def test_images_and_stylesheet_are_fetched_concurrently(
         await pilot.press("escape")
 
 
-@pytest.mark.parametrize("scenario", ["stylesheet_failed", "images_missing", "both_degraded", "session_expired"])
+@pytest.mark.parametrize(
+    "scenario", ["stylesheet_failed", "images_missing", "both_degraded", "session_expired"]
+)
 async def test_concurrent_asset_fetch_preserves_single_side_degradation_semantics(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
 ) -> None:
     """并发准备插图与样式时，单边失败、双边降级与会话过期语义应保持与原契约一致。"""
     images_started = asyncio.Event()
@@ -356,7 +379,10 @@ async def test_concurrent_asset_fetch_preserves_single_side_degradation_semantic
             if scenario in ("stylesheet_failed", "both_degraded"):
                 assert screen.stylesheet == "" and screen.stylesheet_failed is True
             else:
-                assert screen.stylesheet == "p { text-indent: 1em; }" and screen.stylesheet_failed is False
+                assert (
+                    screen.stylesheet == "p { text-indent: 1em; }"
+                    and screen.stylesheet_failed is False
+                )
             if scenario in ("images_missing", "both_degraded"):
                 assert screen.resources.missing == ["missing.png"]
             else:

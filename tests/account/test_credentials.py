@@ -3,8 +3,7 @@
 from keyring.backend import KeyringBackend
 from keyring.errors import KeyringError
 
-from weread_tui.account.credentials import Credentials
-from weread_tui.account.credentials import CredentialStore
+from weread_tui.account.credentials import Credentials, CredentialStore
 
 
 class MemoryKeyring(KeyringBackend):
@@ -42,6 +41,7 @@ def test_new_store_restores_saved_credentials() -> None:
 
 def test_keychain_failure_keeps_credentials_in_memory() -> None:
     """系统存储拒绝写入时当前账号仍可使用，并给出明确提示。"""
+
     class LockedKeyring(MemoryKeyring):
         """模拟系统 Keychain 写入被拒绝。"""
 

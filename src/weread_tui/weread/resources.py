@@ -1,10 +1,10 @@
 """从章节元数据允许的资源包或同源图片获取插图。"""
 
 import asyncio
-from contextlib import AsyncExitStack
 import io
 import tarfile
 import zipfile
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urljoin, urlsplit
@@ -12,17 +12,13 @@ from urllib.parse import unquote, urljoin, urlsplit
 import httpx
 from PIL import Image
 
-from weread_tui.weread.constants import WEB_ORIGIN
-from weread_tui.weread.chapter_protocol import ContentError
-from weread_tui.weread.chapter_protocol import encode_id
-from weread_tui.reading.document import ImageReference
-from weread_tui.reading.document import parse_content
-from weread_tui.storage.image_cache import ImageCache
 from weread_tui.core.diagnostics import debug, failure, warning
 from weread_tui.core.models import ChapterDocument
-from weread_tui.weread.web_reader import WebSessionExpired
-from weread_tui.weread.web_reader import check_response
-from weread_tui.weread.web_reader import check_service_error
+from weread_tui.reading.document import ImageReference, parse_content
+from weread_tui.storage.image_cache import ImageCache
+from weread_tui.weread.chapter_protocol import ContentError, encode_id
+from weread_tui.weread.constants import WEB_ORIGIN
+from weread_tui.weread.web_reader import WebSessionExpired, check_response, check_service_error
 
 MAX_RESOURCE_BYTES = 64 * 1024 * 1024
 MAX_IMAGE_PIXELS = 16_000_000
@@ -135,8 +131,12 @@ async def download_image_resource(
         parsed = urlsplit(url)
         host = parsed.hostname or ""
         is_weread_host = host == "weread.qq.com" or host.endswith(".weread.qq.com")
-        if parsed.scheme != "https" or not (host in allowed_hosts or host in WEREAD_IMAGE_HOSTS or is_weread_host):
-            raise ContentError(f"图片地址不在当前章节允许范围（{parsed.scheme or '相对引用'}://{host}）。")
+        if parsed.scheme != "https" or not (
+            host in allowed_hosts or host in WEREAD_IMAGE_HOSTS or is_weread_host
+        ):
+            raise ContentError(
+                f"图片地址不在当前章节允许范围（{parsed.scheme or '相对引用'}://{host}）。"
+            )
         headers = {"Referer": referer}
         if is_weread_host:
             cookie_header = _same_origin_cookie_header(same_origin_cookies, url)
@@ -166,7 +166,11 @@ async def load_images(
     downloader: httpx.AsyncClient | None = None,
 ) -> ImageResources:
     """用 client 查询 document 的资源位置，cache_root 保存已验证图片；tar_cache 按书复用索引，downloader 复用无凭据池。"""
-    references = list(dict.fromkeys(block.src for block in parse_content(document) if isinstance(block, ImageReference)))
+    references = list(
+        dict.fromkeys(
+            block.src for block in parse_content(document) if isinstance(block, ImageReference)
+        )
+    )
     result = ImageResources()
     cache = ImageCache(cache_root, document)
     for reference in references:
@@ -174,15 +178,23 @@ async def load_images(
         if path is not None:
             result.paths[reference] = path
     missing = [reference for reference in references if reference not in result.paths]
-    debug("render.images.cache", book_id=document.book.book_id, chapter_uid=document.chapter.uid,
-          total=len(references), cached=len(result.paths), pending=len(missing))
+    debug(
+        "render.images.cache",
+        book_id=document.book.book_id,
+        chapter_uid=document.chapter.uid,
+        total=len(references),
+        cached=len(result.paths),
+        pending=len(missing),
+    )
     if not missing:
         return result
     referer = f"{WEB_ORIGIN}/web/reader/{encode_id(document.book.book_id)}k{encode_id(document.chapter.uid)}"
     try:
         book_tars = tar_cache.get(document.book.book_id) if tar_cache is not None else None
         if book_tars is None:
-            response = await client.post("/web/book/chapterInfos", json={"bookIds": [document.book.book_id], "synckeys": [0]})
+            response = await client.post(
+                "/web/book/chapterInfos", json={"bookIds": [document.book.book_id], "synckeys": [0]}
+            )
             check_response(response)
             records = response.json()
             if isinstance(records, dict):
@@ -193,7 +205,9 @@ async def load_images(
             book_tars = {}
             for record in records:
                 if str(record["bookId"]) == document.book.book_id:
-                    chapters = record.get("updated", record.get("chapterInfos", record.get("chapters", [])))
+                    chapters = record.get(
+                        "updated", record.get("chapterInfos", record.get("chapters", []))
+                    )
                     for chapter in chapters:
                         book_tars[str(chapter["chapterUid"])] = str(chapter.get("tar") or "")
             if tar_cache is not None and book_tars:
@@ -216,13 +230,31 @@ async def load_images(
             if tar_url:
                 try:
                     data = await download_image_resource(
-                        active_downloader, tar_url, hosts, referer, same_origin_cookies=same_origin_cookies,
+                        active_downloader,
+                        tar_url,
+                        hosts,
+                        referer,
+                        same_origin_cookies=same_origin_cookies,
                     )
-                    packed = await asyncio.to_thread(archive_images, data, {resource_name(ref) for ref in missing})
-                except (httpx.HTTPError, OSError, ValueError, tarfile.TarError, zipfile.BadZipFile) as error:
-                    warning("render.images.tar", book_id=document.book.book_id, chapter_uid=document.chapter.uid,
-                            reason=_classify_image_error(error, archive=True), exception=type(error).__name__,
-                            status_code=_http_status(error), host=urlsplit(tar_url).hostname or "")
+                    packed = await asyncio.to_thread(
+                        archive_images, data, {resource_name(ref) for ref in missing}
+                    )
+                except (
+                    httpx.HTTPError,
+                    OSError,
+                    ValueError,
+                    tarfile.TarError,
+                    zipfile.BadZipFile,
+                ) as error:
+                    warning(
+                        "render.images.tar",
+                        book_id=document.book.book_id,
+                        chapter_uid=document.chapter.uid,
+                        reason=_classify_image_error(error, archive=True),
+                        exception=type(error).__name__,
+                        status_code=_http_status(error),
+                        host=urlsplit(tar_url).hostname or "",
+                    )
                     result.warning = "资源包不可用，已尝试正文中的允许范围图片地址。"
             semaphore = asyncio.Semaphore(MAX_IMAGE_CONCURRENCY)
 
@@ -233,13 +265,21 @@ async def load_images(
                         image_data = packed.get(resource_name(reference))
                         if image_data is None:
                             image_data = await download_image_resource(
-                                active_downloader, reference, hosts, WEB_ORIGIN + "/",
+                                active_downloader,
+                                reference,
+                                hosts,
+                                WEB_ORIGIN + "/",
                                 same_origin_cookies=same_origin_cookies,
                             )
                         await asyncio.to_thread(verify_image, image_data)
                         saved_path = await asyncio.to_thread(cache.save, reference, image_data)
                         return reference, saved_path, ""
-                    except (httpx.HTTPError, OSError, ValueError, Image.DecompressionBombError) as error:
+                    except (
+                        httpx.HTTPError,
+                        OSError,
+                        ValueError,
+                        Image.DecompressionBombError,
+                    ) as error:
                         if isinstance(error, ContentError):
                             item_warning = str(error)
                         elif isinstance(error, httpx.HTTPStatusError):
@@ -248,10 +288,17 @@ async def load_images(
                             item_warning = f"图片获取或解码失败（{type(error).__name__}）。"
                         # 仅保留协议、域名与扩展名，绝不记录完整图片路径、文件名或查询参数。
                         parsed = urlsplit(reference)
-                        warning("render.images.item", book_id=document.book.book_id, chapter_uid=document.chapter.uid,
-                                reason=_classify_image_error(error), exception=type(error).__name__,
-                                status_code=_http_status(error), scheme=parsed.scheme or "relative",
-                                host=parsed.hostname or "", suffix=Path(unquote(parsed.path)).suffix.lower())
+                        warning(
+                            "render.images.item",
+                            book_id=document.book.book_id,
+                            chapter_uid=document.chapter.uid,
+                            reason=_classify_image_error(error),
+                            exception=type(error).__name__,
+                            status_code=_http_status(error),
+                            scheme=parsed.scheme or "relative",
+                            host=parsed.hostname or "",
+                            suffix=Path(unquote(parsed.path)).suffix.lower(),
+                        )
                         return reference, None, item_warning
 
             outcomes = await asyncio.gather(*(fetch_one(reference) for reference in missing))
@@ -262,8 +309,21 @@ async def load_images(
                     result.warning = item_warning
     except WebSessionExpired:
         raise
-    except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError, tarfile.TarError, zipfile.BadZipFile) as error:
-        failure("render.images.fetch", error, book_id=document.book.book_id, chapter_uid=document.chapter.uid)
+    except (
+        httpx.HTTPError,
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        tarfile.TarError,
+        zipfile.BadZipFile,
+    ) as error:
+        failure(
+            "render.images.fetch",
+            error,
+            book_id=document.book.book_id,
+            chapter_uid=document.chapter.uid,
+        )
         result.warning = "章节资源暂时不可用，未将图片缺失视为完整加载成功。"
     result.missing = [reference for reference in references if reference not in result.paths]
     return result

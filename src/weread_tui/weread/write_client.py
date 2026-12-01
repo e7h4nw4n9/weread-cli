@@ -13,9 +13,12 @@ from weread_tui.weread.write_protocol import WriteContext
 
 async def renew_session(client: httpx.AsyncClient, target_path: str) -> dict[str, Any]:
     """使用 client 单次执行官网正常续期；target_path 为待验证接口，返回回执并保留响应 Cookie。"""
-    response = await client.post("/web/login/renewal",
+    response = await client.post(
+        "/web/login/renewal",
         json={"rq": quote(target_path, safe="-_.!~*'()"), "ql": client.cookies.get("wr_ql") == "1"},
-        headers={"Origin": "https://weread.qq.com", "Referer": "https://weread.qq.com/"}, follow_redirects=False)
+        headers={"Origin": "https://weread.qq.com", "Referer": "https://weread.qq.com/"},
+        follow_redirects=False,
+    )
     response.raise_for_status()
     data: dict[str, Any] = response.json()
     return data
@@ -26,7 +29,11 @@ async def matching_account(client: httpx.AsyncClient, api_key: str) -> bool:
     response = await client.get("/api/skills/apikeyGet", params={"only_show": "1"})
     response.raise_for_status()
     data = response.json()
-    return bool(api_key) and data.get("apikey") == api_key and not data.get("errcode", data.get("errCode", 0))
+    return (
+        bool(api_key)
+        and data.get("apikey") == api_key
+        and not data.get("errcode", data.get("errCode", 0))
+    )
 
 
 @dataclass(frozen=True)
@@ -47,11 +54,17 @@ class WriteClient:
         self.context = context
         self.referer = f"https://weread.qq.com/web/reader/{encode_id(context.book_id)}k{encode_id(context.chapter_uid)}"
 
-    async def _post(self, path: str, body: dict[str, Any], identifier: str | None = None) -> WriteResult:
+    async def _post(
+        self, path: str, body: dict[str, Any], identifier: str | None = None
+    ) -> WriteResult:
         """向 path 单次发送 body；identifier 指定创建操作必须返回的云端标识。"""
         try:
-            response = await self.client.post(path, json=body,
-                headers={"Referer": self.referer, "Origin": "https://weread.qq.com"}, follow_redirects=False)
+            response = await self.client.post(
+                path,
+                json=body,
+                headers={"Referer": self.referer, "Origin": "https://weread.qq.com"},
+                follow_redirects=False,
+            )
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
             return WriteResult("not_sent")
         except httpx.RequestError:
@@ -74,9 +87,14 @@ class WriteClient:
     def annotation_fields(self, range_value: str) -> dict[str, Any]:
         """按当前章节身份建立 range_value 的批注字段，不猜测章节序号或版本。"""
         context = self.context
-        return {"bookId": context.book_id, "chapterUid": int(context.chapter_uid),
-                "chapterIdx": context.chapter_idx, "bookVersion": context.book_version,
-                "type": 1, "range": range_value}
+        return {
+            "bookId": context.book_id,
+            "chapterUid": int(context.chapter_uid),
+            "chapterIdx": context.chapter_idx,
+            "bookVersion": context.book_version,
+            "type": 1,
+            "range": range_value,
+        }
 
     async def add_highlight(self, range_value: str, text: str) -> WriteResult:
         """给 range_value 的原文 text 新建波浪线，成功需要云端 bookmarkId。"""
@@ -88,7 +106,9 @@ class WriteClient:
         """删除调用者已确认属于本次验证的 bookmark_id，不执行范围清空。"""
         return await self._post("/web/book/removeBookmark", {"bookmarkId": bookmark_id})
 
-    async def add_thought(self, range_value: str, abstract: str, content: str, *, private: bool) -> WriteResult:
+    async def add_thought(
+        self, range_value: str, abstract: str, content: str, *, private: bool
+    ) -> WriteResult:
         """给 range_value 的 abstract 写 content，private 决定是否发送私密标志。"""
         body = self.annotation_fields(range_value)
         body.pop("chapterIdx")

@@ -18,7 +18,9 @@ def test_assign_hint_labels_uses_single_keys_then_prefix_free_pairs() -> None:
         labels = assign_hint_labels(count)
         assert len(labels) == count
         assert len(set(labels)) == count
-        assert not any(other.startswith(item) for item in labels for other in labels if item != other)
+        assert not any(
+            other.startswith(item) for item in labels for other in labels if item != other
+        )
 
     thirty_five = assign_hint_labels(35)
     assert all(len(label) == 1 for label in thirty_five)
@@ -29,7 +31,9 @@ def test_assign_hint_labels_uses_single_keys_then_prefix_free_pairs() -> None:
     assert thirty_six[:2] == ["aa", "ab"]
 
 
-async def test_qqreader_footnote_extracts_popup_annotation_and_preserves_anchors(tmp_path: Path) -> None:
+async def test_qqreader_footnote_extracts_popup_annotation_and_preserves_anchors(
+    tmp_path: Path,
+) -> None:
     """情况 1：非空 qqreader-footnote 提取为弹窗注释，且不破坏原文锚点与有效插图统计。"""
     source = '<p>前文<img alt="详细注释文本" class="qqreader-footnote" src="../Images/note.png"/>后文</p>'
     prepared = prepare_document(source)
@@ -57,10 +61,12 @@ async def test_qqreader_footnote_extracts_popup_annotation_and_preserves_anchors
         await session.close()
 
 
-async def test_anchor_links_resolve_jump_hidden_popup_and_filter_non_interactive_markers(tmp_path: Path) -> None:
+async def test_anchor_links_resolve_jump_hidden_popup_and_filter_non_interactive_markers(
+    tmp_path: Path,
+) -> None:
     """覆盖情况 1（隐藏脚注兼容）、情况 2（章内可见与空锚点跳转）及情况 3（仅标记与不可解析链接过滤）。"""
     source = (
-        '<p>正文'
+        "<p>正文"
         '<a href="#note-1"><sup>[1]</sup></a>'
         '<a href="#note-empty"><sup>[2]</sup></a>'
         '<a href="#note-name"><sup>[3]</sup></a>'
@@ -69,9 +75,9 @@ async def test_anchor_links_resolve_jump_hidden_popup_and_filter_non_interactive
         '<a href="ch2.xhtml#other"><sup>[6]</sup></a>'
         '<a href="https://example.invalid/note"><sup>[7]</sup></a>'
         '<img alt="   " class="qqreader-footnote" src="../Images/note.png"/>'
-        '<sup>[8]</sup>'
+        "<sup>[8]</sup>"
         '<a href="#note-1"><img alt="嵌套弹窗" class="qqreader-footnote" src="../Images/note.png"/></a>'
-        '</p>'
+        "</p>"
         '<div style="page-break-before: always;"></div>'
         '<p id="note-1">1. 第一条章尾注释。</p>'
         '<p><a id="note-empty"></a>2. 空锚点之后的章尾注释。</p>'
@@ -106,10 +112,10 @@ async def test_anchor_links_resolve_jump_hidden_popup_and_filter_non_interactive
 async def test_relative_xhtml_href_targeting_same_chapter_resolves_as_jump(tmp_path: Path) -> None:
     """带自身相对路径前缀的同章锚点（如 ../Text/ch01.xhtml#b1）应识别为章内跳转，跨章链接记录为跨章页。"""
     source = (
-        '<p>正文'
+        "<p>正文"
         '<a href="../Text/03-4-Section007.xhtml#b1" id="a1"><sup>[1]</sup></a>'
         '<a href="../Text/page_1_split_7.xhtml#other-chap-id"><sup>[2]</sup></a>'
-        '</p>'
+        "</p>"
         '<div style="page-break-before: always;"></div>'
         '<p><a id="b1"></a>1. 本章尾注内容。</p>'
     )

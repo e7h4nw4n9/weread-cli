@@ -1,37 +1,35 @@
 """微信读书统一数据入口；首版只调用官方只读能力。"""
 
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict, replace
 from hashlib import sha256
 from math import isfinite
 from pathlib import Path
 from time import monotonic
 from typing import Any, TypeVar
-from collections.abc import Awaitable, Callable
 
 import httpx
 
-from weread_tui.weread.constants import GATEWAY
-from weread_tui.weread.constants import SKILL_VERSION
-from weread_tui.weread.constants import USER_AGENT
-from weread_tui.weread.client import build_session_cookies
-from weread_tui.weread.client import create_web_client
-from weread_tui.weread.chapter_protocol import ContentError
 from weread_tui.account.credentials import Credentials
-from weread_tui.weread.web_reader import ChapterUnavailable, WebSessionExpired
-from weread_tui.weread.write_client import renew_session
 from weread_tui.core.diagnostics import debug, failure, info, warning
-from weread_tui.reading.document import parse_content, ImageReference
-from weread_tui.weread.web_reader import fetch_chapter_with_token
-from weread_tui.weread.web_reader import fetch_stylesheet
 from weread_tui.core.models import Book as Book
 from weread_tui.core.models import Chapter as Chapter
 from weread_tui.core.models import ChapterDocument as ChapterDocument
-from weread_tui.weread.resources import ImageResources
-from weread_tui.weread.resources import load_images
-from weread_tui.sync.models import CloudProgress
+from weread_tui.reading.document import ImageReference, parse_content
 from weread_tui.storage.image_cache import ImageCache
 from weread_tui.storage.read_cache import ReadCache
-
+from weread_tui.sync.models import CloudProgress
+from weread_tui.weread.chapter_protocol import ContentError
+from weread_tui.weread.client import build_session_cookies, create_web_client
+from weread_tui.weread.constants import GATEWAY, SKILL_VERSION, USER_AGENT
+from weread_tui.weread.resources import ImageResources, load_images
+from weread_tui.weread.web_reader import (
+    ChapterUnavailable,
+    WebSessionExpired,
+    fetch_chapter_with_token,
+    fetch_stylesheet,
+)
+from weread_tui.weread.write_client import renew_session
 
 ReadValue = TypeVar("ReadValue")
 COVER_TITLES = frozenset({"封面", "cover"})
@@ -45,7 +43,12 @@ def _filter_visible_chapters(chapters: list[Chapter]) -> list[Chapter]:
 
 def reading_timestamp(value: object) -> float:
     """value 只接受有效的实际阅读 Unix 时间；缺失或异常时不猜测替代时间。"""
-    if isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value) and value > 0:
+    if (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and isfinite(value)
+        and value > 0
+    ):
         return float(value)
     return 0
 
@@ -67,15 +70,27 @@ class WereadProvider:
 
     capabilities = frozenset({"bookshelf", "chapters", "chapter_content", "cloud_progress"})
 
-    def __init__(self, credentials: Credentials, transport: httpx.AsyncBaseTransport | None = None,
-                 cache_root: Path | None = None, *, cache_reads: bool = False) -> None:
+    def __init__(
+        self,
+        credentials: Credentials,
+        transport: httpx.AsyncBaseTransport | None = None,
+        cache_root: Path | None = None,
+        *,
+        cache_reads: bool = False,
+    ) -> None:
         """credentials 固定账号，transport/cache_root 指定边界，cache_reads 启用断网阅读缓存。"""
         self.credentials = replace(credentials)
-        self.account_id = credentials.vid or f"key:{sha256(credentials.api_key.encode()).hexdigest()}"
+        self.account_id = (
+            credentials.vid or f"key:{sha256(credentials.api_key.encode()).hexdigest()}"
+        )
         self.transport = transport
-        self.cache_root = cache_root if cache_root is not None else Path.home() / ".cache/weread-tui/resources"
+        self.cache_root = (
+            cache_root if cache_root is not None else Path.home() / ".cache/weread-tui/resources"
+        )
         self.upgrade_available = False
-        self.read_cache = ReadCache(self.cache_root.parent / "reading", self.account_id) if cache_reads else None
+        self.read_cache = (
+            ReadCache(self.cache_root.parent / "reading", self.account_id) if cache_reads else None
+        )
         self.using_cache = False
         self._gateway_client: httpx.AsyncClient | None = None
         self._web_client: httpx.AsyncClient | None = None
@@ -161,7 +176,9 @@ class WereadProvider:
             if client is not None and not client.is_closed:
                 await client.aclose()
 
-    async def _read_web(self, operation: Callable[[httpx.AsyncClient], Awaitable[ReadValue]], target_path: str) -> ReadValue:
+    async def _read_web(
+        self, operation: Callable[[httpx.AsyncClient], Awaitable[ReadValue]], target_path: str
+    ) -> ReadValue:
         """只读 operation 认证失败后至多续期并重读一次，写操作不使用此入口。"""
         session = self.credentials.session
         if not session.active:
@@ -181,7 +198,9 @@ class WereadProvider:
                 if generation == session.generation:
                     try:
                         result = await renew_session(self._get_web_client(), target_path)
-                        renewed = result.get("succ") == 1 and not result.get("errCode", result.get("errcode", 0))
+                        renewed = result.get("succ") == 1 and not result.get(
+                            "errCode", result.get("errcode", 0)
+                        )
                     except httpx.HTTPStatusError as error:
                         if error.response.status_code != 401:
                             raise
@@ -199,7 +218,9 @@ class WereadProvider:
                 except WebSessionExpired:
                     pass
             # 独立核验网页登录，资源端拒绝不直接等同整个账号会话失效。
-            response = await self._get_web_client().get("/api/skills/apikeyGet", params={"only_show": "1"})
+            response = await self._get_web_client().get(
+                "/api/skills/apikeyGet", params={"only_show": "1"}
+            )
             if response.status_code == 401:
                 raise WebSessionExpired("网页会话已失效，请重新扫码登录。")
             response.raise_for_status()
@@ -220,7 +241,8 @@ class WereadProvider:
         try:
             client = self._get_gateway_client()
             response = await client.post(
-                GATEWAY, headers={"Authorization": f"Bearer {self.credentials.api_key}"},
+                GATEWAY,
+                headers={"Authorization": f"Bearer {self.credentials.api_key}"},
                 json={"api_name": api_name, "skill_version": SKILL_VERSION, **parameters},
             )
             if response.status_code in (401, 403):
@@ -258,15 +280,32 @@ class WereadProvider:
             warning("cache.fallback", resource="bookshelf")
             return [Book(**book) for book in cached["books"]]
         account = self.account_id
-        books = [Book(account, str(book["bookId"]), str(book["title"]), str(book.get("author", "")),
-                      pinned=book.get("isTop") == 1, read_updated_at=reading_timestamp(book.get("readUpdateTime")))
-                 for book in data.get("books", [])]
+        books = [
+            Book(
+                account,
+                str(book["bookId"]),
+                str(book["title"]),
+                str(book.get("author", "")),
+                pinned=book.get("isTop") == 1,
+                read_updated_at=reading_timestamp(book.get("readUpdateTime")),
+            )
+            for book in data.get("books", [])
+        ]
         for entry in data.get("albums", []):
             album = entry["albumInfo"]
-            books.append(Book(account, str(album["albumId"]), str(album["name"]),
-                              str(album.get("authorName", "")), kind="audio",
-                              pinned=entry.get("albumInfoExtra", {}).get("isTop") == 1,
-                              read_updated_at=reading_timestamp(entry.get("albumInfoExtra", {}).get("lectureReadUpdateTime"))))
+            books.append(
+                Book(
+                    account,
+                    str(album["albumId"]),
+                    str(album["name"]),
+                    str(album.get("authorName", "")),
+                    kind="audio",
+                    pinned=entry.get("albumInfoExtra", {}).get("isTop") == 1,
+                    read_updated_at=reading_timestamp(
+                        entry.get("albumInfoExtra", {}).get("lectureReadUpdateTime")
+                    ),
+                )
+            )
         if data.get("mp"):
             books.append(Book(account, "mp", "文章收藏", kind="articles"))
         if self.read_cache is not None:
@@ -291,16 +330,24 @@ class WereadProvider:
             self.using_cache = True
             warning("cache.fallback", resource="chapters", book_id=book.book_id)
             return _filter_visible_chapters([Chapter(**chapter) for chapter in cached["chapters"]])
-        chapters = _filter_visible_chapters([
-            Chapter(str(chapter["chapterUid"]), str(chapter["title"]), int(chapter.get("level", 1)))
-            for chapter in data.get("chapters", [])
-        ])
+        chapters = _filter_visible_chapters(
+            [
+                Chapter(
+                    str(chapter["chapterUid"]), str(chapter["title"]), int(chapter.get("level", 1))
+                )
+                for chapter in data.get("chapters", [])
+            ]
+        )
         self._chapters_cache[book.book_id] = list(chapters)
         if self.read_cache is not None:
-            self.read_cache.save(("chapters", book.book_id), {"chapters": [asdict(chapter) for chapter in chapters]})
+            self.read_cache.save(
+                ("chapters", book.book_id), {"chapters": [asdict(chapter) for chapter in chapters]}
+            )
         return chapters
 
-    async def get_chapter(self, book: Book, chapter: Chapter, *, prefer_cache: bool = False) -> ChapterDocument:
+    async def get_chapter(
+        self, book: Book, chapter: Chapter, *, prefer_cache: bool = False
+    ) -> ChapterDocument:
         """读取当前账号 book 中的 chapter，保留原文；prefer_cache 允许优先命中本地缓存。"""
         if book.account_id != self.account_id:
             raise ProviderError("账号已变化，请重新打开书架。")
@@ -310,7 +357,9 @@ class WereadProvider:
         if prefer_cache and self.read_cache is not None:
             cached = self.read_cache.load(key)
             if cached is not None:
-                debug("cache.hit", resource="chapter", book_id=book.book_id, chapter_uid=chapter.uid)
+                debug(
+                    "cache.hit", resource="chapter", book_id=book.book_id, chapter_uid=chapter.uid
+                )
                 return ChapterDocument(
                     book,
                     chapter,
@@ -323,14 +372,25 @@ class WereadProvider:
             self._psvts_cache.pop((book.book_id, chapter.uid), None)
         try:
             source, format_name, psvts = await self._read_web(
-                lambda client: fetch_chapter_with_token(client, book.book_id, chapter.uid), "/web/reader/")
+                lambda client: fetch_chapter_with_token(client, book.book_id, chapter.uid),
+                "/web/reader/",
+            )
         except ChapterUnavailable:
             cached = self.read_cache.load(key) if self.read_cache else None
             if cached is None:
                 raise
             self.using_cache = True
-            warning("cache.fallback", resource="chapter", book_id=book.book_id, chapter_uid=chapter.uid)
-            return ChapterDocument(book, chapter, cached["source"], cached["format"], from_cache=True, verified_online=False)
+            warning(
+                "cache.fallback", resource="chapter", book_id=book.book_id, chapter_uid=chapter.uid
+            )
+            return ChapterDocument(
+                book,
+                chapter,
+                cached["source"],
+                cached["format"],
+                from_cache=True,
+                verified_online=False,
+            )
         self._store_psvts(book.book_id, chapter.uid, psvts)
         if self.read_cache is not None:
             self.read_cache.save(key, {"source": source, "format": format_name})
@@ -350,12 +410,23 @@ class WereadProvider:
         if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
             raise ProviderError("云端章内偏移无效，未恢复该位置。")
         stamp = position.get("updateTime")
-        updated_at = float(stamp) if isinstance(stamp, (int, float)) and not isinstance(stamp, bool) else None
+        updated_at = (
+            float(stamp)
+            if isinstance(stamp, (int, float)) and not isinstance(stamp, bool)
+            else None
+        )
         if updated_at is not None and (not isfinite(updated_at) or updated_at <= 0):
             updated_at = None
         percentage = position.get("progress")
         percentage = percentage if type(percentage) is int and 0 <= percentage <= 100 else None
-        return CloudProgress(self.account_id, book.book_id, str(position["chapterUid"]), offset, updated_at, percentage)
+        return CloudProgress(
+            self.account_id,
+            book.book_id,
+            str(position["chapterUid"]),
+            offset,
+            updated_at,
+            percentage,
+        )
 
     async def get_images(self, document: ChapterDocument) -> ImageResources:
         """获取 document 的图片，按当前账号及内容版本复用缓存。"""
@@ -364,14 +435,29 @@ class WereadProvider:
         try:
             return await self._read_web(
                 lambda client: load_images(
-                    client, document, self.cache_root, self.transport,
-                    tar_cache=self._tar_cache, downloader=self._get_download_client(),
+                    client,
+                    document,
+                    self.cache_root,
+                    self.transport,
+                    tar_cache=self._tar_cache,
+                    downloader=self._get_download_client(),
                 ),
                 "/web/book/chapterInfos",
             )
         except ChapterUnavailable as error:
-            failure("render.images.unavailable", error, book_id=document.book.book_id, chapter_uid=document.chapter.uid)
-            references = list(dict.fromkeys(block.src for block in parse_content(document) if isinstance(block, ImageReference)))
+            failure(
+                "render.images.unavailable",
+                error,
+                book_id=document.book.book_id,
+                chapter_uid=document.chapter.uid,
+            )
+            references = list(
+                dict.fromkeys(
+                    block.src
+                    for block in parse_content(document)
+                    if isinstance(block, ImageReference)
+                )
+            )
             return ImageResources(missing=references, warning=str(error))
 
     async def get_stylesheet(self, document: ChapterDocument, *, prefer_cache: bool = False) -> str:
@@ -384,12 +470,19 @@ class WereadProvider:
         if prefer_cache and self.read_cache is not None:
             cached = self.read_cache.load(key)
             if cached is not None:
-                debug("cache.hit", resource="stylesheet", book_id=document.book.book_id, chapter_uid=document.chapter.uid)
+                debug(
+                    "cache.hit",
+                    resource="stylesheet",
+                    book_id=document.book.book_id,
+                    chapter_uid=document.chapter.uid,
+                )
                 return str(cached["stylesheet"])
         try:
             stylesheet = await self._read_web(
                 lambda client: fetch_stylesheet(
-                    client, document.book.book_id, document.chapter.uid,
+                    client,
+                    document.book.book_id,
+                    document.chapter.uid,
                     psvts=self._pop_psvts(document.book.book_id, document.chapter.uid),
                 ),
                 "/web/book/chapter/e_2",
@@ -399,7 +492,12 @@ class WereadProvider:
             if cached is None:
                 raise
             self.using_cache = True
-            warning("cache.fallback", resource="stylesheet", book_id=document.book.book_id, chapter_uid=document.chapter.uid)
+            warning(
+                "cache.fallback",
+                resource="stylesheet",
+                book_id=document.book.book_id,
+                chapter_uid=document.chapter.uid,
+            )
             return str(cached["stylesheet"])
         if self.read_cache is not None:
             self.read_cache.save(key, {"stylesheet": stylesheet})
@@ -407,7 +505,11 @@ class WereadProvider:
 
     async def prefetch_chapter(self, book: Book, chapter: Chapter) -> bool:
         """静默预缓存 book 中 chapter 的正文、原书样式与插图，失败仅记录脱敏日志且不污染离线状态。"""
-        if self.read_cache is None or book.account_id != self.account_id or not self.credentials.skey:
+        if (
+            self.read_cache is None
+            or book.account_id != self.account_id
+            or not self.credentials.skey
+        ):
             return False
         key = ("chapter", book.book_id, chapter.uid)
         try:
@@ -417,7 +519,9 @@ class WereadProvider:
                 from_cache = True
             else:
                 source, format_name, psvts = await self._read_web(
-                    lambda client: fetch_chapter_with_token(client, book.book_id, chapter.uid), "/web/reader/")
+                    lambda client: fetch_chapter_with_token(client, book.book_id, chapter.uid),
+                    "/web/reader/",
+                )
                 self._store_psvts(book.book_id, chapter.uid, psvts)
                 self.read_cache.save(key, {"source": source, "format": format_name})
                 document = ChapterDocument(book, chapter, source, format_name)
@@ -428,41 +532,64 @@ class WereadProvider:
                     try:
                         stylesheet = await self._read_web(
                             lambda client: fetch_stylesheet(
-                                client, book.book_id, chapter.uid,
+                                client,
+                                book.book_id,
+                                chapter.uid,
                                 psvts=self._pop_psvts(book.book_id, chapter.uid),
                             ),
                             "/web/book/chapter/e_2",
                         )
                         self.read_cache.save(style_key, {"stylesheet": stylesheet})
                     except (WebSessionExpired, ProviderError, ContentError, OSError) as error:
-                        warning("chapter.prefetch.stylesheet_failed", book_id=book.book_id,
-                                chapter_uid=chapter.uid, exception=type(error).__name__)
+                        warning(
+                            "chapter.prefetch.stylesheet_failed",
+                            book_id=book.book_id,
+                            chapter_uid=chapter.uid,
+                            exception=type(error).__name__,
+                        )
             images = await self.get_images(document)
-            info("chapter.prefetch.completed", book_id=book.book_id, chapter_uid=chapter.uid,
-                 from_cache=from_cache, images_cached=len(images.paths))
+            info(
+                "chapter.prefetch.completed",
+                book_id=book.book_id,
+                chapter_uid=chapter.uid,
+                from_cache=from_cache,
+                images_cached=len(images.paths),
+            )
             return True
         except (WebSessionExpired, ProviderError, ContentError, OSError) as error:
-            warning("chapter.prefetch.failed", book_id=book.book_id, chapter_uid=chapter.uid,
-                    exception=type(error).__name__)
+            warning(
+                "chapter.prefetch.failed",
+                book_id=book.book_id,
+                chapter_uid=chapter.uid,
+                exception=type(error).__name__,
+            )
             return False
 
-    def load_cached_chapter_bundle(self, book: Book, chapter: Chapter) -> tuple[ChapterDocument, str, dict[str, Path]] | None:
+    def load_cached_chapter_bundle(
+        self, book: Book, chapter: Chapter
+    ) -> tuple[ChapterDocument, str, dict[str, Path]] | None:
         """只读读取 book 中 chapter 已落盘的原始缓存三元组（正文、原书样式、已缓存插图映射），缺失正文或非 TXT 样式时返回 None。"""
         if self.read_cache is None or book.account_id != self.account_id:
             return None
         cached_chapter = self.read_cache.load(("chapter", book.book_id, chapter.uid))
         if cached_chapter is None:
             return None
-        document = ChapterDocument(book, chapter, str(cached_chapter["source"]), str(cached_chapter["format"]))
+        document = ChapterDocument(
+            book, chapter, str(cached_chapter["source"]), str(cached_chapter["format"])
+        )
         stylesheet = ""
         if document.format != "txt":
-            cached_style = self.read_cache.load(("stylesheet", book.book_id, chapter.uid, document.revision))
+            cached_style = self.read_cache.load(
+                ("stylesheet", book.book_id, chapter.uid, document.revision)
+            )
             if cached_style is None:
                 return None
             stylesheet = str(cached_style["stylesheet"])
-        references = list(dict.fromkeys(
-            block.src for block in parse_content(document) if isinstance(block, ImageReference)
-        ))
+        references = list(
+            dict.fromkeys(
+                block.src for block in parse_content(document) if isinstance(block, ImageReference)
+            )
+        )
         image_cache = ImageCache(self.cache_root, document)
         images = {
             reference: path

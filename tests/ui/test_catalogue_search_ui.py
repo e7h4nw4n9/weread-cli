@@ -1,9 +1,9 @@
 """验证目录弹窗 Vim 导航、顶部防抖忽略大小写搜索、按键隔离与选章跳转。"""
 
 import asyncio
+import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-import json
 from pathlib import Path
 
 import httpx
@@ -28,11 +28,16 @@ from weread_tui.weread.chapter_protocol import encode_id
 
 async def _wait_for_page(app: WereadApp, pilot: Pilot[None]) -> GraphicsScreen:
     """等待 app 与 pilot 展示完成排版的图形书页。"""
+
     async def ready() -> GraphicsScreen:
         """轮询直至图形页图片就绪且不在重排。"""
         while True:
             screen = app.screen
-            if isinstance(screen, GraphicsScreen) and screen.picture.image is not None and not screen.rendering:
+            if (
+                isinstance(screen, GraphicsScreen)
+                and screen.picture.image is not None
+                and not screen.rendering
+            ):
                 return screen
             await pilot.pause(0.02)
 
@@ -41,7 +46,8 @@ async def _wait_for_page(app: WereadApp, pilot: Pilot[None]) -> GraphicsScreen:
 
 @asynccontextmanager
 async def _reading_app(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> AsyncIterator[tuple[WereadApp, Pilot[None], ProgressStore]]:
     """使用 tmp_path 与 monkeypatch 隔离环境，构造可打开图形页与目录的完整阅读应用。"""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -57,8 +63,19 @@ async def _reading_app(
             return httpx.Response(200, json={})
         if path.startswith("/web/reader/"):
             uid = uids[path.rsplit("k", 1)[1]]
-            return httpx.Response(200, text="window.__INITIAL_STATE__=" + json.dumps({"reader": {
-                "psvts": "state", "bookInfo": {"bookId": "1"}, "currentChapter": {"chapterUid": uid}}}))
+            return httpx.Response(
+                200,
+                text="window.__INITIAL_STATE__="
+                + json.dumps(
+                    {
+                        "reader": {
+                            "psvts": "state",
+                            "bookInfo": {"bookId": "1"},
+                            "currentChapter": {"chapterUid": uid},
+                        }
+                    }
+                ),
+            )
         if path.startswith("/web/book/chapter/"):
             name = path.rsplit("/", 1)[1]
             if name == "e_2":
@@ -69,11 +86,16 @@ async def _reading_app(
         if api == "/shelf/sync":
             return httpx.Response(200, json={"books": [{"bookId": "1", "title": "图形阅读测试书"}]})
         if api == "/book/chapterinfo":
-            return httpx.Response(200, json={"chapters": [
-                {"chapterUid": 2, "title": "第一部分", "level": 1},
-                {"chapterUid": 3, "title": "Chapter Alpha", "level": 2},
-                {"chapterUid": 4, "title": "尾声", "level": 1},
-            ]})
+            return httpx.Response(
+                200,
+                json={
+                    "chapters": [
+                        {"chapterUid": 2, "title": "第一部分", "level": 1},
+                        {"chapterUid": 3, "title": "Chapter Alpha", "level": 2},
+                        {"chapterUid": 4, "title": "尾声", "level": 1},
+                    ]
+                },
+            )
         if api == "/book/getprogress":
             return httpx.Response(200, json={"bookId": "1", "book": {}})
         return httpx.Response(200, json={})
@@ -90,7 +112,9 @@ async def _reading_app(
 
 async def test_catalogue_vim_paging_half_paging_and_top_bottom_navigation() -> None:
     """目录弹窗列表支持 Ctrl+f/b、PageDown/Up、Ctrl+d/u、G/End、gg/Home 且单按 g 不吞后续键。"""
-    chapters = [Chapter(f"c{index:02d}", f"第 {index:02d} 章", level=1 + (index % 3)) for index in range(35)]
+    chapters = [
+        Chapter(f"c{index:02d}", f"第 {index:02d} 章", level=1 + (index % 3)) for index in range(35)
+    ]
     app = App[None]()
     async with app.run_test(size=(80, 18)) as pilot:
         modal = CatalogueScreen(chapters, "c00")
@@ -154,7 +178,9 @@ async def test_catalogue_vim_paging_half_paging_and_top_bottom_navigation() -> N
         assert toc.index == 34
 
 
-async def test_catalogue_debounced_case_insensitive_search_preserves_indentation_and_isolates_keys() -> None:
+async def test_catalogue_debounced_case_insensitive_search_preserves_indentation_and_isolates_keys() -> (
+    None
+):
     """目录弹窗按 / 顶部展开防抖搜索，保留缩进、隔离 q/g//、展示空态并支持 Esc 恢复当前章。"""
     chapters = [
         Chapter("c1", "第一部分 Python 基础", level=1),
@@ -238,7 +264,8 @@ async def test_catalogue_debounced_case_insensitive_search_preserves_indentation
 
 
 async def test_catalogue_search_enter_and_down_jump_to_filtered_chapter_and_escape_preserves_position(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """阅读中搜索目录：Esc 取消不改变阅读位置，↓/Enter 切回过滤列表后回车跳到目标章首。"""
     async with _reading_app(tmp_path, monkeypatch) as (app, pilot, store):
@@ -263,7 +290,11 @@ async def test_catalogue_search_enter_and_down_jump_to_filtered_chapter_and_esca
         assert first_modal.is_current
         assert not search.active
         assert toc.index == 0
-        assert [str(label.content) for label in toc.query(Label)] == ["第一部分", "  Chapter Alpha", "尾声"]
+        assert [str(label.content) for label in toc.query(Label)] == [
+            "第一部分",
+            "  Chapter Alpha",
+            "尾声",
+        ]
 
         await pilot.press("escape")
         await pilot.pause()

@@ -2,9 +2,7 @@
 
 from pathlib import Path
 
-from weread_tui.core.models import Book
-from weread_tui.core.models import Chapter
-from weread_tui.core.models import ChapterDocument
+from weread_tui.core.models import Book, Chapter, ChapterDocument
 from weread_tui.core.positions import ContentAnchor
 from weread_tui.storage.progress import ProgressStore
 

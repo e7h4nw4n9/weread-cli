@@ -8,12 +8,17 @@ import pytest
 
 from weread_tui.account.credentials import Credentials
 from weread_tui.weread.provider import WereadProvider
-from weread_tui.weread.web_reader import ChapterUnavailable, WebSessionExpired, check_response, check_service_error
+from weread_tui.weread.web_reader import (
+    ChapterUnavailable,
+    WebSessionExpired,
+    check_response,
+    check_service_error,
+)
 
 
 async def read_metadata(client: httpx.AsyncClient) -> dict[str, object]:
     """读取 client 的元数据并沿用真实业务错误解析。"""
-    response = await client.get('/web/book/chapterInfos')
+    response = await client.get("/web/book/chapterInfos")
     check_response(response)
     data: dict[str, object] = response.json()
     check_service_error(data)
@@ -30,55 +35,69 @@ async def test_rotation_recovers_concurrent_reads_once(tmp_path: Path) -> None:
     async def respond(request: httpx.Request) -> httpx.Response:
         """协调两个旧会话 request 同时拒绝，再轮换 Cookie。"""
         nonlocal renewals, old_reads
-        if request.url.path.endswith('renewal'):
+        if request.url.path.endswith("renewal"):
             renewals += 1
-            return httpx.Response(200, json={'succ': 1}, headers={'set-cookie': 'wr_skey=fresh; Path=/; Secure'})
-        if request.url.path.endswith('apikeyGet'):
-            return httpx.Response(200, json={'validKey': True})
-        if request.headers.get('X-Skey') != 'fresh':
+            return httpx.Response(
+                200, json={"succ": 1}, headers={"set-cookie": "wr_skey=fresh; Path=/; Secure"}
+            )
+        if request.url.path.endswith("apikeyGet"):
+            return httpx.Response(200, json={"validKey": True})
+        if request.headers.get("X-Skey") != "fresh":
             old_reads += 1
             if old_reads == 2:
                 both_failed.set()
             await both_failed.wait()
-            return httpx.Response(200, json={'errCode': -2012})
-        assert 'wr_skey=fresh' in request.headers['cookie']
-        return httpx.Response(200, json={'ok': True})
+            return httpx.Response(200, json={"errCode": -2012})
+        assert "wr_skey=fresh" in request.headers["cookie"]
+        return httpx.Response(200, json={"ok": True})
 
-    provider = WereadProvider(Credentials(vid='reader', skey='old'), httpx.MockTransport(respond), tmp_path)
-    results = await asyncio.gather(*(provider._read_web(read_metadata, '/web/book/chapterInfos') for _ in range(2)))
-    assert results == [{'ok': True}, {'ok': True}]
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="old"), httpx.MockTransport(respond), tmp_path
+    )
+    results = await asyncio.gather(
+        *(provider._read_web(read_metadata, "/web/book/chapterInfos") for _ in range(2))
+    )
+    assert results == [{"ok": True}, {"ok": True}]
     assert renewals == 1
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('status,code', [(401, None), (200, -2012)])
-async def test_only_confirmed_invalid_probe_expires(tmp_path: Path, status: int, code: int | None) -> None:
+@pytest.mark.parametrize("status,code", [(401, None), (200, -2012)])
+async def test_only_confirmed_invalid_probe_expires(
+    tmp_path: Path, status: int, code: int | None
+) -> None:
     """续期及核验明确拒绝时才要求扫码。"""
+
     def respond(request: httpx.Request) -> httpx.Response:
         """为 request 返回明确失效，而非资源服务器异常。"""
-        if request.url.path.endswith(('renewal', 'apikeyGet')):
-            return httpx.Response(status, json={'errCode': code} if code else {})
-        return httpx.Response(200, json={'errCode': -2012})
+        if request.url.path.endswith(("renewal", "apikeyGet")):
+            return httpx.Response(status, json={"errCode": code} if code else {})
+        return httpx.Response(200, json={"errCode": -2012})
 
-    provider = WereadProvider(Credentials(vid='reader', skey='old'), httpx.MockTransport(respond), tmp_path)
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="old"), httpx.MockTransport(respond), tmp_path
+    )
     with pytest.raises(WebSessionExpired):
-        await provider._read_web(read_metadata, '/web/book/chapterInfos')
+        await provider._read_web(read_metadata, "/web/book/chapterInfos")
 
 
 @pytest.mark.asyncio
 async def test_valid_session_with_denied_resource_does_not_expire(tmp_path: Path) -> None:
     """资源仍拒绝但私有核验有效时保留登录，仅报告内容不可用。"""
+
     def respond(request: httpx.Request) -> httpx.Response:
         """认证接口接受 request，元数据继续拒绝。"""
-        if request.url.path.endswith('renewal'):
-            return httpx.Response(200, json={'succ': 1})
-        if request.url.path.endswith('apikeyGet'):
-            return httpx.Response(200, json={'validKey': True})
-        return httpx.Response(200, json={'errCode': -2012})
+        if request.url.path.endswith("renewal"):
+            return httpx.Response(200, json={"succ": 1})
+        if request.url.path.endswith("apikeyGet"):
+            return httpx.Response(200, json={"validKey": True})
+        return httpx.Response(200, json={"errCode": -2012})
 
-    provider = WereadProvider(Credentials(vid='reader', skey='old'), httpx.MockTransport(respond), tmp_path)
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="old"), httpx.MockTransport(respond), tmp_path
+    )
     with pytest.raises(ChapterUnavailable):
-        await provider._read_web(read_metadata, '/web/book/chapterInfos')
+        await provider._read_web(read_metadata, "/web/book/chapterInfos")
 
 
 @pytest.mark.asyncio
@@ -89,10 +108,12 @@ async def test_network_error_does_not_trigger_authentication_requests(tmp_path: 
     def respond(request: httpx.Request) -> httpx.Response:
         """记录 request 后模拟连接失败。"""
         paths.append(request.url.path)
-        raise httpx.ConnectError('offline', request=request)
+        raise httpx.ConnectError("offline", request=request)
 
-    provider = WereadProvider(Credentials(vid='reader', skey='old'), httpx.MockTransport(respond), tmp_path)
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="old"), httpx.MockTransport(respond), tmp_path
+    )
     with pytest.raises((httpx.RequestError, ChapterUnavailable)) as failure:
-        await provider._read_web(read_metadata, '/web/book/chapterInfos')
+        await provider._read_web(read_metadata, "/web/book/chapterInfos")
     assert not isinstance(failure.value, WebSessionExpired)
-    assert paths == ['/web/book/chapterInfos']
+    assert paths == ["/web/book/chapterInfos"]

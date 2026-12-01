@@ -1,21 +1,22 @@
 """扫码及官方密钥输入界面。"""
 
 import asyncio
+from typing import ClassVar
 
 import httpx
-from PIL import Image as PILImage
 import qrcode  # type: ignore[import-untyped]  # 上游尚未提供类型标记。
+from PIL import Image as PILImage
 from textual.app import ComposeResult
-from textual.binding import Binding
+from textual.binding import Binding, BindingType
 from textual.containers import CenterMiddle, Vertical
 from textual.geometry import Size
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Static
-from textual_image.widget import AutoImage, Image as TextualImage, SixelImage
+from textual_image.widget import AutoImage, SixelImage
+from textual_image.widget import Image as TextualImage
 
 from weread_tui.account.account import AccountService
-from weread_tui.account.auth import LoginAttempt
-from weread_tui.account.auth import LoginError
+from weread_tui.account.auth import LoginAttempt, LoginError
 from weread_tui.account.browser_identity import detect_browser_identity
 from weread_tui.account.credentials import Credentials
 from weread_tui.terminal.terminal import has_graphics_protocol, terminal_capabilities
@@ -35,17 +36,24 @@ def qr_text(url: str, *, border: int = 2) -> str:
     if len(matrix) % 2:
         matrix.append([False] * len(matrix))
     return "\n".join(
-        "".join(" ▄▀█"[2 * top + bottom] for top, bottom in zip(matrix[row], matrix[row + 1]))
+        "".join(
+            " ▄▀█"[2 * top + bottom]
+            for top, bottom in zip(matrix[row], matrix[row + 1], strict=True)
+        )
         for row in range(0, len(matrix), 2)
     )
 
 
 def qr_image(url: str, *, border: int = 2) -> PILImage.Image:
     """把 url 生成清晰的黑白二维码 PIL 图像，border 为静区模块数。"""
-    code = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_L, border=border, box_size=8)
+    code = qrcode.QRCode(
+        error_correction=qrcode.constants.ERROR_CORRECT_L, border=border, box_size=8
+    )
     code.add_data(url)
     code.make(fit=True)
-    rendered: PILImage.Image = code.make_image(fill_color="black", back_color="white").convert("RGB")
+    rendered: PILImage.Image = code.make_image(fill_color="black", back_color="white").convert(
+        "RGB"
+    )
     return rendered
 
 
@@ -66,7 +74,7 @@ def qr_box_size(screen_size: Size, cell_width: int, cell_height: int) -> tuple[i
 class LoginScreen(ModalScreen[Credentials | None]):
     """居中弹窗显示受限尺寸二维码并管理本次登录的轮询生命周期。"""
 
-    BINDINGS = [Binding("escape", "cancel", "取消", priority=True)]
+    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "cancel", "取消", priority=True)]
     DEFAULT_CSS = """
     LoginScreen { align: center middle; }
     LoginScreen CenterMiddle { width: 100%; height: 100%; }
@@ -161,7 +169,7 @@ class LoginScreen(ModalScreen[Credentials | None]):
     def start_login(self) -> None:
         """重试前取消旧轮询，只保留当前扫码尝试。"""
         self.notice_version = getattr(self.app, "account_notice_version", 0) + 1
-        setattr(self.app, "account_notice_version", self.notice_version)
+        setattr(self.app, "account_notice_version", self.notice_version)  # noqa: B010
         self.run_worker(self.login(), group="qr", exclusive=True)
 
     async def login(self) -> None:
@@ -205,13 +213,34 @@ class LoginScreen(ModalScreen[Credentials | None]):
         except (LoginError, TimeoutError) as error:
             loading.hide()
             self._hide_qr()
-            report(self, "login", version, str(error) or "二维码已过期，请重新扫码。", finished=True, level="error")
+            report(
+                self,
+                "login",
+                version,
+                str(error) or "二维码已过期，请重新扫码。",
+                finished=True,
+                level="error",
+            )
         except httpx.HTTPError:
             loading.hide()
-            report(self, "login", version, "无法连接登录服务，请检查网络后重新扫码。", finished=True, level="error")
+            report(
+                self,
+                "login",
+                version,
+                "无法连接登录服务，请检查网络后重新扫码。",
+                finished=True,
+                level="error",
+            )
         except (ValueError, KeyError):
             loading.hide()
-            report(self, "login", version, "登录服务响应格式已变化，请稍后重试。", finished=True, level="error")
+            report(
+                self,
+                "login",
+                version,
+                "登录服务响应格式已变化，请稍后重试。",
+                finished=True,
+                level="error",
+            )
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         """event 携带用户提交的手机验证码。"""
@@ -234,7 +263,7 @@ class LoginScreen(ModalScreen[Credentials | None]):
 class ApiKeyScreen(ModalScreen[str | None]):
     """以居中自适应弹窗隐藏输入官方 API Key。"""
 
-    BINDINGS = [Binding("escape", "cancel", "取消", priority=True)]
+    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "cancel", "取消", priority=True)]
     DEFAULT_CSS = """
     ApiKeyScreen { align: center middle; }
     ApiKeyScreen CenterMiddle { width: 100%; height: 100%; }
@@ -257,7 +286,9 @@ class ApiKeyScreen(ModalScreen[str | None]):
         """生成居中弹窗与隐藏输入框，不回显已保存的密钥。"""
         with CenterMiddle():
             with Vertical(id="api-key-dialog"):
-                yield Static("网页会话与官方 API Key 分别验证。\n请在微信读书 App 设置中开通微信读书 Skill，获取 API Key 后在此补充。\n请填写官方 API Key。")
+                yield Static(
+                    "网页会话与官方 API Key 分别验证。\n请在微信读书 App 设置中开通微信读书 Skill，获取 API Key 后在此补充。\n请填写官方 API Key。"
+                )
                 yield Input(placeholder="wrk-…", password=True, id="api-key")
         yield MessageHost()
 

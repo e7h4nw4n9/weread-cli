@@ -2,11 +2,13 @@
 
 import pytest
 
-from weread_tui.weread.chapter_protocol import ContentError
-from weread_tui.weread.chapter_protocol import decode_content
-from weread_tui.weread.chapter_protocol import encode_id
-from weread_tui.weread.chapter_protocol import signature
-from weread_tui.weread.chapter_protocol import verify_fragment
+from weread_tui.weread.chapter_protocol import (
+    ContentError,
+    decode_content,
+    encode_id,
+    signature,
+    verify_fragment,
+)
 
 
 def test_numeric_identifier_uses_documented_representation() -> None:

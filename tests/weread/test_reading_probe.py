@@ -2,20 +2,18 @@
 
 import builtins
 import json
-from pathlib import Path
 import runpy
+from pathlib import Path
 from typing import Any
 
 import httpx
-from keyring.backends.macOS import Keyring
 import pytest
+from keyring.backends.macOS import Keyring
 
-from weread_tui.weread.client import create_web_client
-from weread_tui.weread.chapter_protocol import encode_id
 from weread_tui.account.credentials import Credentials
-from weread_tui.core.models import Book
-from weread_tui.core.models import Chapter
-from weread_tui.core.models import ChapterDocument
+from weread_tui.core.models import Book, Chapter, ChapterDocument
+from weread_tui.weread.chapter_protocol import encode_id
+from weread_tui.weread.client import create_web_client
 from weread_tui.weread.write_client import WriteClient
 from weread_tui.weread.write_protocol import WriteContext
 
@@ -30,9 +28,13 @@ def probe_namespace(monkeypatch: pytest.MonkeyPatch, directory: Path) -> dict[st
     return namespace
 
 
-@pytest.mark.parametrize("change_stage", ["none", "before_restore", "before_observe", "historical_target", "unconfirmed"])
+@pytest.mark.parametrize(
+    "change_stage", ["none", "before_restore", "before_observe", "historical_target", "unconfirmed"]
+)
 async def test_cross_chapter_restore_uses_original_page_context_and_respects_new_progress(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, change_stage: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    change_stage: str,
 ) -> None:
     """change_stage 指定外部变化时机；系统参数隔离诊断，HTTP 只接受准确的原章恢复。"""
     monkeypatch.setattr("time.time", lambda: 1700000000.75)
@@ -56,14 +58,24 @@ async def test_cross_chapter_restore_uses_original_page_context_and_respects_new
             return httpx.Response(200, json={"totalReadTime": 60})
         if request.method == "GET":
             assert request.url.path.endswith("k" + encode_id("2"))
-            state = {"reader": {"bookInfo": {"bookId": "1", "version": 7},
-                "currentChapter": {"chapterUid": 2, "chapterIdx": 1},
-                "psvts": "fresh-original-ps", "pclts": 0, "token": ""}}
+            state = {
+                "reader": {
+                    "bookInfo": {"bookId": "1", "version": 7},
+                    "currentChapter": {"chapterUid": 2, "chapterIdx": 1},
+                    "psvts": "fresh-original-ps",
+                    "pclts": 0,
+                    "token": "",
+                }
+            }
             return httpx.Response(200, text="window.__INITIAL_STATE__=" + json.dumps(state))
         assert request.url.path == "/web/book/read"
         body = json.loads(request.content)
         assert body["c"] == encode_id("2") and body["ci"] == 1 and body["co"] == 12
-        assert body["ps"] == "fresh-original-ps" and body["pc"] == encode_id("1700000000") and "rt" not in body
+        assert (
+            body["ps"] == "fresh-original-ps"
+            and body["pc"] == encode_id("1700000000")
+            and "rt" not in body
+        )
         writes.append(body)
         current.update(original, updateTime=200)
         return httpx.Response(200, json={"succ": 1})
@@ -80,8 +92,13 @@ async def test_cross_chapter_restore_uses_original_page_context_and_respects_new
     context = WriteContext("1", "3", 2, 7, "test-ps", 0, "test-token")
     document = ChapterDocument(Book("reader", "1", "测试书"), Chapter("3", "正文"), "正文", "txt")
     book = namespace["ProbeBook"](credentials, context, document, original, httpx.Cookies())
-    session: dict[str, Any] = {"account_id": "reader", "book_id": "1", "original": original,
-                              "last_position": expected, "restore_allowed": True}
+    session: dict[str, Any] = {
+        "account_id": "reader",
+        "book_id": "1",
+        "original": original,
+        "last_position": expected,
+        "restore_allowed": True,
+    }
     if change_stage == "unconfirmed":
         session.pop("restore_allowed")
     report: dict[str, object] = {}
@@ -90,7 +107,7 @@ async def test_cross_chapter_restore_uses_original_page_context_and_respects_new
         if change_stage in ("before_restore", "before_observe", "unconfirmed"):
             if change_stage == "before_observe":
                 await namespace["observe"](book, 40, session)
-            with pytest.raises(ValueError, match="发生变化|读回"):
+            with pytest.raises(ValueError, match=r"发生变化|读回"):
                 await namespace["restore"](book, writer, session, report)
             assert not writes
         else:
@@ -103,14 +120,23 @@ async def test_cross_chapter_restore_uses_original_page_context_and_respects_new
 
 @pytest.mark.parametrize("answer", ["KEEP", ""])
 async def test_old_attempt_is_archived_only_after_explicit_keep_without_cloud_requests(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, answer: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    answer: str,
 ) -> None:
     """answer 为用户的保留决定；隔离系统边界，后续缺凭据停止，不得产生云端请求。"""
     namespace = probe_namespace(monkeypatch, tmp_path)
-    session = {"account_id": "reader", "book_id": "1", "original": {"chapterUid": 2, "chapterOffset": 12},
-               "last_position": {"chapterUid": 3, "chapterOffset": 40}, "restored": False}
+    session = {
+        "account_id": "reader",
+        "book_id": "1",
+        "original": {"chapterUid": 2, "chapterOffset": 12},
+        "last_position": {"chapterUid": 3, "chapterOffset": 40},
+        "restored": False,
+    }
     (tmp_path / "reading-probe-session.json").write_text(json.dumps(session))
-    (tmp_path / "reading-probe-report.json").write_text(json.dumps({"position_only_write": {"status": "unknown"}}))
+    (tmp_path / "reading-probe-report.json").write_text(
+        json.dumps({"position_only_write": {"status": "unknown"}})
+    )
     monkeypatch.setattr(builtins, "input", lambda _: answer)
     monkeypatch.setattr(Keyring, "get_password", lambda *args: None)
     if answer:

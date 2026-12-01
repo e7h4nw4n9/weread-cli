@@ -1,6 +1,7 @@
 """Sixel 最终尺寸图像的透明边缘兼容处理。"""
 
 from pathlib import Path
+
 from PIL import Image
 
 
@@ -18,7 +19,9 @@ def composite_sixel_edges(rgba: Image.Image, background: str) -> Image.Image:
 
 def prepare_sixel(source: Path, size: tuple[int, int], background: str) -> Path:
     """按 size 缩放 source，仅混合半透明像素；background 不填充透明纸面。"""
-    target = source.with_name(f"{source.stem}-sixel-{size[0]}x{size[1]}-{background.lstrip('#')}.png")
+    target = source.with_name(
+        f"{source.stem}-sixel-{size[0]}x{size[1]}-{background.lstrip('#')}.png"
+    )
     if target.is_file():
         return target
     with Image.open(source) as original:

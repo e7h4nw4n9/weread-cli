@@ -2,17 +2,17 @@
 
 import builtins
 import json
-from pathlib import Path
 import runpy
+from pathlib import Path
 from typing import Any
 
 import httpx
-from keyring.backends.macOS import Keyring
 import pytest
+from keyring.backends.macOS import Keyring
 
-from weread_tui.weread.client import create_web_client
 from weread_tui.account.credentials import Credentials
 from weread_tui.weread.chapter_protocol import encode_id
+from weread_tui.weread.client import create_web_client
 
 
 @pytest.mark.parametrize("pc", [0, 1700000000, "page-pc", None])
@@ -20,15 +20,25 @@ from weread_tui.weread.chapter_protocol import encode_id
 @pytest.mark.parametrize("timing", [False, True])
 @pytest.mark.parametrize("select_chapter", [False, True])
 async def test_book_preparation_preserves_native_page_context(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, pc: int | str | None, page_token: str,
-    timing: bool, select_chapter: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    pc: int | str | None,
+    page_token: str,
+    timing: bool,
+    select_chapter: bool,
 ) -> None:
     """pc 为服务端初态；客户端按本机秒数初始化，其他参数隔离系统边界。"""
     monkeypatch.setattr("time.time", lambda: 1700000000.75)
     fixture = json.loads((Path(__file__).parents[1] / "fixtures/chapter.json").read_text())
-    state = {"reader": {"bookInfo": {"bookId": "1", "version": 7},
-        "currentChapter": {"chapterUid": 2, "chapterIdx": 1},
-        "psvts": "page-ps", "pclts": pc, "token": page_token}}
+    state = {
+        "reader": {
+            "bookInfo": {"bookId": "1", "version": 7},
+            "currentChapter": {"chapterUid": 2, "chapterIdx": 1},
+            "psvts": "page-ps",
+            "pclts": pc,
+            "token": page_token,
+        }
+    }
     renewed = False
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -39,8 +49,13 @@ async def test_book_preparation_preserves_native_page_context(
             assert request.method == "POST"
             assert json.loads(request.content) == {"rq": "%2Fweb%2Fbook%2FaddBookmark", "ql": False}
             renewed = True
-            return httpx.Response(200, json={"succ": 1}, headers={
-                "Set-Cookie": "wr_skey=renewed-session; Domain=.weread.qq.com; Path=/; Secure"})
+            return httpx.Response(
+                200,
+                json={"succ": 1},
+                headers={
+                    "Set-Cookie": "wr_skey=renewed-session; Domain=.weread.qq.com; Path=/; Secure"
+                },
+            )
         if path == "/api/skills/apikeyGet":
             if renewed:
                 assert "wr_skey=renewed-session" in request.headers["cookie"]
@@ -50,14 +65,31 @@ async def test_book_preparation_preserves_native_page_context(
             if api == "/shelf/sync":
                 return httpx.Response(200, json={"books": [{"bookId": "1", "title": "测试书"}]})
             if api == "/book/getprogress":
-                return httpx.Response(200, json={"bookId": "1", "book": {"chapterUid": 2, "chapterOffset": 12}})
+                return httpx.Response(
+                    200, json={"bookId": "1", "book": {"chapterUid": 2, "chapterOffset": 12}}
+                )
             assert api == "/book/chapterinfo"
-            return httpx.Response(200, json={"chapters": [
-                {"chapterUid": 2, "title": "版权信息"}, {"chapterUid": 3, "title": "正文"}]})
+            return httpx.Response(
+                200,
+                json={
+                    "chapters": [
+                        {"chapterUid": 2, "title": "版权信息"},
+                        {"chapterUid": 3, "title": "正文"},
+                    ]
+                },
+            )
         if path.startswith("/web/reader/"):
             uid = 3 if path.endswith("k" + encode_id("3")) else 2
-            current = {**state["reader"], "currentChapter": {"chapterUid": uid, "chapterIdx": uid - 1}}
-            return httpx.Response(200, text="<script>window.__INITIAL_STATE__=" + json.dumps({"reader": current}) + ";</script>")
+            current = {
+                **state["reader"],
+                "currentChapter": {"chapterUid": uid, "chapterIdx": uid - 1},
+            }
+            return httpx.Response(
+                200,
+                text="<script>window.__INITIAL_STATE__="
+                + json.dumps({"reader": current})
+                + ";</script>",
+            )
         if path == "/web/getConfig":
             assert timing and not page_token
             return httpx.Response(200, json={"token": "config-token"})
@@ -74,13 +106,20 @@ async def test_book_preparation_preserves_native_page_context(
         return original_client(**kwargs)
 
     monkeypatch.setattr(httpx, "AsyncClient", client)
-    monkeypatch.setattr(Keyring, "get_password", lambda *args: json.dumps(
-        {"vid": "reader", "skey": "synthetic-session", "api_key": "test-key"}))
+    monkeypatch.setattr(
+        Keyring,
+        "get_password",
+        lambda *args: json.dumps(
+            {"vid": "reader", "skey": "synthetic-session", "api_key": "test-key"}
+        ),
+    )
     answers = iter(["1", "2"] if select_chapter else ["1"])
     monkeypatch.setattr(builtins, "input", lambda _: next(answers))
     namespace = runpy.run_path(str(Path(__file__).parents[2] / "scripts/cloud_probe.py"))
     namespace["choose_book"].__globals__["ROOT"] = tmp_path
-    book = await namespace["choose_book"](require_timing_token=timing, select_chapter=select_chapter)
+    book = await namespace["choose_book"](
+        require_timing_token=timing, select_chapter=select_chapter
+    )
     assert book.context.chapter_uid == ("3" if select_chapter else "2")
     assert book.original["chapterUid"] == 2
     assert book.context.pclts == encode_id("1700000000")
@@ -91,7 +130,10 @@ async def test_book_preparation_preserves_native_page_context(
         await prepared_client.get("/api/skills/apikeyGet", params={"only_show": "1"})
     assert renewed
     diagnostic = (tmp_path / "context-preflight-report.json").read_text()
-    assert all(secret not in diagnostic for secret in ("synthetic-session", "page-token", "config-token", "renewed-session"))
+    assert all(
+        secret not in diagnostic
+        for secret in ("synthetic-session", "page-token", "config-token", "renewed-session")
+    )
 
 
 async def test_rejected_renewal_stops_before_business_requests(tmp_path: Path) -> None:

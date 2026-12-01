@@ -6,17 +6,16 @@ import json
 from pathlib import Path
 
 import httpx
-from PIL import Image
 import pytest
+from PIL import Image
 from textual_image._terminal import CellSize, get_cell_size
 from textual_image.renderable.tgp import Image as TGPRenderable
 
-from weread_tui.ui.app import WereadApp
 from weread_tui.account.account import AccountService
-from weread_tui.account.credentials import Credentials
-from weread_tui.account.credentials import CredentialStore
+from weread_tui.account.credentials import Credentials, CredentialStore
 from weread_tui.storage.progress import ProgressStore
 from weread_tui.terminal import terminal
+from weread_tui.ui.app import WereadApp
 from weread_tui.ui.graphics_screen import GraphicsScreen
 from weread_tui.ui.library import LibraryScreen
 from weread_tui.ui.login import LoginScreen
@@ -26,6 +25,7 @@ from weread_tui.ui.login import LoginScreen
 async def test_missing_or_expired_session_automatically_opens_qr(expired: bool) -> None:
     """expired 指定明确失效的旧凭据；两种情况自动扫码，取消退出。"""
     polling = asyncio.Event()
+
     async def respond(request: httpx.Request) -> httpx.Response:
         """外部认证可明确拒绝，匿名扫码维持等待，不涉及真实凭据。"""
         if request.url.path == "/api/userInfo":
@@ -69,7 +69,9 @@ class _CountingTransport(httpx.AsyncBaseTransport):
 
 @pytest.mark.parametrize("lifecycle_event", ["quit", "library_exit", "logout", "session_expired"])
 async def test_app_closes_provider_http_pools_on_quit_logout_and_session_expiry(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lifecycle_event: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    lifecycle_event: str,
 ) -> None:
     """lifecycle_event 覆盖阅读页退出、书架退出、退出登录与会话失效重建；四条路径均显式释放旧数据提供者连接池。"""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -95,17 +97,32 @@ async def test_app_closes_provider_http_pools_on_quit_logout_and_session_expiry(
             await asyncio.sleep(0.02)
             return httpx.Response(200, json={})
         if path in ("/web/login/renewal", "/api/skills/apikeyGet"):
-            return httpx.Response(200, json={"errCode": -2012} if expired else {"validKey": True, "apikey": "wrk-test"})
+            return httpx.Response(
+                200,
+                json={"errCode": -2012} if expired else {"validKey": True, "apikey": "wrk-test"},
+            )
         if path.startswith("/web/reader/"):
-            state = {"reader": {"psvts": "ps-1", "bookInfo": {"bookId": "1"}, "currentChapter": {"chapterUid": 2}}}
-            return httpx.Response(200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>")
+            state = {
+                "reader": {
+                    "psvts": "ps-1",
+                    "bookInfo": {"bookId": "1"},
+                    "currentChapter": {"chapterUid": 2},
+                }
+            }
+            return httpx.Response(
+                200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
+            )
         if path.startswith("/web/book/chapter/"):
             endpoint = path.rsplit("/", 1)[1]
             if endpoint == "e_2":
                 return httpx.Response(200, json={"errCode": -2012} if expired else {})
-            return httpx.Response(200, text=str(fixture["parts"][("e_0", "e_1", "e_3").index(endpoint)]))
+            return httpx.Response(
+                200, text=str(fixture["parts"][("e_0", "e_1", "e_3").index(endpoint)])
+            )
         if path == "/web/book/chapterInfos":
-            return httpx.Response(200, json={"errCode": -2012} if expired else [{"bookId": "1", "updated": []}])
+            return httpx.Response(
+                200, json={"errCode": -2012} if expired else [{"bookId": "1", "updated": []}]
+            )
         if request.url.host == "res.weread.qq.com":
             return httpx.Response(200, content=png_bytes)
         data = json.loads(request.content)
@@ -113,7 +130,9 @@ async def test_app_closes_provider_http_pools_on_quit_logout_and_session_expiry(
         if api == "/shelf/sync":
             return httpx.Response(200, json={"books": [{"bookId": "1", "title": "连接池测试书"}]})
         if api == "/book/chapterinfo":
-            return httpx.Response(200, json={"chapters": [{"chapterUid": 2, "title": "第一章", "level": 1}]})
+            return httpx.Response(
+                200, json={"chapters": [{"chapterUid": 2, "title": "第一章", "level": 1}]}
+            )
         if api == "/book/getprogress":
             return httpx.Response(200, json={"bookId": "1", "book": {}})
         return httpx.Response(200, json={})
@@ -121,7 +140,9 @@ async def test_app_closes_provider_http_pools_on_quit_logout_and_session_expiry(
     transport = _CountingTransport(httpx.MockTransport(respond))
     store = CredentialStore()
     store.save(Credentials(vid="reader", skey="session", api_key="wrk-test"))
-    app = WereadApp(AccountService(store, transport), progress=ProgressStore(tmp_path / "progress.sqlite3"))
+    app = WereadApp(
+        AccountService(store, transport), progress=ProgressStore(tmp_path / "progress.sqlite3")
+    )
 
     async with app.run_test(size=(100, 40)) as pilot:
         await pilot.pause()
@@ -132,7 +153,11 @@ async def test_app_closes_provider_http_pools_on_quit_logout_and_session_expiry(
 
         await pilot.press("enter")
         async with asyncio.timeout(15):
-            while not (isinstance(app.screen, GraphicsScreen) and app.screen.picture.image is not None and not app.screen.rendering):
+            while not (
+                isinstance(app.screen, GraphicsScreen)
+                and app.screen.picture.image is not None
+                and not app.screen.rendering
+            ):
                 await pilot.pause(0.02)
 
         before_close = transport.aclose_calls
@@ -180,7 +205,8 @@ async def test_app_closes_provider_http_pools_on_quit_logout_and_session_expiry(
 
 
 async def test_app_resume_reading_closes_standalone_provider_on_leaving_book(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """会话失效后经 resume_reading 恢复阅读时创建的独立 WereadProvider，在按 Esc 离书返回书架时必须释放连接池。"""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -203,23 +229,42 @@ async def test_app_resume_reading_closes_standalone_provider_on_leaving_book(
             await asyncio.sleep(0.02)
             return httpx.Response(200, json={})
         if path in ("/web/login/renewal", "/api/skills/apikeyGet"):
-            return httpx.Response(200, json={"errCode": -2012} if expired else {"validKey": True, "apikey": "wrk-test"})
+            return httpx.Response(
+                200,
+                json={"errCode": -2012} if expired else {"validKey": True, "apikey": "wrk-test"},
+            )
         if path.startswith("/web/reader/"):
-            state = {"reader": {"psvts": "ps-1", "bookInfo": {"bookId": "1"}, "currentChapter": {"chapterUid": 2}}}
-            return httpx.Response(200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>")
+            state = {
+                "reader": {
+                    "psvts": "ps-1",
+                    "bookInfo": {"bookId": "1"},
+                    "currentChapter": {"chapterUid": 2},
+                }
+            }
+            return httpx.Response(
+                200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
+            )
         if path.startswith("/web/book/chapter/"):
             endpoint = path.rsplit("/", 1)[1]
             if endpoint == "e_2":
                 return httpx.Response(200, json={"errCode": -2012} if expired else {})
-            return httpx.Response(200, text=str(fixture["parts"][("e_0", "e_1", "e_3").index(endpoint)]))
+            return httpx.Response(
+                200, text=str(fixture["parts"][("e_0", "e_1", "e_3").index(endpoint)])
+            )
         if path == "/web/book/chapterInfos":
-            return httpx.Response(200, json={"errCode": -2012} if expired else [{"bookId": "1", "updated": []}])
+            return httpx.Response(
+                200, json={"errCode": -2012} if expired else [{"bookId": "1", "updated": []}]
+            )
         data = json.loads(request.content)
         api = data["api_name"]
         if api == "/shelf/sync":
-            return httpx.Response(200, json={"books": [{"bookId": "1", "title": "恢复连接池测试书"}]})
+            return httpx.Response(
+                200, json={"books": [{"bookId": "1", "title": "恢复连接池测试书"}]}
+            )
         if api == "/book/chapterinfo":
-            return httpx.Response(200, json={"chapters": [{"chapterUid": 2, "title": "第一章", "level": 1}]})
+            return httpx.Response(
+                200, json={"chapters": [{"chapterUid": 2, "title": "第一章", "level": 1}]}
+            )
         if api == "/book/getprogress":
             return httpx.Response(200, json={"bookId": "1", "book": {}})
         return httpx.Response(200, json={})
@@ -227,14 +272,20 @@ async def test_app_resume_reading_closes_standalone_provider_on_leaving_book(
     transport = _CountingTransport(httpx.MockTransport(respond))
     store = CredentialStore()
     store.save(Credentials(vid="reader", skey="session", api_key="wrk-test"))
-    app = WereadApp(AccountService(store, transport), progress=ProgressStore(tmp_path / "progress.sqlite3"))
+    app = WereadApp(
+        AccountService(store, transport), progress=ProgressStore(tmp_path / "progress.sqlite3")
+    )
 
     async with app.run_test(size=(100, 40)) as pilot:
         await pilot.pause()
         await asyncio.wait_for(app.workers.wait_for_complete(), 5)
         await pilot.press("enter")
         async with asyncio.timeout(15):
-            while not (isinstance(app.screen, GraphicsScreen) and app.screen.picture.image is not None and not app.screen.rendering):
+            while not (
+                isinstance(app.screen, GraphicsScreen)
+                and app.screen.picture.image is not None
+                and not app.screen.rendering
+            ):
                 await pilot.pause(0.02)
 
         # 触发网页会话失效并进入扫码界面。

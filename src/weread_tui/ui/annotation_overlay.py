@@ -3,7 +3,8 @@
 from collections.abc import Sequence
 from pathlib import Path
 
-from PIL import Image as PillowImage, ImageDraw, ImageFont
+from PIL import Image as PillowImage
+from PIL import ImageDraw, ImageFont
 from textual_image.widget import AutoImage, Image, SixelImage
 
 from weread_tui.core.annotations import Annotation
@@ -78,7 +79,9 @@ class AnnotationOverlay:
     ) -> None:
         """按 hints_by_page 与 page_paths，在 page_rows/cell_height 及 foreground/background 下绘制角标。"""
         self.clear()
-        for slot, (page_index, items) in zip(self.slots, sorted(hints_by_page.items())):
+        for slot, (page_index, items) in zip(
+            self.slots, sorted(hints_by_page.items()), strict=False
+        ):
             path = page_paths.get(page_index)
             if not items or path is None or not path.is_file():
                 continue

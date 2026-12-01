@@ -1,8 +1,10 @@
 """阅读位置与同步事件模型，不依赖存储或界面。"""
 
-from dataclasses import dataclass, field, asdict
 import json
+from dataclasses import asdict, dataclass, field
+
 from weread_tui.core.positions import ContentAnchor
+
 
 @dataclass(frozen=True)
 class ReadingProgress:
@@ -46,5 +48,3 @@ class PendingPosition:
         position = data["position"]
         position["anchor"] = ContentAnchor(**position["anchor"])
         return cls(data["event_id"], ReadingProgress(**position), data["offset"])
-
-

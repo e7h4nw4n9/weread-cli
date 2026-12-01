@@ -1,16 +1,16 @@
 """真实图形阅读界面下的本地缓存优先、后台预取下一章、取消及 r 强刷验证。"""
 
 import asyncio
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 import io
 import json
-from pathlib import Path
 import zipfile
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
 
 import httpx
-from PIL import Image
 import pytest
+from PIL import Image
 from textual.pilot import Pilot
 from textual_image._terminal import CellSize, get_cell_size
 from textual_image.renderable.tgp import Image as TGPRenderable
@@ -38,26 +38,38 @@ def _image_archive() -> bytes:
     return archive.getvalue()
 
 
-async def wait_for_page(app: WereadApp, pilot: Pilot[None], *, chapter_uid: str | None = None,
-                        exclude: GraphicsScreen | None = None) -> GraphicsScreen:
+async def wait_for_page(
+    app: WereadApp,
+    pilot: Pilot[None],
+    *,
+    chapter_uid: str | None = None,
+    exclude: GraphicsScreen | None = None,
+) -> GraphicsScreen:
     """等待 app/pilot 显示实际完成的图形页，可指定目标 chapter_uid 或排除旧页面 exclude。"""
+
     async def ready() -> GraphicsScreen:
         """轮询直到目标图形页首帧完成且不在排版中。"""
         while True:
             screen = app.screen
-            if (isinstance(screen, GraphicsScreen) and screen is not exclude
-                    and screen.picture.image is not None and not screen.rendering
-                    and (chapter_uid is None or screen.document.chapter.uid == chapter_uid)):
+            if (
+                isinstance(screen, GraphicsScreen)
+                and screen is not exclude
+                and screen.picture.image is not None
+                and not screen.rendering
+                and (chapter_uid is None or screen.document.chapter.uid == chapter_uid)
+            ):
                 return screen
             await pilot.pause(0.02)
+
     return await asyncio.wait_for(ready(), 15)
 
 
 class PrefetchScenario:
     """受控 HTTP 场景：支持插图章节、动态样式切换、请求记录、阻塞取消与故障注入。"""
 
-    def __init__(self, tmp_path: Path, *, ch3_mode: str = "illustrated",
-                 blocked_uid: str | None = None) -> None:
+    def __init__(
+        self, tmp_path: Path, *, ch3_mode: str = "illustrated", blocked_uid: str | None = None
+    ) -> None:
         """tmp_path 隔离目录，ch3_mode 控制第 3 章行为，blocked_uid 指定挂起阻塞章节。"""
         fixtures = Path(__file__).parents[1] / "fixtures"
         self.chapter = json.loads((fixtures / "chapter.json").read_text())
@@ -98,8 +110,16 @@ class PrefetchScenario:
                 return httpx.Response(401)
             if uid == "3" and self.ch3_mode == "network-error":
                 raise httpx.ConnectError("offline", request=request)
-            state = {"reader": {"psvts": "state", "bookInfo": {"bookId": "1"}, "currentChapter": {"chapterUid": int(uid)}}}
-            return httpx.Response(200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>")
+            state = {
+                "reader": {
+                    "psvts": "state",
+                    "bookInfo": {"bookId": "1"},
+                    "currentChapter": {"chapterUid": int(uid)},
+                }
+            }
+            return httpx.Response(
+                200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
+            )
         if path.startswith("/web/book/chapter/"):
             endpoint = path.rsplit("/", 1)[1]
             uid = self.uids[json.loads(request.content)["c"]]
@@ -108,13 +128,25 @@ class PrefetchScenario:
                 if uid == "3" or (uid == "2" and self.ch2_with_style):
                     return httpx.Response(200, text=self.style["part"])
                 return httpx.Response(200, json={})
-            fixture = self.illustrated if (uid == "3" and self.ch3_mode == "illustrated") else self.chapter
+            fixture = (
+                self.illustrated
+                if (uid == "3" and self.ch3_mode == "illustrated")
+                else self.chapter
+            )
             return httpx.Response(200, text=fixture["parts"][("e_0", "e_1", "e_3").index(endpoint)])
         if path == "/web/book/chapterInfos":
             self.requests.append((path, "3"))
-            return httpx.Response(200, json=[{"bookId": "1", "updated": [
-                {"chapterUid": 3, "tar": "https://res.weread.qq.com/ch3-assets"},
-            ]}])
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "bookId": "1",
+                        "updated": [
+                            {"chapterUid": 3, "tar": "https://res.weread.qq.com/ch3-assets"},
+                        ],
+                    }
+                ],
+            )
         if request.url.host == "res.weread.qq.com":
             self.requests.append(("image-tar", "3"))
             self.ch3_done.set()
@@ -126,11 +158,16 @@ class PrefetchScenario:
         if api == "/shelf/sync":
             return httpx.Response(200, json={"books": [{"bookId": "1", "title": "预取测试书"}]})
         if api == "/book/chapterinfo":
-            return httpx.Response(200, json={"chapters": [
-                {"chapterUid": 2, "title": "第一章", "level": 1},
-                {"chapterUid": 3, "title": "第二章", "level": 1},
-                {"chapterUid": 4, "title": "第三章", "level": 1},
-            ]})
+            return httpx.Response(
+                200,
+                json={
+                    "chapters": [
+                        {"chapterUid": 2, "title": "第一章", "level": 1},
+                        {"chapterUid": 3, "title": "第二章", "level": 1},
+                        {"chapterUid": 4, "title": "第三章", "level": 1},
+                    ]
+                },
+            )
         if api == "/book/getprogress":
             return httpx.Response(200, json={"bookId": "1", "book": {}})
         assert api == "/_list"
@@ -138,14 +175,21 @@ class PrefetchScenario:
 
 
 @asynccontextmanager
-async def open_book(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: PrefetchScenario,
-                    *, delay: float = 0.05) -> AsyncIterator[tuple[WereadApp, Pilot[None]]]:
+async def open_book(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: PrefetchScenario,
+    *,
+    delay: float = 0.05,
+) -> AsyncIterator[tuple[WereadApp, Pilot[None]]]:
     """隔离主目录与终端能力，按 delay 设定预取防抖并打开测试书籍。"""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(terminal, "Image", TGPRenderable)
     monkeypatch.setattr(get_cell_size, "_result", CellSize(8, 16), raising=False)
     monkeypatch.setattr(ReaderScreen, "PREFETCH_DELAY_SECONDS", delay)
-    app = WereadApp(AccountService(scenario.credentials, httpx.MockTransport(scenario.respond)), scenario.store)
+    app = WereadApp(
+        AccountService(scenario.credentials, httpx.MockTransport(scenario.respond)), scenario.store
+    )
     async with app.run_test(size=(100, 40)) as pilot:
         await pilot.pause()
         await asyncio.wait_for(app.workers.wait_for_complete(), 5)
@@ -154,7 +198,8 @@ async def open_book(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: P
 
 
 async def test_next_chapter_auto_prefetches_and_switches_from_cache_without_network(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """首帧就绪后自动后台预取下一章正文、样式与插图，按 ] 切章零请求命中且无离线告警。"""
     scenario = PrefetchScenario(tmp_path, ch3_mode="illustrated")
@@ -176,7 +221,8 @@ async def test_next_chapter_auto_prefetches_and_switches_from_cache_without_netw
 
 
 async def test_r_key_in_graphics_screen_force_refreshes_and_preserves_anchor_and_settings(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """图形页按 r 强制联网拉取本章正文与样式、更新缓存，并保留阅读锚点与字号/行距。"""
     scenario = PrefetchScenario(tmp_path, ch3_mode="illustrated")
@@ -222,7 +268,8 @@ async def test_r_key_in_graphics_screen_force_refreshes_and_preserves_anchor_and
 
 
 async def test_leaving_book_and_quick_switch_cancel_pending_prefetch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """离书返回书架或快速切章时立即取消挂起与进行中的后台预取任务。"""
     # 1. 离书返回书架：进行中且阻塞的第 3 章预取任务应被立即取消
@@ -238,7 +285,10 @@ async def test_leaving_book_and_quick_switch_cancel_pending_prefetch(
 
     # 2. 仍在防抖窗口内按 Esc 离书：挂起定时器被取消且不会为第 3 章发起请求
     scenario2 = PrefetchScenario(tmp_path / "leave-debounce", ch3_mode="illustrated")
-    async with open_book(tmp_path / "leave-debounce", monkeypatch, scenario2, delay=5.0) as (app, pilot):
+    async with open_book(tmp_path / "leave-debounce", monkeypatch, scenario2, delay=5.0) as (
+        app,
+        pilot,
+    ):
         first2 = await wait_for_page(app, pilot, chapter_uid="2")
         reader = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
         assert reader.prefetch_timer is not None
@@ -251,7 +301,10 @@ async def test_leaving_book_and_quick_switch_cancel_pending_prefetch(
 
     # 3. 阻塞中的第 3 章预取期间按 ] 快速切章：旧预取被立即取消并顺利切入目标章
     scenario3 = PrefetchScenario(tmp_path / "switch-blocked", blocked_uid="3")
-    async with open_book(tmp_path / "switch-blocked", monkeypatch, scenario3, delay=0.05) as (app, pilot):
+    async with open_book(tmp_path / "switch-blocked", monkeypatch, scenario3, delay=0.05) as (
+        app,
+        pilot,
+    ):
         first3 = await wait_for_page(app, pilot, chapter_uid="2")
         await asyncio.wait_for(scenario3.blocked_started.wait(), 3)
         scenario3.blocked_uid = None
@@ -262,14 +315,19 @@ async def test_leaving_book_and_quick_switch_cancel_pending_prefetch(
 
     # 4. 防抖窗口内按 ] / [ 快速切章：挂起预取定时器被取消且不为跳过的后续章浪费请求
     scenario4 = PrefetchScenario(tmp_path / "switch-debounce", ch3_mode="illustrated")
-    async with open_book(tmp_path / "switch-debounce", monkeypatch, scenario4, delay=0.25) as (app, pilot):
+    async with open_book(tmp_path / "switch-debounce", monkeypatch, scenario4, delay=0.25) as (
+        app,
+        pilot,
+    ):
         first4 = await wait_for_page(app, pilot, chapter_uid="2")
         reader4 = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
         assert reader4.prefetch_timer is not None
         scenario4.requests.clear()
         await pilot.press("]")
         second4 = await wait_for_page(app, pilot, chapter_uid="3", exclude=first4)
-        ch3_body_requests = [endpoint for endpoint, uid in scenario4.requests if uid == "3" and endpoint == "e_0"]
+        ch3_body_requests = [
+            endpoint for endpoint, uid in scenario4.requests if uid == "3" and endpoint == "e_0"
+        ]
         assert ch3_body_requests == ["e_0"]
         assert reader4.prefetch_timer is not None
         await pilot.press("[")
@@ -280,7 +338,9 @@ async def test_leaving_book_and_quick_switch_cancel_pending_prefetch(
 
 @pytest.mark.parametrize("failure_mode", ["unauthorized", "network-error"])
 async def test_prefetch_failure_stays_silent_without_logout_or_offline_flag(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_mode: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_mode: str,
 ) -> None:
     """后台预取遇 401 或网络故障时保持静默：不登出、不弹新错误/告警、不置离线缓存标记。"""
     scenario = PrefetchScenario(tmp_path, ch3_mode=failure_mode)
@@ -292,13 +352,17 @@ async def test_prefetch_failure_stays_silent_without_logout_or_offline_flag(
         await pilot.pause()
         assert app.screen is first
         assert not first.provider.using_cache
-        new_alerts = [entry for key, entry in app.task_entries.items()
-                      if key not in before_entries and entry.level in ("error", "warning")]
+        new_alerts = [
+            entry
+            for key, entry in app.task_entries.items()
+            if key not in before_entries and entry.level in ("error", "warning")
+        ]
         assert new_alerts == []
 
 
 async def test_round_trip_cached_chapter_switches_succeed_under_eager_task_factory(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """tmp_path/monkeypatch 隔离缓存与终端；eager_task_factory 下经 []、目录与边界翻页往返切章不卡死。"""
     assert asyncio.get_running_loop().get_task_factory() is asyncio.eager_task_factory

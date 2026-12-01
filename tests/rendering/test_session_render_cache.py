@@ -5,12 +5,15 @@ import json
 from pathlib import Path
 from typing import Any
 
-from PIL import Image
 import pytest
+from PIL import Image
 
 from weread_tui.reading.source_positions import prepare_document
 from weread_tui.rendering.graphics_render import RenderSession
-from weread_tui.rendering.session_render_cache import SessionRenderWorkspace, build_render_fingerprint
+from weread_tui.rendering.session_render_cache import (
+    SessionRenderWorkspace,
+    build_render_fingerprint,
+)
 
 
 def _track_worker_jobs(
@@ -44,7 +47,8 @@ def _track_worker_jobs(
 
 
 async def test_workspace_cleans_orphan_dirs_warms_worker_and_destroys_all_artifacts_on_close(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """初始化应清理 render 下孤立残留目录而不误删活跃工作区，预热并复用单进程，关闭后零残留。"""
     render_root = tmp_path / "render"
@@ -100,27 +104,38 @@ async def test_workspace_cleans_orphan_dirs_warms_worker_and_destroys_all_artifa
 
 
 async def test_render_session_reuses_workspace_entry_pdf_pngs_and_pagemap_without_repaginating(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """命中会话渲染缓存时跳过 paginate，直接复用 PageMap、chapter.pdf 与已有 PNG，并支持按需栅格化未生成页。"""
     spawned, sent_jobs = _track_worker_jobs(monkeypatch)
     source = (
-        '<html><body>'
-        '<p>首页正文</p>'
+        "<html><body>"
+        "<p>首页正文</p>"
         '<p style="break-before:page">次页正文</p>'
         '<p style="break-before:page">末页正文</p>'
-        '</body></html>'
+        "</body></html>"
     )
     prepared = prepare_document(source)
     workspace = SessionRenderWorkspace(tmp_path / "render")
     first = RenderSession(tmp_path / "render", workspace=workspace)
     second = RenderSession(tmp_path / "render", workspace=workspace)
     try:
-        assert await first.paginate(
-            prepared, stylesheet="", images={}, width=320, height=400,
-            font_size=20, line_height=1.6, foreground="#000000",
-            book_id="b1", chapter_uid="c2",
-        ) == 3
+        assert (
+            await first.paginate(
+                prepared,
+                stylesheet="",
+                images={},
+                width=320,
+                height=400,
+                font_size=20,
+                line_height=1.6,
+                foreground="#000000",
+                book_id="b1",
+                chapter_uid="c2",
+            )
+            == 3
+        )
         await first.export_pdf()
         first_page_map = first.page_map
         assert first_page_map is not None
@@ -132,11 +147,21 @@ async def test_render_session_reuses_workspace_entry_pdf_pngs_and_pagemap_withou
         assert not first_dir.exists()
 
         jobs_before_hit = len(sent_jobs)
-        assert await second.paginate(
-            prepared, stylesheet="", images={}, width=320, height=400,
-            font_size=20, line_height=1.6, foreground="#000000",
-            book_id="b1", chapter_uid="c2",
-        ) == 3
+        assert (
+            await second.paginate(
+                prepared,
+                stylesheet="",
+                images={},
+                width=320,
+                height=400,
+                font_size=20,
+                line_height=1.6,
+                foreground="#000000",
+                book_id="b1",
+                chapter_uid="c2",
+            )
+            == 3
+        )
         assert second.has_pdf
         assert second.page_map == first_page_map
         # 复用已生成的第 0、1 页位图时不应产生任何子进程 IPC。
@@ -159,14 +184,17 @@ async def test_render_session_reuses_workspace_entry_pdf_pngs_and_pagemap_withou
 
 
 async def test_workspace_fingerprint_distinguishes_all_layout_inputs_and_invalidates_chapter(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """正文版本、样式、插图、像素视口、字号、行距、前景色或章节变化均不误命中；invalidate_chapter 主动失效。"""
     _, sent_jobs = _track_worker_jobs(monkeypatch)
     img_path = tmp_path / "pic.png"
     Image.new("RGB", (8, 8), "red").save(img_path, format="PNG")
     prepared_a = prepare_document('<html><body><p>甲章正文</p><img src="pic.png"/></body></html>')
-    prepared_b = prepare_document('<html><body><p>甲章新版正文</p><img src="pic.png"/></body></html>')
+    prepared_b = prepare_document(
+        '<html><body><p>甲章新版正文</p><img src="pic.png"/></body></html>'
+    )
     workspace = SessionRenderWorkspace(tmp_path / "render", max_entries=16)
 
     async def render_once(
@@ -232,7 +260,8 @@ async def test_workspace_fingerprint_distinguishes_all_layout_inputs_and_invalid
 
 
 async def test_workspace_lru_evicts_least_recently_used_entry_beyond_capacity_six(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """默认上限 6 条目：访问旧条目刷新活跃度，写入第 7 条时淘汰最久未用条目并删除其临时目录。"""
     _, sent_jobs = _track_worker_jobs(monkeypatch)
@@ -246,8 +275,13 @@ async def test_workspace_lru_evicts_least_recently_used_entry_beyond_capacity_si
         session = RenderSession(tmp_path / "render", workspace=workspace)
         try:
             await session.paginate(
-                docs[index], stylesheet="", images={}, width=320, height=400,
-                book_id="b1", chapter_uid=f"c{index}",
+                docs[index],
+                stylesheet="",
+                images={},
+                width=320,
+                height=400,
+                book_id="b1",
+                chapter_uid=f"c{index}",
             )
             await session.export_pdf()
         finally:
@@ -274,60 +308,70 @@ async def test_workspace_lru_evicts_least_recently_used_entry_beyond_capacity_si
 
 
 async def test_workspace_prerender_caches_pdf_first_two_pages_and_pagemap_for_zero_ipc_hit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """后台预渲染写入完整 chapter.pdf、首 2 页 PNG 与 PageMap；随后打开该章零 IPC 命中。"""
     _, sent_jobs = _track_worker_jobs(monkeypatch)
     three_pages = prepare_document(
-        '<html><body>'
-        '<p>预渲染首页</p>'
+        "<html><body>"
+        "<p>预渲染首页</p>"
         '<p style="break-before:page">预渲染次页</p>'
         '<p style="break-before:page">预渲染末页</p>'
-        '</body></html>'
+        "</body></html>"
     )
-    single_page = prepare_document('<html><body><p>单页预渲染</p></body></html>')
+    single_page = prepare_document("<html><body><p>单页预渲染</p></body></html>")
     workspace = SessionRenderWorkspace(tmp_path / "render")
     session = RenderSession(tmp_path / "render", workspace=workspace)
     single_session = RenderSession(tmp_path / "render", workspace=workspace)
     try:
-        assert await workspace.prerender_chapter(
-            three_pages,
-            book_id="b1",
-            chapter_uid="c3",
-            stylesheet="",
-            images={},
-            width=320,
-            height=400,
-            font_size=20,
-            line_height=1.6,
-            foreground="#000000",
-        ) is True
-        assert await workspace.prerender_chapter(
-            single_page,
-            book_id="b1",
-            chapter_uid="c4",
-            stylesheet="",
-            images={},
-            width=320,
-            height=400,
-            font_size=20,
-            line_height=1.6,
-            foreground="#000000",
-        ) is True
+        assert (
+            await workspace.prerender_chapter(
+                three_pages,
+                book_id="b1",
+                chapter_uid="c3",
+                stylesheet="",
+                images={},
+                width=320,
+                height=400,
+                font_size=20,
+                line_height=1.6,
+                foreground="#000000",
+            )
+            is True
+        )
+        assert (
+            await workspace.prerender_chapter(
+                single_page,
+                book_id="b1",
+                chapter_uid="c4",
+                stylesheet="",
+                images={},
+                width=320,
+                height=400,
+                font_size=20,
+                line_height=1.6,
+                foreground="#000000",
+            )
+            is True
+        )
 
         jobs_after_prerender = len(sent_jobs)
-        assert await session.paginate(
-            three_pages,
-            stylesheet="",
-            images={},
-            width=320,
-            height=400,
-            font_size=20,
-            line_height=1.6,
-            foreground="#000000",
-            book_id="b1",
-            chapter_uid="c3",
-        ) == 3
+        assert (
+            await session.paginate(
+                three_pages,
+                stylesheet="",
+                images={},
+                width=320,
+                height=400,
+                font_size=20,
+                line_height=1.6,
+                foreground="#000000",
+                book_id="b1",
+                chapter_uid="c3",
+            )
+            == 3
+        )
         assert session.cache_hit is True
         assert session.has_pdf is True
         assert session.page_map is not None
@@ -335,18 +379,21 @@ async def test_workspace_prerender_caches_pdf_first_two_pages_and_pagemap_for_ze
         assert (await session.page(1)).is_file()
         assert len(sent_jobs) == jobs_after_prerender
 
-        assert await single_session.paginate(
-            single_page,
-            stylesheet="",
-            images={},
-            width=320,
-            height=400,
-            font_size=20,
-            line_height=1.6,
-            foreground="#000000",
-            book_id="b1",
-            chapter_uid="c4",
-        ) == 1
+        assert (
+            await single_session.paginate(
+                single_page,
+                stylesheet="",
+                images={},
+                width=320,
+                height=400,
+                font_size=20,
+                line_height=1.6,
+                foreground="#000000",
+                book_id="b1",
+                chapter_uid="c4",
+            )
+            == 1
+        )
         assert single_session.cache_hit is True
         assert (await single_session.page(0)).is_file()
         assert len(sent_jobs) == jobs_after_prerender
@@ -361,7 +408,8 @@ async def test_workspace_prerender_caches_pdf_first_two_pages_and_pagemap_for_ze
 
 
 async def test_foreground_render_preempts_in_flight_background_prerender_and_handles_failure_silently(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """前台排版必须立即抢占取消进行中的后台预渲染；预渲染失败应静默返回 False 且不破坏后续前台渲染。"""
     import sys
@@ -374,12 +422,22 @@ async def test_foreground_render_preempts_in_flight_background_prerender_and_han
     async def scripted_spawn(*command: str, **options: Any) -> asyncio.subprocess.Process:
         """按 mode 模拟挂起的后台预渲染进程、异常退出的后台进程与真实渲染进程。"""
         if mode == "slow":
-            process = await spawn(sys.executable, "-c", "import sys, time; sys.stdin.readline(); time.sleep(60)", **options)
+            process = await spawn(
+                sys.executable,
+                "-c",
+                "import sys, time; sys.stdin.readline(); time.sleep(60)",
+                **options,
+            )
             children.append(process)
             slow_started.set()
             return process
         if mode == "fail":
-            process = await spawn(sys.executable, "-c", "import sys; sys.stdin.readline(); raise SystemExit(2)", **options)
+            process = await spawn(
+                sys.executable,
+                "-c",
+                "import sys; sys.stdin.readline(); raise SystemExit(2)",
+                **options,
+            )
             children.append(process)
             return process
         process = await spawn(*command, **options)
@@ -407,21 +465,32 @@ async def test_foreground_render_preempts_in_flight_background_prerender_and_han
 
         # 前台立即发起排版：抢占取消后台预渲染并透明拉起新进程完成前台任务。
         mode = "real"
-        assert await session.paginate(
-            fg_doc,
-            stylesheet="",
-            images={},
-            width=320,
-            height=400,
-            book_id="b1",
-            chapter_uid="c2",
-        ) == 1
+        assert (
+            await session.paginate(
+                fg_doc,
+                stylesheet="",
+                images={},
+                width=320,
+                height=400,
+                book_id="b1",
+                chapter_uid="c2",
+            )
+            == 1
+        )
         with pytest.raises(asyncio.CancelledError):
             await bg_task
         assert children[0].returncode is not None
         bg_fp = build_render_fingerprint(
-            revision=bg_doc.revision, stylesheet="", images={}, width=320, height=400,
-            font_size=20, line_height=1.6, foreground="#000000", book_id="b1", chapter_uid="c3",
+            revision=bg_doc.revision,
+            stylesheet="",
+            images={},
+            width=320,
+            height=400,
+            font_size=20,
+            line_height=1.6,
+            foreground="#000000",
+            book_id="b1",
+            chapter_uid="c3",
         )
         assert not workspace.has_entry(bg_fp)
 
@@ -441,15 +510,18 @@ async def test_foreground_render_preempts_in_flight_background_prerender_and_han
         assert not workspace.has_entry(bg_fp)
 
         mode = "real"
-        assert await session.paginate(
-            bg_doc,
-            stylesheet="",
-            images={},
-            width=320,
-            height=400,
-            book_id="b1",
-            chapter_uid="c3",
-        ) == 1
+        assert (
+            await session.paginate(
+                bg_doc,
+                stylesheet="",
+                images={},
+                width=320,
+                height=400,
+                book_id="b1",
+                chapter_uid="c3",
+            )
+            == 1
+        )
     finally:
         await session.close()
         await workspace.close()
@@ -457,7 +529,8 @@ async def test_foreground_render_preempts_in_flight_background_prerender_and_han
 
 
 async def test_closing_render_session_while_shared_worker_is_writing_reaps_inflight_task_before_cleanup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """共享长驻子进程正在向单章会话目录写文件时关闭该 RenderSession，应先取消并回收在途任务再删目录，不抛 OSError。"""
     import sys
@@ -503,41 +576,50 @@ async def test_closing_render_session_while_shared_worker_is_writing_reaps_infli
 
         # 共享工作区在单章会话异常收口后仍可透明重建子进程继续服务后续章节。
         mode = "real"
-        assert await next_session.paginate("<p>后续章</p>", stylesheet="", images={}, width=320, height=400) == 1
+        assert (
+            await next_session.paginate(
+                "<p>后续章</p>", stylesheet="", images={}, width=320, height=400
+            )
+            == 1
+        )
     finally:
         await next_session.close()
         await workspace.close()
 
 
 async def test_render_session_recovers_missing_pdf_when_worker_restarts_before_export(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """chapter.pdf 尚未归档时若长驻子进程重启导致内存文档丢失，翻页与 export_pdf 应透明重建 PDF 并写入工作区缓存。"""
     _, sent_jobs = _track_worker_jobs(monkeypatch)
     source = (
-        '<html><body>'
-        '<p>恢复测试第零页</p>'
+        "<html><body>"
+        "<p>恢复测试第零页</p>"
         '<p style="break-before:page">恢复测试第一页</p>'
         '<p style="break-before:page">恢复测试第二页</p>'
-        '</body></html>'
+        "</body></html>"
     )
     prepared = prepare_document(source)
     workspace = SessionRenderWorkspace(tmp_path / "render")
     session = RenderSession(tmp_path / "render", workspace=workspace)
     reuse_session = RenderSession(tmp_path / "render", workspace=workspace)
     try:
-        assert await session.paginate(
-            prepared,
-            stylesheet="",
-            images={},
-            width=320,
-            height=400,
-            font_size=20,
-            line_height=1.6,
-            foreground="#000000",
-            book_id="b1",
-            chapter_uid="c2",
-        ) == 3
+        assert (
+            await session.paginate(
+                prepared,
+                stylesheet="",
+                images={},
+                width=320,
+                height=400,
+                font_size=20,
+                line_height=1.6,
+                foreground="#000000",
+                book_id="b1",
+                chapter_uid="c2",
+            )
+            == 3
+        )
         assert not session.has_pdf
         assert (await session.page(0)).is_file()
 
@@ -554,18 +636,21 @@ async def test_render_session_recovers_missing_pdf_when_worker_restarts_before_e
 
         # 重建并同步进工作区后，新会话打开同一章应直接命中会话缓存且零 paginate。
         paginate_before = sum(1 for job in sent_jobs if job["action"] == "paginate")
-        assert await reuse_session.paginate(
-            prepared,
-            stylesheet="",
-            images={},
-            width=320,
-            height=400,
-            font_size=20,
-            line_height=1.6,
-            foreground="#000000",
-            book_id="b1",
-            chapter_uid="c2",
-        ) == 3
+        assert (
+            await reuse_session.paginate(
+                prepared,
+                stylesheet="",
+                images={},
+                width=320,
+                height=400,
+                font_size=20,
+                line_height=1.6,
+                foreground="#000000",
+                book_id="b1",
+                chapter_uid="c2",
+            )
+            == 3
+        )
         assert reuse_session.cache_hit is True
         assert sum(1 for job in sent_jobs if job["action"] == "paginate") == paginate_before
     finally:

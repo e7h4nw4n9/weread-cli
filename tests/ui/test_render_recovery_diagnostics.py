@@ -4,21 +4,22 @@ import asyncio
 from pathlib import Path
 
 import pytest
+from test_reader_lifecycle import reading_app, wait_for_page
 
 from weread_tui.core import diagnostics
 from weread_tui.core.models import ChapterDocument
 from weread_tui.weread.chapter_protocol import ContentError
 from weread_tui.weread.web_reader import WebSessionExpired
 
-from test_reader_lifecycle import reading_app, wait_for_page
-
 
 @pytest.mark.parametrize("scenario", ["stylesheet", "expired", "stale", "cancelled"])
 async def test_recoverable_render_errors_log_only_current_failures(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
 ) -> None:
     """scenario 覆盖 CSS 降级、登录恢复、迟到失败及正常取消，不保存异常正文。"""
-    async with reading_app(tmp_path, monkeypatch, cloud={}) as (app, pilot, store):
+    async with reading_app(tmp_path, monkeypatch, cloud={}) as (app, pilot, _store):
         page = await wait_for_page(app, pilot)
         assert diagnostics.configure()
         log = tmp_path / ".local/state/weread-tui/weread.log"
@@ -62,7 +63,9 @@ async def test_recoverable_render_errors_log_only_current_failures(
 
 @pytest.mark.parametrize("source", ["cloud", "local"])
 async def test_resume_locate_failure_logs_render_locate_diagnostics(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
 ) -> None:
     """source 覆盖云端与本地续读定位失败，均记录 render.locate 诊断且不泄露正文。"""
     from typing import Literal, cast
@@ -70,7 +73,7 @@ async def test_resume_locate_failure_logs_render_locate_diagnostics(
     from weread_tui.core.positions import ContentAnchor
     from weread_tui.reading.reading_resume import ResumePoint
 
-    async with reading_app(tmp_path, monkeypatch, cloud={}) as (app, pilot, store):
+    async with reading_app(tmp_path, monkeypatch, cloud={}) as (app, pilot, _store):
         page = await wait_for_page(app, pilot)
         assert diagnostics.configure()
         log = tmp_path / ".local/state/weread-tui/weread.log"
@@ -80,7 +83,9 @@ async def test_resume_locate_failure_logs_render_locate_diagnostics(
         monkeypatch.setattr(page, "dismiss", lambda reason=None: dismissed.append(reason))
         page.session.page_count = 0
         resume_source = cast(Literal["local", "cloud"], source)
-        page.resume_position = ResumePoint(ContentAnchor("t0", 0, page.prepared.revision), 100.0, resume_source, "")
+        page.resume_position = ResumePoint(
+            ContentAnchor("t0", 0, page.prepared.revision), 100.0, resume_source, ""
+        )
         missing = ContentAnchor("t999", 0, page.prepared.revision)
         await page.render_chapter(missing, page.render_version)
 
@@ -95,14 +100,16 @@ async def test_resume_locate_failure_logs_render_locate_diagnostics(
 
 
 async def test_render_completion_missing_images_and_page_failure_logging(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """验证缺图告警、排版完成、重排、翻页帧与单页失败回滚均按级别记录且脱敏。"""
     import json
+
     from weread_tui.rendering.graphics_render import RenderError
     from weread_tui.weread.resources import ImageResources
 
-    async with reading_app(tmp_path, monkeypatch, cloud={}) as (app, pilot, store):
+    async with reading_app(tmp_path, monkeypatch, cloud={}) as (app, pilot, _store):
         page = await wait_for_page(app, pilot)
         assert diagnostics.configure(level="debug")
         log = tmp_path / ".local/state/weread-tui/weread.log"
@@ -139,7 +146,11 @@ async def test_render_completion_missing_images_and_page_failure_logging(
 
         content = log.read_bytes()[before:].decode()
         assert "secret-missing" not in content and "secret-render-page-error" not in content
-        entries = [(line.split(" ", 3)[2], json.loads(line.split(" ", 3)[3])) for line in content.splitlines() if line.strip()]
+        entries = [
+            (line.split(" ", 3)[2], json.loads(line.split(" ", 3)[3]))
+            for line in content.splitlines()
+            if line.strip()
+        ]
         level_stages = {(level, record["stage"]) for level, record in entries}
         assert {
             ("INFO", "reader.reflow"),
@@ -151,5 +162,7 @@ async def test_render_completion_missing_images_and_page_failure_logging(
         } <= level_stages
         missing_record = next(record for _, record in entries if record["stage"] == "render.images")
         assert missing_record["missing_count"] == 1 and missing_record["total_count"] == 2
-        completed_record = next(record for _, record in entries if record["stage"] == "render.completed")
+        completed_record = next(
+            record for _, record in entries if record["stage"] == "render.completed"
+        )
         assert "page_count" in completed_record and "elapsed_ms" in completed_record

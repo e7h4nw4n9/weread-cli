@@ -7,12 +7,20 @@ from typing import Any
 from uuid import uuid4
 
 import httpx
+from cloud_probe import (
+    ROOT,
+    choose_book,
+    choose_passage,
+    gateway,
+    my_thoughts,
+    outcome,
+    renew_for_probe,
+    save_report,
+)
 
-from cloud_probe import ROOT, choose_book, choose_passage, gateway, my_thoughts, outcome, renew_for_probe, save_report
-from weread_tui.weread.client import create_web_client
 from weread_tui.account.credentials import CredentialStore
-from weread_tui.weread.write_client import WriteClient
-from weread_tui.weread.write_client import matching_account
+from weread_tui.weread.client import create_web_client
+from weread_tui.weread.write_client import WriteClient, matching_account
 from weread_tui.weread.write_protocol import WriteContext
 
 JOURNAL = "annotation-probe-session.json"
@@ -36,7 +44,9 @@ def find_review(value: Any, review_id: str) -> dict[str, Any] | None:
     return None
 
 
-async def cleanup(session: dict[str, Any], report: dict[str, Any], cookies: httpx.Cookies | None = None) -> None:
+async def cleanup(
+    session: dict[str, Any], report: dict[str, Any], cookies: httpx.Cookies | None = None
+) -> None:
     """清理 session 的新建标识，report 保存结果；cookies 可沿用本轮已续期的会话。"""
     credentials = CredentialStore.system().load()
     if credentials.vid != session["account_id"]:
@@ -65,10 +75,14 @@ async def cleanup(session: dict[str, Any], report: dict[str, Any], cookies: http
             report["highlight_deletion"] = outcome(result)
             if result.status != "confirmed":
                 raise ValueError("划线删除未确认，已保留清理标识。")
-            marks = await gateway(credentials, "/book/bookmarklist", bookId=context.book_id, synckey=0)
+            marks = await gateway(
+                credentials, "/book/bookmarklist", bookId=context.book_id, synckey=0
+            )
             if not isinstance(marks.get("updated"), list):
                 raise ValueError("划线回包缺少完整列表，不能证明删除成功。")
-            if any(str(item.get("bookmarkId")) == session["bookmark_id"] for item in marks["updated"]):
+            if any(
+                str(item.get("bookmarkId")) == session["bookmark_id"] for item in marks["updated"]
+            ):
                 raise ValueError("删除后仍读到测试划线，未标记清理成功。")
             session["bookmark_id"] = None
             save_report(JOURNAL, session)
@@ -99,11 +113,16 @@ async def verify(cleanup_only: bool) -> None:
         return
 
     book = await choose_book()
-    marks = await gateway(book.credentials, "/book/bookmarklist", bookId=book.context.book_id, synckey=0)
+    marks = await gateway(
+        book.credentials, "/book/bookmarklist", bookId=book.context.book_id, synckey=0
+    )
     if not isinstance(marks.get("updated"), list):
         raise ValueError("未取得本人完整划线列表，不猜测可用测试范围。")
-    ranges = [item["range"] for item in marks.get("updated", [])
-              if str(item.get("chapterUid")) == book.context.chapter_uid and item.get("range")]
+    ranges = [
+        item["range"]
+        for item in marks.get("updated", [])
+        if str(item.get("chapterUid")) == book.context.chapter_uid and item.get("range")
+    ]
     value, passage, _ = choose_passage(book, ranges)
     marker = "WR-TUI 协议验证 " + uuid4().hex[:12]
     print(f"测试原文：{passage}\n将新建一条划线、一条私密想法、一条公开想法。")
@@ -112,9 +131,16 @@ async def verify(cleanup_only: bool) -> None:
     if input("同意上述新建测试操作，输入 WRITE：") != "WRITE":
         print("已取消，未写入云端。")
         return
-    session = {"account_id": book.credentials.vid, "book_id": book.context.book_id,
-               "chapter_uid": book.context.chapter_uid, "range": value, "marker": marker,
-               "bookmark_id": None, "review_ids": [], "cleaned": False}
+    session = {
+        "account_id": book.credentials.vid,
+        "book_id": book.context.book_id,
+        "chapter_uid": book.context.chapter_uid,
+        "range": value,
+        "marker": marker,
+        "bookmark_id": None,
+        "review_ids": [],
+        "cleaned": False,
+    }
     save_report(JOURNAL, session)
     try:
         async with book.web_client() as client:
@@ -131,17 +157,28 @@ async def verify(cleanup_only: bool) -> None:
             session["bookmark_id"] = str(result.data["bookmarkId"])
             session.pop("pending_create")
             save_report(JOURNAL, session)
-            marks = await gateway(book.credentials, "/book/bookmarklist", bookId=book.context.book_id, synckey=0)
-            match = next((item for item in marks.get("updated", [])
-                          if str(item.get("bookmarkId")) == session["bookmark_id"]), None)
+            marks = await gateway(
+                book.credentials, "/book/bookmarklist", bookId=book.context.book_id, synckey=0
+            )
+            match = next(
+                (
+                    item
+                    for item in marks.get("updated", [])
+                    if str(item.get("bookmarkId")) == session["bookmark_id"]
+                ),
+                None,
+            )
             report["highlight_readback"] = {
-                "found": match is not None, "range_matches": bool(match and match.get("range") == value),
+                "found": match is not None,
+                "range_matches": bool(match and match.get("range") == value),
                 "text_matches": bool(match and match.get("markText") == passage),
             }
             for private in (True, False):
                 session["pending_create"] = "private_thought" if private else "public_thought"
                 save_report(JOURNAL, session)
-                result = await writer.add_thought(value, passage, marker + "（协议测试，随后删除）", private=private)
+                result = await writer.add_thought(
+                    value, passage, marker + "（协议测试，随后删除）", private=private
+                )
                 label = "private" if private else "public"
                 report[label + "_creation"] = outcome(result)
                 if result.status != "confirmed":
@@ -152,14 +189,20 @@ async def verify(cleanup_only: bool) -> None:
                 session["review_ids"].append(review_id)
                 session.pop("pending_create")
                 save_report(JOURNAL, session)
-                response = await client.get("/web/review/single", params={"reviewId": review_id},
-                                            headers={"Referer": writer.referer})
+                response = await client.get(
+                    "/web/review/single",
+                    params={"reviewId": review_id},
+                    headers={"Referer": writer.referer},
+                )
                 response.raise_for_status()
                 record = find_review(response.json(), review_id)
                 report[label + "_readback"] = {
-                    "found": record is not None, "range_matches": bool(record and record.get("range") == value),
+                    "found": record is not None,
+                    "range_matches": bool(record and record.get("range") == value),
                     "abstract_matches": bool(record and record.get("abstract") == passage),
-                    "content_matches": bool(record and record.get("content") == marker + "（协议测试，随后删除）"),
+                    "content_matches": bool(
+                        record and record.get("content") == marker + "（协议测试，随后删除）"
+                    ),
                     "visibility": record.get("isPrivate") if record else None,
                     "record_fields": sorted(record) if record else [],
                 }
@@ -169,7 +212,11 @@ async def verify(cleanup_only: bool) -> None:
             await cleanup(session, report, cookies)
     finally:
         # 明确拒绝且没有新建标识或待确认请求时，没有需要删除的测试记录。
-        session["cleaned"] = not session.get("pending_create") and not session.get("bookmark_id") and not session["review_ids"]
+        session["cleaned"] = (
+            not session.get("pending_create")
+            and not session.get("bookmark_id")
+            and not session["review_ids"]
+        )
         save_report(JOURNAL, session)
         save_report(REPORT, report)
         print(f"诊断已保存：{ROOT / REPORT}。清理标识单独保留，不含凭据或私人正文。")
@@ -183,7 +230,11 @@ def main() -> None:
     try:
         asyncio.run(verify(args.cleanup))
     except (httpx.HTTPError, ValueError, KeyError, EOFError, KeyboardInterrupt) as error:
-        reason = str(error) if isinstance(error, ValueError) and not isinstance(error, json.JSONDecodeError) else type(error).__name__
+        reason = (
+            str(error)
+            if isinstance(error, ValueError) and not isinstance(error, json.JSONDecodeError)
+            else type(error).__name__
+        )
         parser.exit(1, f"验证已停止：{reason}。请保留诊断；未自动重试写入。\n")
 
 

@@ -14,7 +14,9 @@ import pytest
 
 @pytest.mark.parametrize("protocol", ["kitty", "sixel"])
 @pytest.mark.parametrize("initialize", [False, True])
-def test_terminal_replies_are_used_instead_of_terminal_name(protocol: str, initialize: bool) -> None:
+def test_terminal_replies_are_used_instead_of_terminal_name(
+    protocol: str, initialize: bool
+) -> None:
     """protocol 指定回复；initialize 确认图像库复用能力而不再查询终端。"""
     master, slave = pty.openpty()
     original = termios.tcgetattr(slave)
@@ -22,14 +24,19 @@ def test_terminal_replies_are_used_instead_of_terminal_name(protocol: str, initi
     if initialize:
         code += "output=sys.__stdout__; initialize_graphics(probe); assert sys.__stdout__ is output; from weread_tui.terminal.terminal import terminal_capabilities; caps=terminal_capabilities(); assert (caps.foreground,caps.background)==('#ffeedd','#001122'); "
     code += "print('RESULT'+json.dumps(asdict(probe)))"
-    process = subprocess.Popen([sys.executable, "-c", code], stdin=slave, stdout=slave, stderr=slave,
-                               env={**os.environ, "TERM_PROGRAM": "unsupported-name"})
+    process = subprocess.Popen(
+        [sys.executable, "-c", code],
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        env={**os.environ, "TERM_PROGRAM": "unsupported-name"},
+    )
     data = b""
     sent = False
     deadline = monotonic() + 5
     try:
         while monotonic() < deadline:
-            if select.select([master], [], [], .1)[0]:
+            if select.select([master], [], [], 0.1)[0]:
                 data += os.read(master, 4096)
                 if b"\x1b[16t" in data and not sent:
                     os.write(master, b"\x1b]11;rgb:0000/1111/2222\x07\x1b[6;24;12t")
@@ -61,12 +68,27 @@ def test_silent_terminal_times_out_and_restores_input_mode() -> None:
     original = termios.tcgetattr(slave)
     started = monotonic()
     try:
-        result = subprocess.run([sys.executable, "-c", "from weread_tui.terminal.startup import probe_terminal; from dataclasses import asdict; import json; print('RESULT'+json.dumps(asdict(probe_terminal(.05))))"],
-                                stdin=slave, stdout=slave, stderr=slave, timeout=3)
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from weread_tui.terminal.startup import probe_terminal; from dataclasses import asdict; import json; print('RESULT'+json.dumps(asdict(probe_terminal(.05))))",
+            ],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            timeout=3,
+        )
         assert result.returncode == 0
         data = os.read(master, 4096)
         probe = json.loads(data.split(b"RESULT", 1)[1].strip())
-        assert probe == {"protocol": "", "cell_width": 0, "cell_height": 0, "foreground": "", "background": ""}
+        assert probe == {
+            "protocol": "",
+            "cell_width": 0,
+            "cell_height": 0,
+            "foreground": "",
+            "background": "",
+        }
         assert monotonic() - started < 2
         mode_flags = termios.ECHO | termios.ICANON | termios.ISIG
         assert termios.tcgetattr(slave)[3] & mode_flags == original[3] & mode_flags
@@ -81,14 +103,18 @@ def test_doctor_uses_real_terminal_replies_and_native_render(complete: bool) -> 
     if sys.platform != "darwin":
         pytest.skip("原生验收针对 macOS")
     master, slave = pty.openpty()
-    process = subprocess.Popen([str(os.path.join(os.path.dirname(sys.executable), "weread")), "doctor"],
-                               stdin=slave, stdout=slave, stderr=slave)
+    process = subprocess.Popen(
+        [str(os.path.join(os.path.dirname(sys.executable), "weread")), "doctor"],
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+    )
     data = b""
     sent = False
     deadline = monotonic() + 25
     try:
         while monotonic() < deadline:
-            if select.select([master], [], [], .1)[0]:
+            if select.select([master], [], [], 0.1)[0]:
                 data += os.read(master, 4096)
                 if b"\x1b[16t" in data and not sent:
                     reply = b"\x1b_Gi=31;OK\x1b\\\x1b[6;24;12t\x1b]10;rgb:ffff/eeee/dddd\x07"
@@ -96,7 +122,7 @@ def test_doctor_uses_real_terminal_replies_and_native_render(complete: bool) -> 
                         reply += b"\x1b]11;rgb:0000/1111/2222\x1b\\"
                     os.write(master, reply)
                     sent = True
-            if process.poll() is not None and not select.select([master], [], [], .05)[0]:
+            if process.poll() is not None and not select.select([master], [], [], 0.05)[0]:
                 break
         process.wait(timeout=2)
         output = data.decode(errors="replace")
@@ -117,14 +143,16 @@ def test_doctor_uses_real_terminal_replies_and_native_render(complete: bool) -> 
 
 def test_terminal_mode_failure_has_a_controlled_error() -> None:
     """真实非终端描述符触发 termios.error，公开探测边界应统一转为可诊断错误。"""
-    code = '''
+    code = """
 from weread_tui.terminal.startup import probe_terminal
 try:
     probe_terminal()
 except OSError:
     print('controlled terminal failure')
-'''
-    result = subprocess.run([sys.executable, "-c", code], input="", capture_output=True, text=True, timeout=3)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code], input="", capture_output=True, text=True, timeout=3
+    )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "controlled terminal failure"
     assert "Traceback" not in result.stderr

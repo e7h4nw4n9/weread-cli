@@ -1,24 +1,19 @@
 """按账号隔离、按正文版本保留的 SQLite 阅读记录。"""
 
-from collections.abc import Iterator
-from contextlib import contextmanager
-from dataclasses import dataclass, replace
-from pathlib import Path
 import sqlite3
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import replace
+from pathlib import Path
 from uuid import uuid4
-
-from weread_tui.storage import reading_time
-from weread_tui.storage.reading_time import TimeInterval
-from weread_tui.sync.models import PendingPosition
-from weread_tui.storage.sync_records import get_record
-from weread_tui.storage.sync_records import put_record
 
 from weread_tui.core.models import ChapterDocument
 from weread_tui.core.positions import ContentAnchor
-
-
-from weread_tui.sync.models import ReadingProgress
+from weread_tui.storage import reading_time
+from weread_tui.storage.reading_time import TimeInterval
+from weread_tui.storage.sync_records import get_record, put_record
+from weread_tui.sync.models import PendingPosition, ReadingProgress
 
 
 class ProgressStore:
@@ -59,31 +54,59 @@ class ProgressStore:
         finally:
             database.close()
 
-    def save(self, document: ChapterDocument, anchor: ContentAnchor, *, updated_at: float | None = None,
-             sync_offset: int | None = None) -> ReadingProgress:
+    def save(
+        self,
+        document: ChapterDocument,
+        anchor: ContentAnchor,
+        *,
+        updated_at: float | None = None,
+        sync_offset: int | None = None,
+    ) -> ReadingProgress:
         """保存 document 的 anchor；updated_at 默认取实际变化时间；sync_offset 非空时在同一事务合并待同步事件。"""
-        position = ReadingProgress(document.book.account_id, document.book.book_id, document.chapter.uid,
-                                   anchor, time.time() if updated_at is None else updated_at)
+        position = ReadingProgress(
+            document.book.account_id,
+            document.book.book_id,
+            document.chapter.uid,
+            anchor,
+            time.time() if updated_at is None else updated_at,
+        )
         with self._connect() as database:
             self._save_position(database, position)
             if sync_offset is not None:
                 event = PendingPosition(uuid4().hex, position, sync_offset)
-                put_record(database, position.account_id, position.book_id, "pending", event.encode())
+                put_record(
+                    database, position.account_id, position.book_id, "pending", event.encode()
+                )
         return position
 
     @staticmethod
     def _save_position(database: sqlite3.Connection, position: ReadingProgress) -> None:
         """在 database 当前事务中保存 position，不独立提交。"""
         anchor = position.anchor
-        database.execute("""
+        database.execute(
+            """
                 INSERT INTO reading_progress VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (account_id, book_id, chapter_uid, revision) DO UPDATE SET
                     run_id=excluded.run_id, text_offset=excluded.text_offset, updated_at=excluded.updated_at
-            """, (position.account_id, position.book_id, position.chapter_uid, anchor.revision,
-                  anchor.run_id, anchor.text_offset, position.updated_at))
+            """,
+            (
+                position.account_id,
+                position.book_id,
+                position.chapter_uid,
+                anchor.revision,
+                anchor.run_id,
+                anchor.text_offset,
+                position.updated_at,
+            ),
+        )
 
-    def load(self, account_id: str, book_id: str, chapter_uid: str | None = None,
-             revision: str | None = None) -> ReadingProgress | None:
+    def load(
+        self,
+        account_id: str,
+        book_id: str,
+        chapter_uid: str | None = None,
+        revision: str | None = None,
+    ) -> ReadingProgress | None:
         """读取 account_id/book_id 的最近位置，chapter_uid/revision 可限定章节或历史版本。"""
         query = "SELECT account_id, book_id, chapter_uid, revision, run_id, text_offset, updated_at FROM reading_progress"
         query += " WHERE account_id=? AND book_id=?"
@@ -93,11 +116,18 @@ class ProgressStore:
                 query += f" AND {column}=?"
                 parameters.append(value)
         with self._connect() as database:
-            row = database.execute(query + " ORDER BY updated_at DESC, rowid DESC LIMIT 1", parameters).fetchone()
+            row = database.execute(
+                query + " ORDER BY updated_at DESC, rowid DESC LIMIT 1", parameters
+            ).fetchone()
         if row is None:
             return None
-        return ReadingProgress(str(row[0]), str(row[1]), str(row[2]),
-                               ContentAnchor(str(row[4]), int(row[5]), str(row[3])), float(row[6]))
+        return ReadingProgress(
+            str(row[0]),
+            str(row[1]),
+            str(row[2]),
+            ContentAnchor(str(row[4]), int(row[5]), str(row[3])),
+            float(row[6]),
+        )
 
     def reading_times(self, account_id: str) -> dict[str, float]:
         """批量读取 account_id 各书最近的实际阅读时间，不更新记录。"""
@@ -108,7 +138,9 @@ class ProgressStore:
             ).fetchall()
         return {str(book_id): float(timestamp) for book_id, timestamp in rows}
 
-    def pending_position(self, account: str, book: str, *, attempt: bool = False) -> PendingPosition | None:
+    def pending_position(
+        self, account: str, book: str, *, attempt: bool = False
+    ) -> PendingPosition | None:
         """读取 account/book 最新待发送事件；attempt 指定曾经可能发出的未核实事件。"""
         with self._connect() as database:
             value = get_record(database, account, book, "attempt" if attempt else "pending")
@@ -117,7 +149,13 @@ class ProgressStore:
     def start_attempt(self, event: PendingPosition) -> None:
         """发送 event 前持久化意图，中断或异常后必须先读回而非重复发送。"""
         with self._connect() as database:
-            put_record(database, event.position.account_id, event.position.book_id, "attempt", event.encode())
+            put_record(
+                database,
+                event.position.account_id,
+                event.position.book_id,
+                "attempt",
+                event.encode(),
+            )
 
     def finish_attempt(self, event: PendingPosition, receipt: str | None = None) -> None:
         """完成 event 核验；receipt 保存实际云端指纹，晚回执不能删去新阅读事件。"""
@@ -125,17 +163,29 @@ class ProgressStore:
         with self._connect() as database:
             if receipt is not None:
                 put_record(database, account, book, "receipt", receipt)
-                database.execute("DELETE FROM position_sync WHERE account_id=? AND book_id=? AND kind='pending' AND payload=?",
-                                 (account, book, event.encode()))
-            database.execute("DELETE FROM position_sync WHERE account_id=? AND book_id=? AND kind='attempt' AND payload=?",
-                             (account, book, event.encode()))
+                database.execute(
+                    "DELETE FROM position_sync WHERE account_id=? AND book_id=? AND kind='pending' AND payload=?",
+                    (account, book, event.encode()),
+                )
+            database.execute(
+                "DELETE FROM position_sync WHERE account_id=? AND book_id=? AND kind='attempt' AND payload=?",
+                (account, book, event.encode()),
+            )
 
     def sync_receipt(self, account: str, book: str) -> str | None:
         """读取 account/book 上次已核实的云端指纹。"""
         with self._connect() as database:
             return get_record(database, account, book, "receipt")
 
-    def adopt_cloud(self, event: PendingPosition, document: ChapterDocument, anchor: ContentAnchor, updated_at: float, *, allow_no_pending: bool = False) -> bool:
+    def adopt_cloud(
+        self,
+        event: PendingPosition,
+        document: ChapterDocument,
+        anchor: ContentAnchor,
+        updated_at: float,
+        *,
+        allow_no_pending: bool = False,
+    ) -> bool:
         """仅当 event 仍是当前事件时原子采用云端 document/anchor/updated_at，不覆盖新阅读。"""
         account, book = event.position.account_id, event.position.book_id
         with self._connect() as database:
@@ -143,30 +193,53 @@ class ProgressStore:
             if pending != event.encode():
                 if pending is not None or not allow_no_pending:
                     return False
-                row = database.execute("SELECT chapter_uid, revision, run_id, text_offset, updated_at FROM reading_progress WHERE account_id=? AND book_id=? ORDER BY updated_at DESC, rowid DESC LIMIT 1", (account, book)).fetchone()
+                row = database.execute(
+                    "SELECT chapter_uid, revision, run_id, text_offset, updated_at FROM reading_progress WHERE account_id=? AND book_id=? ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+                    (account, book),
+                ).fetchone()
                 position = event.position
-                if row != (position.chapter_uid, position.anchor.revision, position.anchor.run_id,
-                           position.anchor.text_offset, position.updated_at):
+                if row != (
+                    position.chapter_uid,
+                    position.anchor.revision,
+                    position.anchor.run_id,
+                    position.anchor.text_offset,
+                    position.updated_at,
+                ):
                     return False
             position = ReadingProgress(account, book, document.chapter.uid, anchor, updated_at)
             self._save_position(database, position)
-            database.execute("DELETE FROM position_sync WHERE account_id=? AND book_id=? AND kind IN ('pending', 'attempt')", (account, book))
+            database.execute(
+                "DELETE FROM position_sync WHERE account_id=? AND book_id=? AND kind IN ('pending', 'attempt')",
+                (account, book),
+            )
         return True
 
     def block_sync(self, event: PendingPosition) -> None:
         """持久化被服务明确拒绝的 event，只允许用户主动重试。"""
         with self._connect() as database:
-            put_record(database, event.position.account_id, event.position.book_id, "blocked", event.encode())
+            put_record(
+                database,
+                event.position.account_id,
+                event.position.book_id,
+                "blocked",
+                event.encode(),
+            )
 
     def sync_blocked(self, event: PendingPosition) -> bool:
         """判断 event 是否是上次明确拒绝的事件，不阻止后续新阅读。"""
         with self._connect() as database:
-            return get_record(database, event.position.account_id, event.position.book_id, "blocked") == event.encode()
+            return (
+                get_record(database, event.position.account_id, event.position.book_id, "blocked")
+                == event.encode()
+            )
 
     def pending_books(self, account: str) -> list[str]:
         """枚举 account 持久队列中的书籍，不依赖当前书架是否仍包含它。"""
         with self._connect() as database:
-            rows = database.execute("SELECT DISTINCT book_id FROM position_sync WHERE account_id=? AND kind IN ('pending', 'attempt')", (account,)).fetchall()
+            rows = database.execute(
+                "SELECT DISTINCT book_id FROM position_sync WHERE account_id=? AND kind IN ('pending', 'attempt')",
+                (account,),
+            ).fetchall()
         return [str(row[0]) for row in rows]
 
     def time_checkpoint(self, session_id: str, interval: TimeInterval) -> None:
@@ -182,8 +255,10 @@ class ProgressStore:
                     reading_time.checkpoint(database, session_id, interval)
             except sqlite3.Error:
                 # 后续 Reader 复用同一存储；离书不丢快照，退出进程仍无法保证保存。
-                self.unsaved_time = {key: (session, replace(item, status="local"))
-                                     for key, (session, item) in self.unsaved_time.items()}
+                self.unsaved_time = {
+                    key: (session, replace(item, status="local"))
+                    for key, (session, item) in self.unsaved_time.items()
+                }
                 raise
             del self.unsaved_time[interval_id]
 
@@ -195,26 +270,61 @@ class ProgressStore:
     def recover_reading_time(self, account: str, book: str, session_id: str) -> None:
         """将 account/book 旧会话的未发送区间改为本地保留，绝不累计停机时间。"""
         with self._connect() as database:
-            database.execute("UPDATE reading_time SET status='unknown' WHERE account_id=? AND book_id=? AND status='intent'", (account, book))
-            database.execute("UPDATE reading_time SET status='local' WHERE account_id=? AND book_id=? AND session_id<>? AND status='current'",
-                             (account, book, session_id))
+            database.execute(
+                "UPDATE reading_time SET status='unknown' WHERE account_id=? AND book_id=? AND status='intent'",
+                (account, book),
+            )
+            database.execute(
+                "UPDATE reading_time SET status='local' WHERE account_id=? AND book_id=? AND session_id<>? AND status='current'",
+                (account, book, session_id),
+            )
 
     def set_time_status(self, interval_id: str, status: str) -> None:
         """按 interval_id 更新同步状态，未知回执可标记 unknown 而不重复发送。"""
         with self._connect() as database:
-            database.execute("UPDATE reading_time SET status=? WHERE interval_id=?", (status, interval_id))
+            database.execute(
+                "UPDATE reading_time SET status=? WHERE interval_id=?", (status, interval_id)
+            )
 
     def start_time_attempt(self, interval: TimeInterval, event: PendingPosition) -> bool:
         """将 interval 的整数秒意图与 event 位置意图原子保存，小数余量本地保留。"""
         with self._connect() as database:
-            row = database.execute("SELECT session_id, seconds, status FROM reading_time WHERE interval_id=?", (interval.interval_id,)).fetchone()
-            if row is None or row[2] != "current" or row[1] != interval.seconds or int(interval.seconds) < 1:
+            row = database.execute(
+                "SELECT session_id, seconds, status FROM reading_time WHERE interval_id=?",
+                (interval.interval_id,),
+            ).fetchone()
+            if (
+                row is None
+                or row[2] != "current"
+                or row[1] != interval.seconds
+                or int(interval.seconds) < 1
+            ):
                 return False
             seconds = int(interval.seconds)
             remainder = interval.seconds - seconds
             if remainder:
-                reading_time.checkpoint(database, row[0], TimeInterval(uuid4().hex, interval.account_id,
-                    interval.book_id, interval.chapter_uid, remainder, interval.anchor, "local"))
-            database.execute("UPDATE reading_time SET seconds=?, status='intent' WHERE interval_id=?", (seconds, interval.interval_id))
-            put_record(database, event.position.account_id, event.position.book_id, "attempt", event.encode())
+                reading_time.checkpoint(
+                    database,
+                    row[0],
+                    TimeInterval(
+                        uuid4().hex,
+                        interval.account_id,
+                        interval.book_id,
+                        interval.chapter_uid,
+                        remainder,
+                        interval.anchor,
+                        "local",
+                    ),
+                )
+            database.execute(
+                "UPDATE reading_time SET seconds=?, status='intent' WHERE interval_id=?",
+                (seconds, interval.interval_id),
+            )
+            put_record(
+                database,
+                event.position.account_id,
+                event.position.book_id,
+                "attempt",
+                event.encode(),
+            )
         return True

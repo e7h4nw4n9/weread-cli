@@ -26,8 +26,15 @@ class ReadingClock:
         if self.focused and self.readable and not self.paused:
             self.total += max(0.0, min(current, self.active_at + self.threshold) - self.last)
         self.last = current
-        self.reason = (self.paused or ("失焦" if not self.focused else "不可读" if not self.readable
-                       else "空闲" if current >= self.active_at + self.threshold else "阅读中"))
+        self.reason = self.paused or (
+            "失焦"
+            if not self.focused
+            else "不可读"
+            if not self.readable
+            else "空闲"
+            if current >= self.active_at + self.threshold
+            else "阅读中"
+        )
         return self.total
 
     def activity(self) -> None:

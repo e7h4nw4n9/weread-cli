@@ -1,14 +1,14 @@
 """本地轮转诊断，只记录安全元数据与堆栈位置。"""
 
-from contextlib import contextmanager
 import json
 import logging
+import sys
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-import sys
 from time import monotonic
 from traceback import extract_tb
-from collections.abc import Iterator
 
 logger = logging.getLogger("weread_tui")
 logger.addHandler(logging.NullHandler())
@@ -76,17 +76,16 @@ def configure(debug: bool = False, *, level: str | int | None = None) -> bool:
     resolved = resolve_log_level(debug=debug, level=level)
     for previous in list(logger.handlers):
         logger.removeHandler(previous)
-        try:
+        with suppress(Exception):
             previous.close()
-        except Exception:
-            pass
     logger.propagate = False
     logger.setLevel(resolved)
     try:
         directory = Path.home() / ".local/state/weread-tui"
         directory.mkdir(parents=True, exist_ok=True)
-        handler = _SafeRotatingHandler(directory / "weread.log", maxBytes=5 * 1024 * 1024,
-                                       backupCount=3, encoding="utf-8")
+        handler = _SafeRotatingHandler(
+            directory / "weread.log", maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"
+        )
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
         logger.addHandler(handler)
     except Exception:
@@ -126,14 +125,26 @@ def warning(stage: str, **metadata: object) -> None:
     event(logging.WARNING, stage, **metadata)
 
 
-def failure(stage: str, error: BaseException, *, returncode: int | None = None, **metadata: object) -> None:
+def failure(
+    stage: str, error: BaseException, *, returncode: int | None = None, **metadata: object
+) -> None:
     """记录 stage、error 类型、代码位置、returncode 及安全 metadata，不保存异常文本。"""
     try:
-        frames = [{"file": Path(frame.filename).name, "function": frame.name, "line": frame.lineno}
-                  for frame in extract_tb(error.__traceback__)]
-        _record(logging.ERROR, {"stage": stage, "exception": type(error).__name__, "frames": frames,
-                               "returncode": returncode, "signal": -returncode if returncode and returncode < 0 else None,
-                               **metadata})
+        frames = [
+            {"file": Path(frame.filename).name, "function": frame.name, "line": frame.lineno}
+            for frame in extract_tb(error.__traceback__)
+        ]
+        _record(
+            logging.ERROR,
+            {
+                "stage": stage,
+                "exception": type(error).__name__,
+                "frames": frames,
+                "returncode": returncode,
+                "signal": -returncode if returncode and returncode < 0 else None,
+                **metadata,
+            },
+        )
     except Exception:
         _warn_once()
 
@@ -146,4 +157,11 @@ def phase(stage: str) -> Iterator[None]:
     try:
         yield
     finally:
-        _record(logging.DEBUG, {"stage": stage, "event": "finish", "elapsed_ms": round((monotonic() - started) * 1000)})
+        _record(
+            logging.DEBUG,
+            {
+                "stage": stage,
+                "event": "finish",
+                "elapsed_ms": round((monotonic() - started) * 1000),
+            },
+        )

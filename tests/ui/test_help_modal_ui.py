@@ -1,9 +1,9 @@
 """验证居中模块化快捷键帮助弹窗的布局、分组置顶、Vim 滚动与顶部防抖搜索。"""
 
 import asyncio
+import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-import json
 from pathlib import Path
 
 import httpx
@@ -37,11 +37,16 @@ from weread_tui.weread.chapter_protocol import encode_id
 
 async def _wait_for_page(app: WereadApp, pilot: Pilot[None]) -> GraphicsScreen:
     """等待 app/pilot 完成首帧排版并显示图形阅读页。"""
+
     async def ready() -> GraphicsScreen:
         """持续轮询直到图形页渲染完成。"""
         while True:
             screen = app.screen
-            if isinstance(screen, GraphicsScreen) and screen.picture.image is not None and not screen.rendering:
+            if (
+                isinstance(screen, GraphicsScreen)
+                and screen.picture.image is not None
+                and not screen.rendering
+            ):
                 return screen
             await pilot.pause(0.02)
 
@@ -67,8 +72,19 @@ async def _reading_app(
             return httpx.Response(200, json={})
         if path.startswith("/web/reader/"):
             uid = uids[path.rsplit("k", 1)[1]]
-            return httpx.Response(200, text="window.__INITIAL_STATE__=" + json.dumps({"reader": {
-                "psvts": "state", "bookInfo": {"bookId": "1"}, "currentChapter": {"chapterUid": uid}}}))
+            return httpx.Response(
+                200,
+                text="window.__INITIAL_STATE__="
+                + json.dumps(
+                    {
+                        "reader": {
+                            "psvts": "state",
+                            "bookInfo": {"bookId": "1"},
+                            "currentChapter": {"chapterUid": uid},
+                        }
+                    }
+                ),
+            )
         if path.startswith("/web/book/chapter/"):
             name = path.rsplit("/", 1)[1]
             if name == "e_2":
@@ -78,10 +94,16 @@ async def _reading_app(
         if api == "/shelf/sync":
             return httpx.Response(200, json={"books": [{"bookId": "1", "title": "图形阅读测试书"}]})
         if api == "/book/chapterinfo":
-            return httpx.Response(200, json={"chapters": [
-                {"chapterUid": 2, "title": "第一部分", "level": 1},
-                {"chapterUid": 3, "title": "第一章", "level": 2},
-                {"chapterUid": 4, "title": "尾声", "level": 1}]})
+            return httpx.Response(
+                200,
+                json={
+                    "chapters": [
+                        {"chapterUid": 2, "title": "第一部分", "level": 1},
+                        {"chapterUid": 3, "title": "第一章", "level": 2},
+                        {"chapterUid": 4, "title": "尾声", "level": 1},
+                    ]
+                },
+            )
         if api == "/book/getprogress":
             return httpx.Response(200, json={"bookId": "1", "book": {}})
         return httpx.Response(200, json={})
@@ -134,7 +156,9 @@ def test_build_help_sections_groups_four_modules_and_pins_current_module() -> No
 
 
 @pytest.mark.parametrize("size", [(120, 40), (50, 22)])
-async def test_help_modal_centers_fits_parent_and_pins_current_module_badge(size: tuple[int, int]) -> None:
+async def test_help_modal_centers_fits_parent_and_pins_current_module_badge(
+    size: tuple[int, int],
+) -> None:
     """常规与窄矮窗口下 HelpScreen 居中且不越界，无 Header/Footer，并置顶标注当前模块。"""
     width, height = size
     app = App[None]()
@@ -150,7 +174,9 @@ async def test_help_modal_centers_fits_parent_and_pins_current_module_badge(size
         assert abs((region.x + region.right) - width) <= 2
         assert abs((region.y + region.bottom) - height) <= 2
 
-        titles = [str(widget.content) for widget in modal.query(".help-section-title").results(Static)]
+        titles = [
+            str(widget.content) for widget in modal.query(".help-section-title").results(Static)
+        ]
         assert titles == [
             "图形阅读 (当前页面)",
             "书架",
@@ -250,7 +276,9 @@ async def test_help_modal_debounced_search_focus_return_and_close_shortcuts() ->
         await pilot.press(*"图形阅读")
         assert len(modal.query(".help-section-title")) == 4
         await pilot.pause(SearchBar.DEBOUNCE_SECONDS + 0.12)
-        section_titles = [str(w.content) for w in modal.query(".help-section-title").results(Static)]
+        section_titles = [
+            str(w.content) for w in modal.query(".help-section-title").results(Static)
+        ]
         assert section_titles == ["图形阅读"]
         expected_graphics_count = len(build_help_sections()[2].entries)
         assert len(modal.query(".help-entry")) == expected_graphics_count
@@ -258,7 +286,9 @@ async def test_help_modal_debounced_search_focus_return_and_close_shortcuts() ->
         # 按按键名忽略大小写匹配（如 cTrL+P）
         search.value = "cTrL+P"
         await pilot.pause(SearchBar.DEBOUNCE_SECONDS + 0.12)
-        assert [str(w.content) for w in modal.query(".help-section-title").results(Static)] == ["通用"]
+        assert [str(w.content) for w in modal.query(".help-section-title").results(Static)] == [
+            "通用"
+        ]
         assert any("命令面板" in str(w.content) for w in modal.query(".help-desc").results(Static))
 
         # 按功能说明匹配，并通过 ↓ / Enter 切回内容区滚动
@@ -268,7 +298,9 @@ async def test_help_modal_debounced_search_focus_return_and_close_shortcuts() ->
         await pilot.press("down")
         await pilot.pause()
         assert app.focused is body
-        assert [str(w.content) for w in modal.query(".help-section-title").results(Static)] == ["图形阅读"]
+        assert [str(w.content) for w in modal.query(".help-section-title").results(Static)] == [
+            "图形阅读"
+        ]
         assert [str(w.content) for w in modal.query(".help-desc").results(Static)] == ["增大行距"]
 
         await pilot.press("/")
@@ -327,6 +359,7 @@ async def test_help_modal_debounced_search_focus_return_and_close_shortcuts() ->
 
 async def test_help_modal_opens_from_library_and_loading_screens_with_pinned_module() -> None:
     """书架页与章节加载页按 ? 均打开居中帮助弹窗、置顶当前模块，关闭后返回原页面。"""
+
     def respond(request: httpx.Request) -> httpx.Response:
         """提供书架与目录，正文返回 403 以停留在章节加载页。"""
         if request.url.path == "/api/userInfo":
@@ -380,7 +413,8 @@ async def test_help_modal_opens_from_library_and_loading_screens_with_pinned_mod
 
 
 async def test_help_modal_opens_from_graphics_and_catalogue_preserving_reading_state(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """图形阅读页与目录弹窗按 ? 均打开帮助弹窗并置顶对应模块，关闭后保留阅读位置并刷新活动时间。"""
     async with _reading_app(tmp_path, monkeypatch) as (app, pilot, store):
@@ -421,7 +455,9 @@ async def test_help_modal_opens_from_graphics_and_catalogue_preserving_reading_s
         await pilot.pause()
         catalogue_help = app.screen
         assert isinstance(catalogue_help, HelpScreen)
-        titles = [str(w.content) for w in catalogue_help.query(".help-section-title").results(Static)]
+        titles = [
+            str(w.content) for w in catalogue_help.query(".help-section-title").results(Static)
+        ]
         assert titles[0] == "目录 (当前页面)"
 
         await pilot.press("escape")
@@ -434,4 +470,3 @@ async def test_help_modal_opens_from_graphics_and_catalogue_preserving_reading_s
         assert app.screen is screen
         assert screen.picture.image == picture
         assert store.load("reader", "1") == previous
-

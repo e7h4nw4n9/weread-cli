@@ -20,8 +20,13 @@ async def test_frame_reports_only_loaded_visible_real_images(monkeypatch: Any) -
         visible = PageSpan("i0", 0, 1, 0, top=30, bottom=100, image_kind="image")
         placeholder = PageSpan("i1", 0, 1, 0, top=120, bottom=150, image_kind="placeholder")
         neighbor = PageSpan("i2", 0, 1, 1, top=30, bottom=100, image_kind="image")
-        pages.session = SimpleNamespace(page_count=2, page_map=PageMap("revision", [visible, placeholder, neighbor]))  # type: ignore[assignment]
-        pages.images = {0: SimpleNamespace(image="page-0.png"), 1: SimpleNamespace(image="page-1.png")}  # type: ignore[dict-item]
+        pages.session = SimpleNamespace(
+            page_count=2, page_map=PageMap("revision", [visible, placeholder, neighbor])
+        )  # type: ignore[assignment]
+        pages.images = {
+            0: SimpleNamespace(image="page-0.png"),  # type: ignore[dict-item]
+            1: SimpleNamespace(image="page-1.png"),  # type: ignore[dict-item]
+        }
         messages: list[ContinuousPages.FrameChanged] = []
         # 只在断言期间截获帧，退出前恢复框架消息入口，保证卸载能完成。
         with monkeypatch.context() as capture:

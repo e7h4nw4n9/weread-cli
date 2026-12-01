@@ -15,7 +15,7 @@ from weread_tui.account.credentials import CredentialStore
 from weread_tui.core.models import Chapter
 from weread_tui.ui.catalogue import CatalogueScreen
 from weread_tui.ui.loading import LoadingState
-from weread_tui.ui.login import ApiKeyScreen, LoginScreen, MAX_QR_ROWS, qr_box_size
+from weread_tui.ui.login import MAX_QR_ROWS, ApiKeyScreen, LoginScreen, qr_box_size
 
 
 async def test_loading_state_shows_indicator_and_updates_label() -> None:
@@ -29,7 +29,10 @@ async def test_loading_state_shows_indicator_and_updates_label() -> None:
         assert widget.query_one(LoadingIndicator)
         assert str(widget.query_one(".loading-label", Static).content) == "正在加载测试…"
         widget.show("正在切换…")
-        assert widget.display and str(widget.query_one(".loading-label", Static).content) == "正在切换…"
+        assert (
+            widget.display
+            and str(widget.query_one(".loading-label", Static).content) == "正在切换…"
+        )
         widget.hide()
         assert not widget.display
 
@@ -107,6 +110,7 @@ async def test_login_graphical_qr_respects_max_size_resizes_and_cleans_up_on_unm
     """图形终端中二维码受最大尺寸上限约束、随窗口收缩，卸载时主动清空图像缓冲。"""
     from textual_image._terminal import CellSize, get_cell_size
     from textual_image.renderable.tgp import Image as TGPRenderable
+
     from weread_tui.terminal import terminal
 
     monkeypatch.setattr(terminal, "Image", TGPRenderable)
@@ -166,7 +170,10 @@ async def test_login_modal_displays_centered_loading_while_fetching_qr() -> None
         loading = modal.query_one("#login-loading", LoadingState)
         assert loading.display
         assert "正在获取二维码" in str(loading.query_one(".loading-label", Static).content)
-        assert not any("正在获取二维码" in str(w.content) for w in modal.query("MessageHost Static").results(Static))
+        assert not any(
+            "正在获取二维码" in str(w.content)
+            for w in modal.query("MessageHost Static").results(Static)
+        )
         gate.set()
         await pilot.pause()
         await pilot.pause()

@@ -1,11 +1,11 @@
 """真实 Pilot、SQLite 和原生书页下的停稳同步与有界离书。"""
 
-import base64
-from hashlib import md5
 import asyncio
-from contextlib import asynccontextmanager
-from collections.abc import AsyncIterator
+import base64
 import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from hashlib import md5
 from pathlib import Path
 from time import monotonic, time
 
@@ -15,14 +15,13 @@ from textual.pilot import Pilot
 from textual_image._terminal import CellSize, get_cell_size
 from textual_image.renderable.tgp import Image as TGPRenderable
 
-from weread_tui.terminal import terminal
 from weread_tui.account.account import AccountService
+from weread_tui.account.credentials import Credentials, CredentialStore
+from weread_tui.storage.progress import ProgressStore
+from weread_tui.terminal import terminal
 from weread_tui.ui.app import WereadApp
-from weread_tui.account.credentials import Credentials
-from weread_tui.account.credentials import CredentialStore
 from weread_tui.ui.graphics_screen import GraphicsScreen
 from weread_tui.ui.library import LibraryScreen
-from weread_tui.storage.progress import ProgressStore
 
 
 class CloudServer:
@@ -32,29 +31,48 @@ class CloudServer:
         """image_source 为可选插图；初始化真实多页样本、云端位置及故障开关。"""
         self.fixture = json.loads((Path(__file__).parents[1] / "fixtures/chapter.json").read_text())
         # 多页真实协议样本：翻页后才产生需要同步的新阅读位置。
-        source = self.fixture["source"].replace("</body>", "<p>" + "阅读同步样本。" * 800 + "</p>" + image_source + "</body>")
+        source = self.fixture["source"].replace(
+            "</body>", "<p>" + "阅读同步样本。" * 800 + "</p>" + image_source + "</body>"
+        )
         characters = list(base64.b64encode(source.encode()).decode().rstrip("="))
         length = len(characters)
         tail_size = min(4, (length + 9) // 10)
-        digits = "".join(str(int(f"{ord(character):b}", 4)) for character in reversed(characters[-tail_size:]))
+        digits = "".join(
+            str(int(f"{ord(character):b}", 4)) for character in reversed(characters[-tail_size:])
+        )
         modulus = length - tail_size - 2
         width = len(str(modulus))
         positions = []
         for start in range(0, len(digits) - width, width):
-            positions.extend([int(digits[start:start + width]) % modulus,
-                              int(digits[start + 1:start + width + 1]) % modulus])
+            positions.extend(
+                [
+                    int(digits[start : start + width]) % modulus,
+                    int(digits[start + 1 : start + width + 1]) % modulus,
+                ]
+            )
             if len(positions) == 10:
                 break
         for index in range(0, len(positions), 2):
-            left, right = positions[index:index + 2]
+            left, right = positions[index : index + 2]
             for offset in (0, 1):
-                characters[left + offset], characters[right + offset] = characters[right + offset], characters[left + offset]
+                characters[left + offset], characters[right + offset] = (
+                    characters[right + offset],
+                    characters[left + offset],
+                )
         payload = "!" + "".join(characters)
-        fragments = [payload[:len(payload)//3], payload[len(payload)//3:2*len(payload)//3], payload[2*len(payload)//3:]]
+        fragments = [
+            payload[: len(payload) // 3],
+            payload[len(payload) // 3 : 2 * len(payload) // 3],
+            payload[2 * len(payload) // 3 :],
+        ]
         self.fixture["source"] = source
         self.fixture["parts"] = [md5(part.encode()).hexdigest() + part for part in fragments]
-        self.cloud = {"chapterUid": 2, "chapterOffset": self.fixture["source"].index("你好"),
-                      "updateTime": time() - 100, "progress": 17}
+        self.cloud = {
+            "chapterUid": 2,
+            "chapterOffset": self.fixture["source"].index("你好"),
+            "updateTime": time() - 100,
+            "progress": 17,
+        }
         self.writes: list[dict[str, str | int]] = []
         self.offline = False
         self.empty_shelf = False
@@ -74,13 +92,28 @@ class CloudServer:
         if path == "/web/login/renewal":
             return httpx.Response(200, json={"succ": 1})
         if path.startswith("/web/reader/"):
-            return httpx.Response(200, text="window.__INITIAL_STATE__=" + json.dumps({"reader": {
-                "psvts": "state", "bookInfo": {"bookId": "1", "version": 1},
-                "currentChapter": {"chapterUid": 2, "chapterIdx": 1}}}))
+            return httpx.Response(
+                200,
+                text="window.__INITIAL_STATE__="
+                + json.dumps(
+                    {
+                        "reader": {
+                            "psvts": "state",
+                            "bookInfo": {"bookId": "1", "version": 1},
+                            "currentChapter": {"chapterUid": 2, "chapterIdx": 1},
+                        }
+                    }
+                ),
+            )
         if path.startswith("/web/book/chapter/"):
             name = path.rsplit("/", 1)[1]
-            return httpx.Response(200, json={}) if name == "e_2" else httpx.Response(200,
-                text=self.fixture["parts"][("e_0", "e_1", "e_3").index(name)])
+            return (
+                httpx.Response(200, json={})
+                if name == "e_2"
+                else httpx.Response(
+                    200, text=self.fixture["parts"][("e_0", "e_1", "e_3").index(name)]
+                )
+            )
         if path == "/web/book/read":
             body = json.loads(request.content)
             self.writes.append(body)
@@ -95,7 +128,9 @@ class CloudServer:
         assert path == "/api/agent/gateway"
         api = json.loads(request.content)["api_name"]
         if api == "/shelf/sync":
-            return httpx.Response(200, json={"books": [] if self.empty_shelf else [{"bookId": "1", "title": "书"}]})
+            return httpx.Response(
+                200, json={"books": [] if self.empty_shelf else [{"bookId": "1", "title": "书"}]}
+            )
         if api == "/book/chapterinfo":
             return httpx.Response(200, json={"chapters": [{"chapterUid": 2, "title": "章"}]})
         if api == "/book/getprogress":
@@ -105,7 +140,9 @@ class CloudServer:
 
 
 @asynccontextmanager
-async def sync_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: CloudServer) -> AsyncIterator[tuple[WereadApp, Pilot[None], ProgressStore]]:
+async def sync_app(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: CloudServer
+) -> AsyncIterator[tuple[WereadApp, Pilot[None], ProgressStore]]:
     """tmp_path 隔离真实文件，monkeypatch 仅设置测试终端，server 为外部 HTTP。"""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(terminal, "Image", TGPRenderable)
@@ -123,18 +160,25 @@ async def open_page(app: WereadApp, pilot: Pilot[None]) -> GraphicsScreen:
     """通过 pilot 选书，并等待 app 中真实图形页显示。"""
     await pilot.press("enter")
     async with asyncio.timeout(15):
-        while not (isinstance(app.screen, GraphicsScreen) and not app.screen.rendering and app.screen.picture.image is not None):
-            await pilot.pause(.02)
+        while not (
+            isinstance(app.screen, GraphicsScreen)
+            and not app.screen.rendering
+            and app.screen.picture.image is not None
+        ):
+            await pilot.pause(0.02)
     assert isinstance(app.screen, GraphicsScreen)
     return app.screen
 
 
-async def test_idle_sync_and_reflow_do_not_create_additional_reading_events(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_idle_sync_and_reflow_do_not_create_additional_reading_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """实际移动后 5 秒同步；恢复及重排不增加写入，s 可核实当前状态。"""
     server = CloudServer()
     async with sync_app(tmp_path, monkeypatch, server) as (app, pilot, store):
         screen = await open_page(app, pilot)
-        from textual.widgets import Static, Header, Footer
+        from textual.widgets import Footer, Header, Static
+
         text = str(screen.query_one("#graphics-status", Static).content)
         assert "第 " in text and not any(word in text for word in ("字号", "行距", "同步"))
         assert not screen.query(Header) and not screen.query(Footer)
@@ -148,14 +192,18 @@ async def test_idle_sync_and_reflow_do_not_create_additional_reading_events(tmp_
         assert not server.writes
         await asyncio.wait_for(server.started.wait(), 7)
         await asyncio.wait_for(app.workers.wait_for_complete(), 15)
-        assert len(server.writes) == 1 and screen.sync is not None and screen.sync.status == "同步成功"
+        assert (
+            len(server.writes) == 1 and screen.sync is not None and screen.sync.status == "同步成功"
+        )
         assert store.pending_position("reader", "1") is None
         await pilot.press("s")
         await asyncio.wait_for(app.workers.wait_for_complete(), 5)
         assert len(server.writes) == 1
 
 
-async def test_leave_flush_is_bounded_and_restart_retains_unknown_intent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_leave_flush_is_bounded_and_restart_retains_unknown_intent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """离书最多等待 3 秒，取消仍保留待确认日志；重启不重复发未知报文。"""
     server = CloudServer()
     async with sync_app(tmp_path, monkeypatch, server) as (app, pilot, store):
@@ -166,7 +214,7 @@ async def test_leave_flush_is_bounded_and_restart_retains_unknown_intent(tmp_pat
         await pilot.press("escape")
         async with asyncio.timeout(5):
             while not isinstance(app.screen, LibraryScreen):
-                await pilot.pause(.02)
+                await pilot.pause(0.02)
         assert monotonic() - start < 4.5
         assert store.pending_position("reader", "1", attempt=True) is not None
     server.hang = False
@@ -177,7 +225,9 @@ async def test_leave_flush_is_bounded_and_restart_retains_unknown_intent(tmp_pat
 
 
 @pytest.mark.parametrize("removed_from_shelf", [False, True])
-async def test_offline_position_is_automatically_uploaded_after_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, removed_from_shelf: bool) -> None:
+async def test_offline_position_is_automatically_uploaded_after_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, removed_from_shelf: bool
+) -> None:
     """离线先本地保存，重启在书架核实云端后自动补传，不使用重启时间作为阅读时间。"""
     server = CloudServer()
     async with sync_app(tmp_path, monkeypatch, server) as (app, pilot, store):
@@ -198,7 +248,9 @@ async def test_offline_position_is_automatically_uploaded_after_restart(tmp_path
         assert store.load("reader", "1") == saved
 
 
-async def test_explicit_refusal_waits_for_s_instead_of_automatic_resend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_explicit_refusal_waits_for_s_instead_of_automatic_resend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """服务拒绝后离书不重发，重新选书时 s 才执行显式重试。"""
     server = CloudServer()
     server.refuse = True
@@ -217,7 +269,9 @@ async def test_explicit_refusal_waits_for_s_instead_of_automatic_resend(tmp_path
         assert len(server.writes) == 2 and store.pending_position("reader", "1") is None
 
 
-async def test_first_reading_creates_pending_but_reopening_does_not(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_first_reading_creates_pending_but_reopening_does_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """首次显示正文属于阅读事件；已有本地位置的自动恢复不产生新事件。"""
     server = CloudServer()
     server.cloud = {}
@@ -231,11 +285,14 @@ async def test_first_reading_creates_pending_but_reopening_does_not(tmp_path: Pa
         assert store.pending_position("reader", "1") == pending
 
 
-async def test_online_time_rotates_current_interval_and_reports_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_online_time_rotates_current_interval_and_reports_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """真实 Pilot 进入书页，60 秒轮换后新秒独立保存，未知回执显示右上角消息。"""
+    from textual.widgets import Static
+
     from weread_tui.ui.reader import ReaderScreen
     from weread_tui.ui.task_messages import MessageHost
-    from textual.widgets import Static
 
     class TimeServer(CloudServer):
         """沿用真实正文边界，仅增加时长报文分支。"""
@@ -266,10 +323,20 @@ async def test_online_time_rotates_current_interval_and_reports_unknown(tmp_path
         assert reader.time_interval != old
         assert next(item for item in records if item.interval_id == old).status == "unknown"
         assert len([body for body in server.writes if "rt" in body]) == 1
-        assert any("时长待确认" in str(widget.content) for host in app.screen.query(MessageHost)
-                   for widget in host.query(Static))
+        assert any(
+            "时长待确认" in str(widget.content)
+            for host in app.screen.query(MessageHost)
+            for widget in host.query(Static)
+        )
         reader.reading_clock.total += 1.25
         reader.flush_reading_time()
-        assert next(item for item in store.time_intervals("reader", "1") if item.interval_id == old).seconds == 60
-        assert any(item.interval_id == reader.time_interval and item.seconds >= 1.25
-                   for item in store.time_intervals("reader", "1"))
+        assert (
+            next(
+                item for item in store.time_intervals("reader", "1") if item.interval_id == old
+            ).seconds
+            == 60
+        )
+        assert any(
+            item.interval_id == reader.time_interval and item.seconds >= 1.25
+            for item in store.time_intervals("reader", "1")
+        )

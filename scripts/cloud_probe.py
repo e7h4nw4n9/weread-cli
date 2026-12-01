@@ -1,45 +1,42 @@
 """真实验证共用的只读准备与无正文诊断，只有用户选书后才建立测试上下文。"""
 
-from dataclasses import dataclass, field
 import json
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from time import time
 
 import httpx
 
-from weread_tui.weread.constants import GATEWAY
-from weread_tui.weread.constants import SKILL_VERSION
-from weread_tui.weread.client import create_web_client
-from weread_tui.weread.chapter_protocol import encode_id
-from weread_tui.account.credentials import Credentials
-from weread_tui.account.credentials import CredentialStore
+from weread_tui.account.credentials import Credentials, CredentialStore
 from weread_tui.core.models import ChapterDocument
-from weread_tui.weread.provider import WereadProvider
 from weread_tui.reading.source_positions import prepare_document
-from weread_tui.weread.web_reader import check_response
-from weread_tui.weread.web_reader import reader_state
-from weread_tui.weread.write_protocol import WriteContext
-from weread_tui.weread.write_protocol import annotation_range
-from weread_tui.weread.write_client import WriteResult
-from weread_tui.weread.write_client import matching_account
-from weread_tui.weread.write_client import renew_session
+from weread_tui.weread.client import create_web_client
+from weread_tui.weread.constants import GATEWAY, SKILL_VERSION
+from weread_tui.weread.provider import WereadProvider
+from weread_tui.weread.write_client import WriteResult, matching_account, renew_session
+from weread_tui.weread.write_protocol import WriteContext, annotation_range
 
 ROOT = Path(__file__).resolve().parents[1] / ".scratch/weread-tui-interaction"
 
 
 def outcome(result: WriteResult) -> dict[str, Any]:
     """只保存 result 的类别、状态码、错误码及字段名，不保存正文或私密响应。"""
-    return {"status": result.status, "http_status": result.http_status,
-            "error_code": result.data.get("errCode", result.data.get("errcode")),
-            "response_fields": sorted(result.data)}
+    return {
+        "status": result.status,
+        "http_status": result.http_status,
+        "error_code": result.data.get("errCode", result.data.get("errcode")),
+        "response_fields": sorted(result.data),
+    }
 
 
 async def gateway(credentials: Credentials, api: str, **parameters: Any) -> dict[str, Any]:
     """使用 credentials 只读调用 api；parameters 保持官方规定的顶层字段。"""
     async with httpx.AsyncClient(timeout=20) as client:
-        response = await client.post(GATEWAY, headers={"Authorization": f"Bearer {credentials.api_key}"},
-            json={"api_name": api, "skill_version": SKILL_VERSION, **parameters})
+        response = await client.post(
+            GATEWAY,
+            headers={"Authorization": f"Bearer {credentials.api_key}"},
+            json={"api_name": api, "skill_version": SKILL_VERSION, **parameters},
+        )
         response.raise_for_status()
         data: dict[str, Any] = response.json()
     if data.get("errcode", data.get("errCode", 0)):
@@ -72,52 +69,86 @@ class ProbeBook:
         return client
 
 
-async def renew_for_probe(client: httpx.AsyncClient, credentials: Credentials, target_path: str,
-                          diagnostic: dict[str, Any]) -> None:
+async def renew_for_probe(
+    client: httpx.AsyncClient,
+    credentials: Credentials,
+    target_path: str,
+    diagnostic: dict[str, Any],
+) -> None:
     """为 target_path 单次续期并核对 credentials 所属账号，diagnostic 仅保存回执结构。"""
     diagnostic["stage"] = "session_renewal"
     save_report("context-preflight-report.json", diagnostic)
-    before = {(cookie.name, cookie.domain, cookie.path): cookie.value for cookie in client.cookies.jar}
+    before = {
+        (cookie.name, cookie.domain, cookie.path): cookie.value for cookie in client.cookies.jar
+    }
     data = await renew_session(client, target_path)
-    changed = sorted({cookie.name for cookie in client.cookies.jar
-                      if before.get((cookie.name, cookie.domain, cookie.path)) != cookie.value})
+    changed = sorted(
+        {
+            cookie.name
+            for cookie in client.cookies.jar
+            if before.get((cookie.name, cookie.domain, cookie.path)) != cookie.value
+        }
+    )
     code = data.get("errCode", data.get("errcode"))
-    diagnostic["renewal"] = {"response_fields": sorted(data), "success": data.get("succ") == 1,
-        "error_code": code if isinstance(code, int) else None, "changed_cookie_names": changed}
+    diagnostic["renewal"] = {
+        "response_fields": sorted(data),
+        "success": data.get("succ") == 1,
+        "error_code": code if isinstance(code, int) else None,
+        "changed_cookie_names": changed,
+    }
     save_report("context-preflight-report.json", diagnostic)
     if data.get("succ") != 1 or code:
-        raise ValueError("官网会话续期未确认，请在官方网页正常扫码登录/完成验证；已保留诊断，不进行业务写入。")
+        raise ValueError(
+            "官网会话续期未确认，请在官方网页正常扫码登录/完成验证；已保留诊断，不进行业务写入。"
+        )
     if not await matching_account(client, credentials.api_key):
         raise ValueError("续期后未证明读写账号一致，请重新扫码；不进行业务写入。")
 
 
 def field_shape(value: object) -> dict[str, str | bool]:
     """仅记录 value 的类型、空值与数值零特征，不记录实际令牌。"""
-    return {"type": type(value).__name__, "empty": value is None or value == "",
-            "integer_zero": type(value) is int and value == 0}
+    return {
+        "type": type(value).__name__,
+        "empty": value is None or value == "",
+        "integer_zero": type(value) is int and value == 0,
+    }
 
 
-async def load_write_context(client: httpx.AsyncClient, book_id: str, chapter_uid: str,
-                             require_timing_token: bool, diagnostic: dict[str, Any]) -> WriteContext:
+async def load_write_context(
+    client: httpx.AsyncClient,
+    book_id: str,
+    chapter_uid: str,
+    require_timing_token: bool,
+    diagnostic: dict[str, Any],
+) -> WriteContext:
     """用 client 读取 book_id/chapter_uid 的实际上下文；require_timing_token 控制计时检查，diagnostic 仅存结构。"""
     from weread_tui.weread.write_context import position_context
+
     def report(values: dict[str, Any]) -> None:
         """将共享构建器的脱敏 values 保存到诊断。"""
         diagnostic.update(values)
         save_report("context-preflight-report.json", diagnostic)
-    return await position_context(client, book_id, chapter_uid,
-        require_timing_token=require_timing_token, diagnostic=report)
+
+    return await position_context(
+        client, book_id, chapter_uid, require_timing_token=require_timing_token, diagnostic=report
+    )
 
 
-async def choose_book(*, require_timing_token: bool = False,
-                      target_path: str = "/web/book/addBookmark", select_chapter: bool = False) -> ProbeBook:
+async def choose_book(
+    *,
+    require_timing_token: bool = False,
+    target_path: str = "/web/book/addBookmark",
+    select_chapter: bool = False,
+) -> ProbeBook:
     """选取本人书籍；select_chapter 允许另选正文，target_path 指定续期目标，require_timing_token 控制计时检查。"""
     credentials = CredentialStore.system().load()
     if not (credentials.vid and credentials.skey and credentials.api_key):
         raise ValueError("请先运行 weread 完成扫码和 API Key 配置。")
     async with create_web_client(credentials) as client:
         if not await matching_account(client, credentials.api_key):
-            raise ValueError("网页会话与 API Key 未证明属于同一账号，请重新扫码后验证，不写入云端。")
+            raise ValueError(
+                "网页会话与 API Key 未证明属于同一账号，请重新扫码后验证，不写入云端。"
+            )
     provider = WereadProvider(credentials)
     books = [book for book in await provider.get_bookshelf() if book.kind == "book"]
     for index, book in enumerate(books, 1):
@@ -148,7 +179,9 @@ async def choose_book(*, require_timing_token: bool = False,
     async with create_web_client(credentials) as client:
         diagnostic: dict[str, Any] = {"timing_required": require_timing_token}
         await renew_for_probe(client, credentials, target_path, diagnostic)
-        context = await load_write_context(client, book.book_id, chapter.uid, require_timing_token, diagnostic)
+        context = await load_write_context(
+            client, book.book_id, chapter.uid, require_timing_token, diagnostic
+        )
         session_cookies = httpx.Cookies(client.cookies)
     print(f"已选择《{book.title}》 · {chapter.title}。此处书名与正文只在本机终端显示，不写诊断。")
     return ProbeBook(credentials, context, document, original, session_cookies)
@@ -160,7 +193,9 @@ async def my_thoughts(credentials: Credentials, book_id: str) -> list[dict[str, 
     seen: list[Any] = []
     records: list[dict[str, Any]] = []
     while True:
-        data = await gateway(credentials, "/review/list/mine", bookid=book_id, count=20, synckey=cursor)
+        data = await gateway(
+            credentials, "/review/list/mine", bookid=book_id, count=20, synckey=cursor
+        )
         page = data.get("reviews")
         more = data.get("hasMore")
         if not isinstance(page, list) or more not in (0, 1):
@@ -182,8 +217,8 @@ def choose_passage(book: ProbeBook, existing_ranges: list[str]) -> tuple[str, st
         if run_id.startswith("i"):
             continue
         for index in range(0, len(run.text) - 23, 24):
-            text = run.text[index:index + 20]
-            spans = run.source_spans[index:index + 20]
+            text = run.text[index : index + 20]
+            spans = run.source_spans[index : index + 20]
             if not all(end - start == 1 for start, end in spans):
                 continue
             if not all(spans[i][1] == spans[i + 1][0] for i in range(len(spans) - 1)):

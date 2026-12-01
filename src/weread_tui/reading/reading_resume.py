@@ -4,21 +4,16 @@ from dataclasses import dataclass, replace
 from time import time
 from typing import Literal
 
-from weread_tui.weread.web_reader import WebSessionExpired
-from weread_tui.weread.chapter_protocol import ContentError
-from weread_tui.sync.models import CloudProgress
-from weread_tui.sync.policy import choose_progress, matches_position, cloud_fingerprint
-from weread_tui.reading.cloud_positions import cloud_anchor
 from weread_tui.core.diagnostics import warning
-from weread_tui.core.models import Book
-from weread_tui.core.models import Chapter
-from weread_tui.core.models import ChapterDocument
-from weread_tui.core.positions import ContentAnchor
-from weread_tui.core.positions import PositionError
+from weread_tui.core.models import Book, Chapter, ChapterDocument
+from weread_tui.core.positions import ContentAnchor, PositionError
+from weread_tui.reading.cloud_positions import cloud_anchor
 from weread_tui.storage.progress import ProgressStore
-from weread_tui.sync.models import ReadingProgress
-from weread_tui.weread.provider import ProviderError
-from weread_tui.weread.provider import WereadProvider
+from weread_tui.sync.models import CloudProgress, ReadingProgress
+from weread_tui.sync.policy import choose_progress, cloud_fingerprint, matches_position
+from weread_tui.weread.chapter_protocol import ContentError
+from weread_tui.weread.provider import ProviderError, WereadProvider
+from weread_tui.weread.web_reader import WebSessionExpired
 
 
 @dataclass(frozen=True)
@@ -47,7 +42,9 @@ class ResumePoint:
     notice: str
 
 
-async def select_resume(provider: WereadProvider, store: ProgressStore, book: Book) -> ResumePlan | None:
+async def select_resume(
+    provider: WereadProvider, store: ProgressStore, book: Book
+) -> ResumePlan | None:
     """通过 provider 只读查询 book 的位置，与 store 的本地实际阅读时间比较。"""
     local = store.load(book.account_id, book.book_id)
     try:
@@ -55,8 +52,12 @@ async def select_resume(provider: WereadProvider, store: ProgressStore, book: Bo
     except ProviderError as error:
         if local is None:
             raise
-        warning("library.resume", book_id=book.book_id, exception=type(error).__name__, fallback="local")
-        return ResumePlan(local, None, f"云端位置读取失败：{error} 采用本地阅读位置。", offline_fallback=True)
+        warning(
+            "library.resume", book_id=book.book_id, exception=type(error).__name__, fallback="local"
+        )
+        return ResumePlan(
+            local, None, f"云端位置读取失败：{error} 采用本地阅读位置。", offline_fallback=True
+        )
     now = time()
     if cloud is not None and cloud.updated_at is not None and cloud.updated_at > now:
         cloud = replace(cloud, updated_at=None)
@@ -64,7 +65,9 @@ async def select_resume(provider: WereadProvider, store: ProgressStore, book: Bo
     attempt = store.pending_position(book.account_id, book.book_id, attempt=True)
     if cloud is not None and attempt is not None and matches_position(attempt, cloud):
         store.finish_attempt(attempt, cloud_fingerprint(cloud))
-    chosen = choose_progress(local, cloud, now=now, receipt=store.sync_receipt(book.account_id, book.book_id))
+    chosen = choose_progress(
+        local, cloud, now=now, receipt=store.sync_receipt(book.account_id, book.book_id)
+    )
     if chosen == "cloud":
         assert cloud is not None
         notice = "采用云端阅读位置。"
@@ -77,11 +80,19 @@ async def select_resume(provider: WereadProvider, store: ProgressStore, book: Bo
     return None
 
 
-async def load_resume(provider: WereadProvider, book: Book, chapters: list[Chapter],
-                      plan: ResumePlan, *, prefer_cache: bool = False) -> tuple[ChapterDocument, ResumePoint, ResumePlan]:
+async def load_resume(
+    provider: WereadProvider,
+    book: Book,
+    chapters: list[Chapter],
+    plan: ResumePlan,
+    *,
+    prefer_cache: bool = False,
+) -> tuple[ChapterDocument, ResumePoint, ResumePlan]:
     """加载 plan 的章节并转换锚点；仅在线正常且采用本地记录时允许 prefer_cache 直通原始缓存。"""
     try:
-        chapter = next((chapter for chapter in chapters if chapter.uid == plan.position.chapter_uid), None)
+        chapter = next(
+            (chapter for chapter in chapters if chapter.uid == plan.position.chapter_uid), None
+        )
         if chapter is None:
             raise PositionError("保存的章节已不在目录中，旧记录已保留。")
         use_cache = (
@@ -95,7 +106,9 @@ async def load_resume(provider: WereadProvider, book: Book, chapters: list[Chapt
         if isinstance(position, CloudProgress):
             if document.from_cache:
                 raise PositionError("仅有缓存正文，不能用它确认新的云端坐标。")
-            point = ResumePoint(cloud_anchor(document, position), position.updated_at, "cloud", plan.notice)
+            point = ResumePoint(
+                cloud_anchor(document, position), position.updated_at, "cloud", plan.notice
+            )
         else:
             point = ResumePoint(position.anchor, position.updated_at, "local", plan.notice)
         return document, point, plan

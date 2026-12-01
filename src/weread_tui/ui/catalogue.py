@@ -1,8 +1,10 @@
 """阅读中的层级目录弹窗，取消不修改任何阅读位置。"""
 
 from collections.abc import Callable
+from typing import ClassVar
 
 from textual.app import ComposeResult
+from textual.binding import BindingType
 from textual.containers import CenterMiddle, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Label, ListItem, ListView, Static
@@ -17,7 +19,7 @@ from weread_tui.ui.task_messages import MessageHost
 class CatalogueScreen(ModalScreen[Chapter | None]):
     """仅返回明确选中的章节；下层阅读操作由模态屏隔离。"""
 
-    BINDINGS = [*CATALOGUE_BINDINGS]
+    BINDINGS: ClassVar[list[BindingType]] = [*CATALOGUE_BINDINGS]
     DEFAULT_CSS = """
     CatalogueScreen { align: center middle; }
     CatalogueScreen CenterMiddle { width: 100%; height: 100%; }
@@ -40,7 +42,13 @@ class CatalogueScreen(ModalScreen[Chapter | None]):
     }
     """
 
-    def __init__(self, chapters: list[Chapter], current_uid: str, *, activity: Callable[[], None] | None = None) -> None:
+    def __init__(
+        self,
+        chapters: list[Chapter],
+        current_uid: str,
+        *,
+        activity: Callable[[], None] | None = None,
+    ) -> None:
         """chapters 保持原目录顺序和层级，current_uid 决定初始高亮章节，activity 用于刷新阅读活动状态。"""
         super().__init__()
         self.chapters = chapters
@@ -56,7 +64,14 @@ class CatalogueScreen(ModalScreen[Chapter | None]):
 
     def _current_index(self) -> int:
         """返回当前章节在 visible_chapters 中的索引，缺失时回退为首项。"""
-        return next((index for index, chapter in enumerate(self.visible_chapters) if chapter.uid == self.current_uid), 0)
+        return next(
+            (
+                index
+                for index, chapter in enumerate(self.visible_chapters)
+                if chapter.uid == self.current_uid
+            ),
+            0,
+        )
 
     def _record_activity(self) -> None:
         """目录交互时通知外部刷新阅读活动时间。"""
@@ -90,7 +105,9 @@ class CatalogueScreen(ModalScreen[Chapter | None]):
             return
         toc = self.query_one("#toc-chapters", ListView)
         empty = self.query_one("#catalogue-empty", Static)
-        self.visible_chapters = [chapter for chapter in self.chapters if matches_query(chapter.title, self.search_query)]
+        self.visible_chapters = [
+            chapter for chapter in self.chapters if matches_query(chapter.title, self.search_query)
+        ]
         items = [self._chapter_item(chapter) for chapter in self.visible_chapters]
         await toc.clear()
         if not self.is_attached or not self.app.is_running:

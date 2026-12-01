@@ -2,57 +2,64 @@
 
 import asyncio
 import json
+import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-import sys
 from typing import Any
 
 import httpx
 import pytest
-from textual.pilot import Pilot
 from textual.app import App
+from textual.pilot import Pilot
 from textual_image.renderable.tgp import Image as TGPRenderable
 
 from weread_tui.account.account import AccountService
-from weread_tui.ui.app import WereadApp
-from weread_tui.account.credentials import Credentials
-from weread_tui.account.credentials import CredentialStore
-from weread_tui.ui.graphics_screen import GraphicsScreen
-from weread_tui.core.models import Book
-from weread_tui.core.models import Chapter
-from weread_tui.core.models import ChapterDocument
-from weread_tui.storage.progress import ProgressStore
-from weread_tui.weread.provider import WereadProvider
-from weread_tui.terminal.terminal import TerminalCapabilities
-from weread_tui.terminal import terminal
-from weread_tui.weread.chapter_protocol import encode_id
-from weread_tui.ui.reader import ReaderScreen
+from weread_tui.account.credentials import Credentials, CredentialStore
+from weread_tui.core.models import Book, Chapter, ChapterDocument
 from weread_tui.reading.source_positions import prepare_document
+from weread_tui.storage.progress import ProgressStore
+from weread_tui.terminal import terminal
+from weread_tui.terminal.terminal import TerminalCapabilities
+from weread_tui.ui.app import WereadApp
+from weread_tui.ui.graphics_screen import GraphicsScreen
+from weread_tui.weread.chapter_protocol import encode_id
+from weread_tui.weread.provider import WereadProvider
 
 
 def sample_document(account_id: str = "reader", source: str | None = None) -> ChapterDocument:
     """account_id 区分用户，source 可替换以验证正文版本变化。"""
-    return ChapterDocument(Book(account_id, "1", "书"), Chapter("2", "章"),
-                           source if source is not None else "重复句中文 English 😀。" * 400, "txt")
+    return ChapterDocument(
+        Book(account_id, "1", "书"),
+        Chapter("2", "章"),
+        source if source is not None else "重复句中文 English 😀。" * 400,
+        "txt",
+    )
 
 
 @asynccontextmanager
-async def graphic_view(path: Path, document: ChapterDocument, store: ProgressStore,
-                       size: tuple[int, int] = (80, 30)) -> AsyncIterator[tuple[App[None], Pilot[None], GraphicsScreen]]:
+async def graphic_view(
+    path: Path, document: ChapterDocument, store: ProgressStore, size: tuple[int, int] = (80, 30)
+) -> AsyncIterator[tuple[App[None], Pilot[None], GraphicsScreen]]:
     """path 隔离缓存；document/store 为真实阅读输入，size 指定重启后的窗口。"""
     transport = httpx.MockTransport(lambda request: httpx.Response(200, json={}))
-    provider = WereadProvider(Credentials(vid=document.book.account_id, skey="session"), transport, path / "resources")
+    provider = WereadProvider(
+        Credentials(vid=document.book.account_id, skey="session"), transport, path / "resources"
+    )
     app = App[None]()
     async with app.run_test(size=size) as pilot:
-        screen = GraphicsScreen(provider, document, TerminalCapabilities(8, 16, True), progress=store)
+        screen = GraphicsScreen(
+            provider, document, TerminalCapabilities(8, 16, True), progress=store
+        )
         await app.push_screen(screen)
         await pilot.pause()
         await asyncio.wait_for(app.workers.wait_for_complete(), 15)
         yield app, pilot, screen
 
 
-async def test_restart_restores_character_with_new_layout_without_changing_read_time(tmp_path: Path) -> None:
+async def test_restart_restores_character_with_new_layout_without_changing_read_time(
+    tmp_path: Path,
+) -> None:
     """tmp_path 保存数据库；退出前提交的字符在不同窗口重启后仍在显示页内。"""
     path = tmp_path / "progress.sqlite3"
     store = ProgressStore(path)
@@ -75,7 +82,9 @@ async def test_restart_restores_character_with_new_layout_without_changing_read_
         assert reopened.load("reader", "1") == saved
 
 
-async def test_changed_content_keeps_old_record_until_user_reads_new_version(tmp_path: Path) -> None:
+async def test_changed_content_keeps_old_record_until_user_reads_new_version(
+    tmp_path: Path,
+) -> None:
     """tmp_path 隔离真实数据库；版本失效时明确提示，不以章首覆盖旧位置。"""
     store = ProgressStore(tmp_path / "progress.sqlite3")
     old_document = sample_document()
@@ -116,7 +125,8 @@ async def test_graphic_progress_is_isolated_between_accounts(tmp_path: Path) -> 
 
 
 async def test_progress_is_committed_before_neighbour_render_finishes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """tmp_path 隔离数据库；monkeypatch 延迟原生邻页，已显示位置仍须立即提交。"""
     path = tmp_path / "progress.sqlite3"
@@ -129,7 +139,12 @@ async def test_progress_is_committed_before_neighbour_render_finishes(
 
         async def slow_neighbour(*command: str, **options: Any) -> asyncio.subprocess.Process:
             """command/options 来自邻页任务，只替换系统进程以暂停预加载。"""
-            child = await spawn(sys.executable, "-c", "import sys,time; sys.stdin.readline(); time.sleep(60)", **options)
+            child = await spawn(
+                sys.executable,
+                "-c",
+                "import sys,time; sys.stdin.readline(); time.sleep(60)",
+                **options,
+            )
             children.append(child)
             started.set()
             return child
@@ -146,7 +161,9 @@ async def test_progress_is_committed_before_neighbour_render_finishes(
     assert ProgressStore(path).load("reader", "1") == saved
 
 
-async def test_unmapped_character_reports_failure_and_preserves_saved_record(tmp_path: Path) -> None:
+async def test_unmapped_character_reports_failure_and_preserves_saved_record(
+    tmp_path: Path,
+) -> None:
     """tmp_path 隔离数据库；同版正文的隐藏字符不应被当成准确恢复。"""
     source = '<p style="display:none">隐藏位置</p><p>可见的正文。</p>'
     document = ChapterDocument(Book("reader", "1", "书"), Chapter("2", "章"), source, "epub")
@@ -160,7 +177,8 @@ async def test_unmapped_character_reports_failure_and_preserves_saved_record(tmp
 
 
 async def test_selecting_book_resumes_saved_chapter_and_chapter_change_is_committed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """tmp_path 隔离数据库和缓存；monkeypatch 仅替换终端能力及用户数据根目录。"""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -173,9 +191,16 @@ async def test_selecting_book_resumes_saved_chapter_and_chapter_change_is_commit
         """request 经过正式书架、正文校验和样式读取路径，数据均来自自造样本。"""
         if request.url.path.startswith("/web/reader/"):
             uid = encoded[request.url.path.rsplit("k", 1)[1]]
-            state = {"reader": {"psvts": "state", "bookInfo": {"bookId": "1"},
-                                "currentChapter": {"chapterUid": uid}}}
-            return httpx.Response(200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>")
+            state = {
+                "reader": {
+                    "psvts": "state",
+                    "bookInfo": {"bookId": "1"},
+                    "currentChapter": {"chapterUid": uid},
+                }
+            }
+            return httpx.Response(
+                200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
+            )
         if request.url.path == "/api/userInfo":
             return httpx.Response(200, json={"name": "读者"})
         if request.url.path.startswith("/web/book/chapter/"):
@@ -187,8 +212,14 @@ async def test_selecting_book_resumes_saved_chapter_and_chapter_change_is_commit
         if data["api_name"] == "/shelf/sync":
             return httpx.Response(200, json={"books": [{"bookId": "1", "title": "书"}]})
         if data["api_name"] == "/book/chapterinfo":
-            return httpx.Response(200, json={"chapters": [
-                {"chapterUid": chapter.uid, "title": chapter.title} for chapter in chapters]})
+            return httpx.Response(
+                200,
+                json={
+                    "chapters": [
+                        {"chapterUid": chapter.uid, "title": chapter.title} for chapter in chapters
+                    ]
+                },
+            )
         if data["api_name"] == "/book/getprogress":
             return httpx.Response(200, json={"bookId": "1", "book": {}})
         assert data["api_name"] == "/_list"
@@ -212,7 +243,11 @@ async def test_selecting_book_resumes_saved_chapter_and_chapter_change_is_commit
             """从公开可见的书页判断自动恢复已经完成。"""
             while True:
                 screen = app.screen
-                if isinstance(screen, GraphicsScreen) and screen.picture.image is not None and not screen.rendering:
+                if (
+                    isinstance(screen, GraphicsScreen)
+                    and screen.picture.image is not None
+                    and not screen.rendering
+                ):
                     return screen
                 await pilot.pause(0.02)
 

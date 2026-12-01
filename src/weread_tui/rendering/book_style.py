@@ -1,7 +1,7 @@
 """基于 tinycss2 规范化原书 CSS 中的中文字体族与字号，保留原有语义区分并确保本机可控排版。"""
 
-from collections.abc import Iterable
 import re
+from collections.abc import Iterable
 from typing import Any
 
 import tinycss2  # type: ignore[import-untyped]
@@ -45,7 +45,10 @@ def _expand_font_shorthand(tokens: list[Any]) -> list[str]:
     for index, (_, token) in enumerate(meaningful):
         # 仅在找到 font-size 之前跳过 font-style / font-weight / font-variant 修饰词。
         if token.type == "ident" and token.lower_value in (
-            "normal", "small-caps", *_FONT_STYLE_KEYWORDS, *_FONT_WEIGHT_KEYWORDS
+            "normal",
+            "small-caps",
+            *_FONT_STYLE_KEYWORDS,
+            *_FONT_WEIGHT_KEYWORDS,
         ):
             continue
         # 裸数字为数值字重（如 400/700），位于 font-size 之前。
@@ -75,12 +78,14 @@ def _expand_font_shorthand(tokens: list[Any]) -> list[str]:
     declarations.append(f"font-size: {normalized_size}")
     family_start = size_index + 1
     # CSS font 简写中紧跟在字号后的 "/ <line-height>" 整体跳过，由 body 统一继承用户行距。
-    if (family_start < len(meaningful)
-            and meaningful[family_start][1].type == "literal"
-            and meaningful[family_start][1].value == "/"):
+    if (
+        family_start < len(meaningful)
+        and meaningful[family_start][1].type == "literal"
+        and meaningful[family_start][1].value == "/"
+    ):
         family_start += 2
     if family_start < len(meaningful):
-        declaration = _normalize_font_family_declaration(tokens[meaningful[family_start][0]:])
+        declaration = _normalize_font_family_declaration(tokens[meaningful[family_start][0] :])
         if declaration is not None:
             declarations.append(declaration)
     return declarations

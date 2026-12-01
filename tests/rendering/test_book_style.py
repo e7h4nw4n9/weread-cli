@@ -2,8 +2,7 @@
 
 import pytest
 
-from weread_tui.rendering.book_style import normalize_inline_style
-from weread_tui.rendering.book_style import normalize_stylesheet
+from weread_tui.rendering.book_style import normalize_inline_style, normalize_stylesheet
 
 
 @pytest.mark.parametrize(
@@ -14,8 +13,14 @@ from weread_tui.rendering.book_style import normalize_stylesheet
             '"汉仪楷体", "ETrump KaiTi", "方正仿宋", "FZFSJW--GB1-0"',
             "'Verdana', 'Kaiti SC', 'STKaiti', 'STFangsong', 'Songti SC', serif",
         ),
-        ('"TimesNewRoman", "kaiti", "DK-KAITI"', "'Verdana', 'Kaiti SC', 'STKaiti', 'Songti SC', serif"),
-        ('"TimesNewRoman", "fangsong", "DK-FANGSONG"', "'Verdana', 'STFangsong', 'Songti SC', serif"),
+        (
+            '"TimesNewRoman", "kaiti", "DK-KAITI"',
+            "'Verdana', 'Kaiti SC', 'STKaiti', 'Songti SC', serif",
+        ),
+        (
+            '"TimesNewRoman", "fangsong", "DK-FANGSONG"',
+            "'Verdana', 'STFangsong', 'Songti SC', serif",
+        ),
         ('"DK-XIHEITI", "方正兰亭刊黑_GBK"', '"DK-XIHEITI", "方正兰亭刊黑_GBK"'),
         ('"kt"', "'Verdana', 'Kaiti SC', 'STKaiti', 'Songti SC', serif"),
         ('"fs"', "'Verdana', 'STFangsong', 'Songti SC', serif"),
@@ -23,7 +28,9 @@ from weread_tui.rendering.book_style import normalize_stylesheet
         ('"Menlo", monospace', "'Menlo', 'Songti SC', monospace"),
     ],
 )
-def test_normalize_stylesheet_maps_book_font_families(raw_family: str, expected_family: str) -> None:
+def test_normalize_stylesheet_maps_book_font_families(
+    raw_family: str, expected_family: str
+) -> None:
     """原书仅楷体/仿宋/等宽字体被映射（楷体/仿宋前置 Verdana），其余字体声明原样保留并移除 !important。"""
     css = f".sample {{ font-family: {raw_family} !important; font-weight: bold; }}"
     normalized = normalize_stylesheet(css)
@@ -52,7 +59,9 @@ def test_normalize_stylesheet_maps_book_font_families(raw_family: str, expected_
         ("inherit", "inherit"),
     ],
 )
-def test_normalize_stylesheet_normalizes_and_clamps_font_sizes(raw_size: str, expected_size: str) -> None:
+def test_normalize_stylesheet_normalizes_and_clamps_font_sizes(
+    raw_size: str, expected_size: str
+) -> None:
     """原书相对与绝对字号应归一为受钳制相对字号，并移除 !important。"""
     normalized = normalize_stylesheet(f".note {{ font-size: {raw_size}; }}")
     assert f"font-size: {expected_size}" in normalized

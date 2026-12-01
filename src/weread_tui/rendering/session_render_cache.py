@@ -1,16 +1,15 @@
 """阅读会话期临时渲染工作区：持有共享长驻子进程、有界 LRU 临时缓存与离书彻底销毁。"""
 
 import asyncio
+import os
+import shutil
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from hashlib import sha256
-import os
 from pathlib import Path
-import shutil
 from tempfile import TemporaryDirectory
-from typing import Any
 from uuid import uuid4
 
 from weread_tui.core.diagnostics import debug, warning
@@ -58,7 +57,7 @@ def cleanup_orphan_render_dirs(render_root: Path) -> int:
         if not child.is_dir():
             continue
         name = child.name
-        if not (name.startswith("session-") or name.startswith("pages-")):
+        if not name.startswith(("session-", "pages-")):
             continue
         if is_active_render_dir(child):
             continue
@@ -243,7 +242,9 @@ class SessionRenderWorkspace:
         """将 source_dir 中已生成的完整 chapter.pdf、page_count 与 page_map 按 fingerprint 写入有界 LRU 缓存；generation 不匹配当前失效代次时拒绝回写。"""
         if self._closed:
             return None
-        if generation is not None and generation != self.chapter_generation(fingerprint.book_id, fingerprint.chapter_uid):
+        if generation is not None and generation != self.chapter_generation(
+            fingerprint.book_id, fingerprint.chapter_uid
+        ):
             return None
         source_pdf = source_dir / "chapter.pdf"
         if not source_pdf.is_file():
@@ -278,7 +279,9 @@ class SessionRenderWorkspace:
         """将新栅格化的第 page_index 页位图 source_path 同步入 fingerprint 对应的会话缓存条目；generation 过期时忽略回写。"""
         if self._closed or not source_path.is_file():
             return
-        if generation is not None and generation != self.chapter_generation(fingerprint.book_id, fingerprint.chapter_uid):
+        if generation is not None and generation != self.chapter_generation(
+            fingerprint.book_id, fingerprint.chapter_uid
+        ):
             return
         entry = self._entries.get(fingerprint)
         if entry is None or not entry.directory.is_dir():
@@ -294,7 +297,9 @@ class SessionRenderWorkspace:
         _link_or_copy(source_pdf, target_dir / "chapter.pdf")
         return True
 
-    def materialize_page(self, entry: CachedRenderEntry, page_index: int, target_path: Path) -> bool:
+    def materialize_page(
+        self, entry: CachedRenderEntry, page_index: int, target_path: Path
+    ) -> bool:
         """若缓存条目 entry 已保存第 page_index 页位图，则原子链接到 target_path 并返回 True。"""
         source_png = entry.directory / f"page-{page_index}.png"
         if self._closed or not source_png.is_file():
@@ -373,7 +378,11 @@ class SessionRenderWorkspace:
         if self.has_entry(fingerprint):
             return True
         current = asyncio.current_task()
-        if self._prerender_task is not None and self._prerender_task is not current and not self._prerender_task.done():
+        if (
+            self._prerender_task is not None
+            and self._prerender_task is not current
+            and not self._prerender_task.done()
+        ):
             self._prerender_task.cancel()
             await asyncio.gather(self._prerender_task, return_exceptions=True)
         if self._closed or self.foreground_busy:
@@ -382,7 +391,11 @@ class SessionRenderWorkspace:
         self._prerender_task = current
         staging = TemporaryDirectory(prefix="prerender-", dir=self.directory)
         try:
-            if self._closed or self.foreground_busy or generation != self.chapter_generation(book_id, chapter_uid):
+            if (
+                self._closed
+                or self.foreground_busy
+                or generation != self.chapter_generation(book_id, chapter_uid)
+            ):
                 return False
             from weread_tui.rendering.graphics_render import build_page_map, build_paginate_job
 
@@ -403,7 +416,11 @@ class SessionRenderWorkspace:
                 ),
             }
             result = await self.worker.request(job)
-            if self._closed or self.foreground_busy or generation != self.chapter_generation(book_id, chapter_uid):
+            if (
+                self._closed
+                or self.foreground_busy
+                or generation != self.chapter_generation(book_id, chapter_uid)
+            ):
                 return False
             page_map = build_page_map(prepared.revision, result)
             entry = self.store(
@@ -414,15 +431,23 @@ class SessionRenderWorkspace:
                 generation=generation,
             )
             if entry is not None:
-                debug("render.prerender.completed", book_id=book_id, chapter_uid=chapter_uid,
-                      page_count=entry.page_count)
+                debug(
+                    "render.prerender.completed",
+                    book_id=book_id,
+                    chapter_uid=chapter_uid,
+                    page_count=entry.page_count,
+                )
                 return True
             return False
         except asyncio.CancelledError:
             raise
         except (RenderError, OSError, ValueError, TypeError, KeyError) as error:
-            warning("render.prerender.failed", book_id=book_id, chapter_uid=chapter_uid,
-                    exception=type(error).__name__)
+            warning(
+                "render.prerender.failed",
+                book_id=book_id,
+                chapter_uid=chapter_uid,
+                exception=type(error).__name__,
+            )
             return False
         finally:
             if self._prerender_task is current:

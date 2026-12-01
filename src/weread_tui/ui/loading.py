@@ -27,7 +27,9 @@ class LoadingState(Vertical):
     }
     """
 
-    def __init__(self, message: str = "正在加载…", *, id: str | None = None, classes: str | None = None) -> None:
+    def __init__(
+        self, message: str = "正在加载…", *, id: str | None = None, classes: str | None = None
+    ) -> None:
         """message 为初始中文提示，id/classes 透传给布局容器。"""
         super().__init__(id=id, classes=classes)
         self._message = message

@@ -1,8 +1,8 @@
 """独立子进程验证固定 WeasyPrint 70 的中文字形、分页与 PDFium 栅格化。"""
 
-from contextlib import redirect_stdout
 import json
 import sys
+from contextlib import redirect_stdout
 
 
 class MissingChineseFont(ValueError):
@@ -16,10 +16,12 @@ def verify_native_page() -> None:
     from weasyprint.formatting_structure.boxes import TextBox  # type: ignore[import-untyped]
     from weasyprint.text.ffi import ffi  # type: ignore[import-untyped]
 
-    document = HTML(string="""<html lang="zh-CN"><style>
+    document = HTML(
+        string="""<html lang="zh-CN"><style>
       @page { size: 320px 200px; margin: 20px; }
       body { font: 20px 'Songti SC', serif; color: black; background: white; }
-      </style><p>微信读书，中文排版测试。</p></html>""").render()
+      </style><p>微信读书，中文排版测试。</p></html>"""
+    ).render()
     found = False
     # WeasyPrint 的布局树在分页后释放 Pango layout；按其绘制路径重新激活再查实际 glyph。
     for box in document.pages[0]._page_box.descendants():
@@ -33,7 +35,9 @@ def verify_native_page() -> None:
             run = line.runs
             while run != ffi.NULL:
                 glyphs = run.data.glyphs
-                if any(glyphs.glyphs[index].glyph & 0x10000000 for index in range(glyphs.num_glyphs)):
+                if any(
+                    glyphs.glyphs[index].glyph & 0x10000000 for index in range(glyphs.num_glyphs)
+                ):
                     raise MissingChineseFont("中文测试页存在未知字形")
                 run = run.next
         finally:

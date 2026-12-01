@@ -1,17 +1,17 @@
 """真实阅读界面下验证会话渲染缓存、下一章 PDF 预渲染、结算并行预热与离书零残留。"""
 
 import asyncio
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 import io
 import json
+import zipfile
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
-import zipfile
 
 import httpx
-from PIL import Image
 import pytest
+from PIL import Image
 from textual.pilot import Pilot
 from textual_image._terminal import CellSize, get_cell_size
 from textual_image.renderable.tgp import Image as TGPRenderable
@@ -79,6 +79,7 @@ async def wait_for_settled_page(
     exclude: GraphicsScreen | None = None,
 ) -> GraphicsScreen:
     """等待目标图形页完成首帧展示且临时 chapter.pdf 归档完成。"""
+
     async def ready() -> GraphicsScreen:
         """轮询直到目标图形页首帧显示、非排版态且已归档会话临时 PDF。"""
         while True:
@@ -124,8 +125,16 @@ class SessionCacheScenario:
         if path.startswith("/web/reader/"):
             uid = self.uids[path.rsplit("k", 1)[1]]
             self.requests.append((path, uid))
-            state = {"reader": {"psvts": "state", "bookInfo": {"bookId": "1"}, "currentChapter": {"chapterUid": int(uid)}}}
-            return httpx.Response(200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>")
+            state = {
+                "reader": {
+                    "psvts": "state",
+                    "bookInfo": {"bookId": "1"},
+                    "currentChapter": {"chapterUid": int(uid)},
+                }
+            }
+            return httpx.Response(
+                200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
+            )
         if path.startswith("/web/book/chapter/"):
             endpoint = path.rsplit("/", 1)[1]
             uid = self.uids[json.loads(request.content)["c"]]
@@ -138,9 +147,17 @@ class SessionCacheScenario:
             return httpx.Response(200, text=fixture["parts"][("e_0", "e_1", "e_3").index(endpoint)])
         if path == "/web/book/chapterInfos":
             self.requests.append((path, "3"))
-            return httpx.Response(200, json=[{"bookId": "1", "updated": [
-                {"chapterUid": 3, "tar": "https://res.weread.qq.com/ch3-assets"},
-            ]}])
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "bookId": "1",
+                        "updated": [
+                            {"chapterUid": 3, "tar": "https://res.weread.qq.com/ch3-assets"},
+                        ],
+                    }
+                ],
+            )
         if request.url.host == "res.weread.qq.com":
             self.requests.append(("image-tar", "3"))
             return httpx.Response(200, content=self.archive)
@@ -151,11 +168,16 @@ class SessionCacheScenario:
         if api == "/shelf/sync":
             return httpx.Response(200, json={"books": [{"bookId": "1", "title": "会话缓存测试书"}]})
         if api == "/book/chapterinfo":
-            return httpx.Response(200, json={"chapters": [
-                {"chapterUid": 2, "title": "第一章", "level": 1},
-                {"chapterUid": 3, "title": "第二章", "level": 1},
-                {"chapterUid": 4, "title": "第三章", "level": 1},
-            ]})
+            return httpx.Response(
+                200,
+                json={
+                    "chapters": [
+                        {"chapterUid": 2, "title": "第一章", "level": 1},
+                        {"chapterUid": 3, "title": "第二章", "level": 1},
+                        {"chapterUid": 4, "title": "第三章", "level": 1},
+                    ]
+                },
+            )
         if api == "/book/getprogress":
             return httpx.Response(200, json={"bookId": "1", "book": {}})
         assert api == "/_list"
@@ -175,7 +197,9 @@ async def open_reading_session(
     monkeypatch.setattr(terminal, "Image", TGPRenderable)
     monkeypatch.setattr(get_cell_size, "_result", CellSize(8, 16), raising=False)
     monkeypatch.setattr(ReaderScreen, "PREFETCH_DELAY_SECONDS", delay)
-    app = WereadApp(AccountService(scenario.credentials, httpx.MockTransport(scenario.respond)), scenario.store)
+    app = WereadApp(
+        AccountService(scenario.credentials, httpx.MockTransport(scenario.respond)), scenario.store
+    )
     async with app.run_test(size=(100, 40)) as pilot:
         await pilot.pause()
         await asyncio.wait_for(app.workers.wait_for_complete(), 5)
@@ -194,7 +218,8 @@ def _assert_disk_has_only_raw_cache(home: Path) -> None:
 
 
 async def test_round_trip_chapter_switches_hit_session_cache_with_single_worker_and_zero_disk_residue(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """进入阅读清理遗留临时目录并复用单长驻子进程；往返切章零重排命中会话缓存，离书后磁盘零渲染残留。"""
     render_root = tmp_path / ".cache/weread-tui/render"
@@ -251,7 +276,8 @@ async def test_round_trip_chapter_switches_hit_session_cache_with_single_worker_
 
 
 async def test_r_force_refresh_invalidates_only_current_chapter_session_cache(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """按 r 强刷当前章应失效该章会话渲染缓存并重新联网排版，同时保留锚点/排版设置且不影响其他已缓存章节。"""
     _, sent_jobs = _track_worker_jobs(monkeypatch)
@@ -296,7 +322,9 @@ async def test_r_force_refresh_invalidates_only_current_chapter_session_cache(
 
 @pytest.mark.parametrize("exit_mode", ["escape", "quit", "session_expired", "logout"])
 async def test_all_reader_exit_paths_destroy_worker_and_session_render_files(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exit_mode: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exit_mode: str,
 ) -> None:
     """离书、正常退出、会话失效收口与退出登录四条路径均彻底关闭渲染子进程并清空所有会话 PDF/PNG。"""
     spawned, _ = _track_worker_jobs(monkeypatch)
@@ -328,30 +356,37 @@ async def test_all_reader_exit_paths_destroy_worker_and_session_render_files(
 
 
 async def test_idle_prefetch_prerenders_next_chapter_pdf_and_first_two_pages_for_instant_switch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """停稳后后台预取除原始缓存外还低优先级预渲染下一章临时 PDF、PageMap 与首 2 页 PNG，切入下一章与翻至次页均零重排零渲染 IPC。"""
     spawned, sent_jobs = _track_worker_jobs(monkeypatch)
     scenario = SessionCacheScenario(tmp_path)
     # 替换第 3 章正文为稳定 3 页，用于验证首 2 页预栅格化与第 3 页按需复用临时 PDF。
     multi_page_ch3 = (
-        '<html><body>'
-        '<p>下一章第零页正文</p>'
+        "<html><body>"
+        "<p>下一章第零页正文</p>"
         '<p style="break-before:page">下一章第一页正文</p>'
         '<p style="break-before:page">下一章第二页正文</p>'
-        '</body></html>'
+        "</body></html>"
     )
     from weread_tui.weread.provider import WereadProvider
 
     original_prefetch = WereadProvider.prefetch_chapter
 
-    async def prefetch_with_multipage_ch3(provider: WereadProvider, book: Book, chapter: Chapter) -> bool:
+    async def prefetch_with_multipage_ch3(
+        provider: WereadProvider, book: Book, chapter: Chapter
+    ) -> bool:
         """走真实预取流程，再为第 3 章写入 3 页测试原始正文与空样式以便验证首 2 页预渲染。"""
         ok = await original_prefetch(provider, book, chapter)
         if ok and chapter.uid == "3" and provider.read_cache is not None:
             doc = ChapterDocument(book, chapter, multi_page_ch3, "epub")
-            provider.read_cache.save(("chapter", book.book_id, chapter.uid), {"source": doc.source, "format": doc.format})
-            provider.read_cache.save(("stylesheet", book.book_id, chapter.uid, doc.revision), {"stylesheet": ""})
+            provider.read_cache.save(
+                ("chapter", book.book_id, chapter.uid), {"source": doc.source, "format": doc.format}
+            )
+            provider.read_cache.save(
+                ("stylesheet", book.book_id, chapter.uid, doc.revision), {"stylesheet": ""}
+            )
         return ok
 
     monkeypatch.setattr(WereadProvider, "prefetch_chapter", prefetch_with_multipage_ch3)
@@ -361,7 +396,9 @@ async def test_idle_prefetch_prerenders_next_chapter_pdf_and_first_two_pages_for
         await pilot.pause(0.15)
         await asyncio.wait_for(app.workers.wait_for_complete(), 15)
 
-        prerender_jobs = [job for job in sent_jobs if job["action"] == "paginate" and job.get("write_pdf") is True]
+        prerender_jobs = [
+            job for job in sent_jobs if job["action"] == "paginate" and job.get("write_pdf") is True
+        ]
         assert len(prerender_jobs) == 1
         assert prerender_jobs[0].get("initial_pages") == [0, 1]
 
@@ -391,9 +428,13 @@ async def test_idle_prefetch_prerenders_next_chapter_pdf_and_first_two_pages_for
     _assert_disk_has_only_raw_cache(tmp_path)
 
 
-@pytest.mark.parametrize("action", ["page_turn", "reflow", "switch_chapter", "force_refresh", "leave"])
+@pytest.mark.parametrize(
+    "action", ["page_turn", "reflow", "switch_chapter", "force_refresh", "leave"]
+)
 async def test_foreground_actions_immediately_preempt_and_cancel_background_next_chapter_prerender(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
 ) -> None:
     """前台翻页、重排、切章、强刷与离书均应立即抢占取消进行中的下一章后台预渲染且不弹错误告警。"""
     scenario = SessionCacheScenario(tmp_path)
@@ -402,7 +443,11 @@ async def test_foreground_actions_immediately_preempt_and_cancel_background_next
     original_get_chapter = WereadProvider.get_chapter
 
     async def multipage_ch2(
-        provider: WereadProvider, book: Book, chapter: Chapter, *, prefer_cache: bool = False,
+        provider: WereadProvider,
+        book: Book,
+        chapter: Chapter,
+        *,
+        prefer_cache: bool = False,
     ) -> ChapterDocument:
         """为第 2 章提供多页正文以支持翻页抢占测试。"""
         doc = await original_get_chapter(provider, book, chapter, prefer_cache=prefer_cache)
@@ -470,7 +515,8 @@ async def test_foreground_actions_immediately_preempt_and_cancel_background_next
             _assert_disk_has_only_raw_cache(tmp_path)
 
         render_alerts = [
-            entry for key, entry in app.task_entries.items()
+            entry
+            for key, entry in app.task_entries.items()
             if key not in before_entries
             and entry.level in ("error", "warning")
             and not entry.text.startswith("同步失败")
@@ -479,7 +525,8 @@ async def test_foreground_actions_immediately_preempt_and_cancel_background_next
 
 
 async def test_background_prerender_failure_stays_silent_and_logs_sanitized_warning(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """后台下一章预渲染失败仅记脱敏告警日志，不弹错误通知、不置离线标记也不打扰当前阅读。"""
     from weread_tui.core import diagnostics
@@ -513,7 +560,8 @@ async def test_background_prerender_failure_stays_silent_and_logs_sanitized_warn
         assert app.screen is ch2
         assert not ch2.provider.using_cache
         new_alerts = [
-            entry for key, entry in app.task_entries.items()
+            entry
+            for key, entry in app.task_entries.items()
             if key not in before_entries and entry.level in ("error", "warning")
         ]
         assert new_alerts == []
@@ -523,7 +571,8 @@ async def test_background_prerender_failure_stays_silent_and_logs_sanitized_warn
 
 
 async def test_settlement_warms_target_chapter_raw_cache_in_parallel_without_writing_new_position(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """切章等待旧章结算期间并行只读预热目标章原始缓存；结算完成前不写新章进度，结算后直接命中不重复拉正文。"""
     scenario = SessionCacheScenario(tmp_path)
@@ -573,13 +622,17 @@ async def test_settlement_warms_target_chapter_raw_cache_in_parallel_without_wri
         assert ch3.document.chapter.uid == "3"
         after_position = scenario.store.load("reader", "1")
         assert after_position is not None and after_position.chapter_uid == "3"
-        ch3_body_requests = [endpoint for endpoint, uid in scenario.requests if uid == "3" and endpoint == "e_0"]
+        ch3_body_requests = [
+            endpoint for endpoint, uid in scenario.requests if uid == "3" and endpoint == "e_0"
+        ]
         assert ch3_body_requests == ["e_0"]
 
 
 @pytest.mark.parametrize("interruption", ["reselect", "leave"])
 async def test_reselect_or_leave_during_settlement_immediately_cancels_old_target_warmup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interruption: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    interruption: str,
 ) -> None:
     """等待旧章结算期间改选其他章节或取消离书时，必须立即终止旧目标章预热任务。"""
     scenario = SessionCacheScenario(tmp_path)
@@ -658,7 +711,8 @@ async def test_reselect_or_leave_during_settlement_immediately_cancels_old_targe
 
 
 async def test_custom_font_scale_persists_across_chapter_switch_and_hits_prerendered_cache(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """调整字号后后台预渲染按当前字号生成下一章缓存；切入下一章应保留字号并零 paginate 命中预渲染缓存。"""
     _, sent_jobs = _track_worker_jobs(monkeypatch)

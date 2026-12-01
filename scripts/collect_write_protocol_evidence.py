@@ -1,14 +1,13 @@
 """只下载官网公共脚本，为云端写回协议验证保留第一方证据。"""
 
 import argparse
-from hashlib import sha256
 import json
-from pathlib import Path
 import re
+from hashlib import sha256
+from pathlib import Path
 from urllib.parse import urljoin
 
 import httpx
-
 
 PUBLIC_ROOT = "https://weread.qq.com/"
 ASSET_ROOT = "https://cdn.weread.qq.com/web/wrwebnjlogic/js/"
@@ -33,20 +32,36 @@ def collect() -> None:
         entry.raise_for_status()
         entry_path = OUTPUT / "public-entry.html"
         entry_path.write_bytes(entry.content)
-        manifest.append({"url": PUBLIC_ROOT, "file": entry_path.name,
-                         "sha256": sha256(entry.content).hexdigest(), "bytes": len(entry.content)})
-        sources = re.findall(r"<script\b[^>]*\bsrc\s*=\s*['\"]([^'\"]+)['\"]", entry.text, re.IGNORECASE)
+        manifest.append(
+            {
+                "url": PUBLIC_ROOT,
+                "file": entry_path.name,
+                "sha256": sha256(entry.content).hexdigest(),
+                "bytes": len(entry.content),
+            }
+        )
+        sources = re.findall(
+            r"<script\b[^>]*\bsrc\s*=\s*['\"]([^'\"]+)['\"]", entry.text, re.IGNORECASE
+        )
         urls = {ASSET_ROOT + name for name in REFERENCE_ASSETS}
-        urls.update(url for source in sources if (url := urljoin(PUBLIC_ROOT, source)).startswith(ASSET_ROOT))
+        urls.update(
+            url
+            for source in sources
+            if (url := urljoin(PUBLIC_ROOT, source)).startswith(ASSET_ROOT)
+        )
         for url in sorted(urls):
             response = client.get(url)
             response.raise_for_status()
             path = OUTPUT / url.rsplit("/", 1)[1]
             path.write_bytes(response.content)
             digest = sha256(response.content).hexdigest()
-            manifest.append({"url": url, "file": path.name, "sha256": digest, "bytes": len(response.content)})
+            manifest.append(
+                {"url": url, "file": path.name, "sha256": digest, "bytes": len(response.content)}
+            )
             print(f"已保存 {path.name} · SHA-256 {digest}")
-    (OUTPUT / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    (OUTPUT / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
     print(f"采集完成：{OUTPUT}")
     print("仅保存匿名公共资源，未读取凭据、私人正文或账号进度，未执行脚本或写入云端。")
 

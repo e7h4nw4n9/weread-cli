@@ -1,9 +1,9 @@
 """真实 SQLite 与原生排版下的本地、云端续读选择。"""
 
 import asyncio
-from contextlib import asynccontextmanager
-from collections.abc import AsyncIterator
 import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
@@ -11,25 +11,24 @@ import pytest
 from textual.pilot import Pilot
 from textual_image.renderable.tgp import Image as TGPRenderable
 
-from weread_tui.terminal import terminal
 from weread_tui.account.account import AccountService
+from weread_tui.account.credentials import Credentials, CredentialStore
+from weread_tui.core.models import Book, Chapter, ChapterDocument
+from weread_tui.reading.source_positions import prepare_document
+from weread_tui.storage.progress import ProgressStore
+from weread_tui.terminal import terminal
 from weread_tui.ui.app import WereadApp
-from weread_tui.weread.chapter_protocol import encode_id
-from weread_tui.account.credentials import Credentials
-from weread_tui.account.credentials import CredentialStore
 from weread_tui.ui.graphics_screen import GraphicsScreen
 from weread_tui.ui.reader import ReaderScreen
-from weread_tui.core.models import Book
-from weread_tui.core.models import Chapter
-from weread_tui.core.models import ChapterDocument
-from weread_tui.storage.progress import ProgressStore
-from weread_tui.reading.source_positions import prepare_document
+from weread_tui.weread.chapter_protocol import encode_id
 
 
 class CloudScenario:
     """用固定自造正文提供官方只读 HTTP 响应，可切换网络和云端记录状态。"""
 
-    def __init__(self, path: Path, mode: str, local_time: float | None, cloud_time: float | None) -> None:
+    def __init__(
+        self, path: Path, mode: str, local_time: float | None, cloud_time: float | None
+    ) -> None:
         """path 隔离数据库，mode 控制服务状态，local_time/cloud_time 是实际阅读时间。"""
         self.mode, self.cloud_time = mode, cloud_time
         fixtures = Path(__file__).parents[1] / "fixtures"
@@ -39,7 +38,9 @@ class CloudScenario:
         self.encoded = {encode_id(chapter.uid): chapter.uid for chapter in self.chapters}
         self.book = Book("reader", "1", "书")
         self.store = ProgressStore(path / "progress.sqlite3")
-        self.local_anchor = prepare_document(self.fixture["source"]).anchor_from_source(self.fixture["source"].index("你好"))
+        self.local_anchor = prepare_document(self.fixture["source"]).anchor_from_source(
+            self.fixture["source"].index("你好")
+        )
         if local_time is not None:
             document = ChapterDocument(self.book, self.chapters[0], self.fixture["source"], "epub")
             self.store.save(document, self.local_anchor, updated_at=local_time)
@@ -49,7 +50,9 @@ class CloudScenario:
 
     def app(self) -> WereadApp:
         """为本次启动创建新账号服务，数据库和外部 HTTP 场景保持不变。"""
-        return WereadApp(AccountService(self.credentials, httpx.MockTransport(self.respond)), progress=self.store)
+        return WereadApp(
+            AccountService(self.credentials, httpx.MockTransport(self.respond)), progress=self.store
+        )
 
     def respond(self, request: httpx.Request) -> httpx.Response:
         """request 仅可调用白名单中的读取业务，不允许进度写入或时长上报。"""
@@ -63,15 +66,29 @@ class CloudScenario:
             uid = self.encoded[path.rsplit("k", 1)[1]]
             if uid == "3" and self.mode == "forbidden":
                 return httpx.Response(403)
-            state = {"reader": {"psvts": "state", "bookInfo": {"bookId": "1"}, "currentChapter": {"chapterUid": uid}}}
-            return httpx.Response(200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>")
+            state = {
+                "reader": {
+                    "psvts": "state",
+                    "bookInfo": {"bookId": "1"},
+                    "currentChapter": {"chapterUid": uid},
+                }
+            }
+            return httpx.Response(
+                200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
+            )
         if path.startswith("/web/book/chapter/"):
             endpoint = path.rsplit("/", 1)[1]
             if endpoint == "e_2":
                 uid = self.encoded[json.loads(request.content)["c"]]
-                return httpx.Response(200, text=self.style["part"]) if uid == "3" and self.mode == "invisible" else httpx.Response(200, json={})
+                return (
+                    httpx.Response(200, text=self.style["part"])
+                    if uid == "3" and self.mode == "invisible"
+                    else httpx.Response(200, json={})
+                )
             assert endpoint in ("e_0", "e_1", "e_3")
-            return httpx.Response(200, text=self.fixture["parts"][("e_0", "e_1", "e_3").index(endpoint)])
+            return httpx.Response(
+                200, text=self.fixture["parts"][("e_0", "e_1", "e_3").index(endpoint)]
+            )
         assert path == "/api/agent/gateway"
         data = json.loads(request.content)
         api = data["api_name"]
@@ -79,8 +96,15 @@ class CloudScenario:
         if api == "/shelf/sync":
             return httpx.Response(200, json={"books": [{"bookId": "1", "title": "书"}]})
         if api == "/book/chapterinfo":
-            return httpx.Response(200, json={"chapters": [
-                {"chapterUid": chapter.uid, "title": chapter.title} for chapter in self.chapters]})
+            return httpx.Response(
+                200,
+                json={
+                    "chapters": [
+                        {"chapterUid": chapter.uid, "title": chapter.title}
+                        for chapter in self.chapters
+                    ]
+                },
+            )
         if api == "/book/getprogress":
             if self.mode == "cloud-offline":
                 raise httpx.ConnectError("offline", request=request)
@@ -88,13 +112,25 @@ class CloudScenario:
             if self.mode == "bad-offset":
                 offset = 10000
             cloud_uid = 9 if self.mode == "missing-chapter" else 3
-            return httpx.Response(200, json={"bookId": "1", "timestamp": 9999999999,
-                "book": {"chapterUid": cloud_uid, "chapterOffset": offset, "updateTime": self.cloud_time}})
+            return httpx.Response(
+                200,
+                json={
+                    "bookId": "1",
+                    "timestamp": 9999999999,
+                    "book": {
+                        "chapterUid": cloud_uid,
+                        "chapterOffset": offset,
+                        "updateTime": self.cloud_time,
+                    },
+                },
+            )
         return httpx.Response(200, json={})
 
 
 @asynccontextmanager
-async def selected_book(scenario: CloudScenario) -> AsyncIterator[tuple[WereadApp, Pilot[None], GraphicsScreen]]:
+async def selected_book(
+    scenario: CloudScenario,
+) -> AsyncIterator[tuple[WereadApp, Pilot[None], GraphicsScreen]]:
     """使用 scenario 启动真实应用，从书架点击到自动出现最终书页。"""
     app = scenario.app()
     async with app.run_test(size=(100, 40)) as pilot:
@@ -107,7 +143,11 @@ async def selected_book(scenario: CloudScenario) -> AsyncIterator[tuple[WereadAp
             """以公开可见的书页判断恢复完成，而非仅等待某个内部函数。"""
             while True:
                 screen = app.screen
-                if isinstance(screen, GraphicsScreen) and screen.picture.image is not None and not screen.rendering:
+                if (
+                    isinstance(screen, GraphicsScreen)
+                    and screen.picture.image is not None
+                    and not screen.rendering
+                ):
                     return screen
                 await pilot.pause(0.02)
 
@@ -115,22 +155,31 @@ async def selected_book(scenario: CloudScenario) -> AsyncIterator[tuple[WereadAp
         yield app, pilot, screen
 
 
-@pytest.mark.parametrize(("mode", "local_time", "cloud_time", "chapter_uid", "source", "saved_time"), [
-    ("cloud-new", 100, 150, "3", "云端", 150),
-    ("local-new", 200, 150, "2", "本地", 200),
-    ("equal", 150, 150, "2", "本地", 150),
-    ("missing-time", 100, None, "2", "本地", 100),
-    ("cloud-offline", 100, 150, "2", "本地", 100),
-    ("bad-offset", 100, 150, "2", "本地", 100),
-    ("forbidden", 100, 150, "2", "本地", 100),
-    ("invisible", 100, 150, "2", "本地", 100),
-    ("missing-chapter", 100, 150, "2", "本地", 100),
-    ("only-cloud", None, 150, "3", "云端", 150),
-    ("unknown-only-cloud", None, None, "3", "云端", 0),
-])
+@pytest.mark.parametrize(
+    ("mode", "local_time", "cloud_time", "chapter_uid", "source", "saved_time"),
+    [
+        ("cloud-new", 100, 150, "3", "云端", 150),
+        ("local-new", 200, 150, "2", "本地", 200),
+        ("equal", 150, 150, "2", "本地", 150),
+        ("missing-time", 100, None, "2", "本地", 100),
+        ("cloud-offline", 100, 150, "2", "本地", 100),
+        ("bad-offset", 100, 150, "2", "本地", 100),
+        ("forbidden", 100, 150, "2", "本地", 100),
+        ("invisible", 100, 150, "2", "本地", 100),
+        ("missing-chapter", 100, 150, "2", "本地", 100),
+        ("only-cloud", None, 150, "3", "云端", 150),
+        ("unknown-only-cloud", None, None, "3", "云端", 0),
+    ],
+)
 async def test_book_uses_newer_valid_position_without_fabricating_read_time(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, local_time: float | None,
-    cloud_time: float | None, chapter_uid: str, source: str, saved_time: float,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    local_time: float | None,
+    cloud_time: float | None,
+    chapter_uid: str,
+    source: str,
+    saved_time: float,
 ) -> None:
     """tmp_path/monkeypatch 隔离系统边界；其余参数指定独立预期的来源、章节和时间。"""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -147,7 +196,8 @@ async def test_book_uses_newer_valid_position_without_fabricating_read_time(
 
 
 async def test_complete_network_loss_restores_cached_local_position_after_restart(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """tmp_path/monkeypatch 隔离目录与终端；所有 HTTP 失败时仍自动恢复已缓存本地书页。"""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -167,7 +217,10 @@ async def test_complete_network_loss_restores_cached_local_position_after_restar
 
 @pytest.mark.parametrize("mode,local_time", [("cloud-new", 100), ("local-new", 200)])
 async def test_reopening_graphics_uses_latest_local_position(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, local_time: float,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    local_time: float,
 ) -> None:
     """隔离系统边界；首次续读之后的新记录不得被返回书架重开同书时覆盖。"""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -175,7 +228,9 @@ async def test_reopening_graphics_uses_latest_local_position(
     scenario = CloudScenario(tmp_path, mode, local_time, 150)
     async with selected_book(scenario) as (app, pilot, screen):
         target = "你好" if mode == "cloud-new" else "微信"
-        anchor = prepare_document(screen.document.source).anchor_from_source(screen.document.source.index(target))
+        anchor = prepare_document(screen.document.source).anchor_from_source(
+            screen.document.source.index(target)
+        )
         latest = scenario.store.save(screen.document, anchor, updated_at=300)
         await pilot.press("escape", "enter")
         await pilot.pause()
@@ -187,7 +242,8 @@ async def test_reopening_graphics_uses_latest_local_position(
 
 
 async def test_online_local_reopen_hits_raw_cache_while_offline_preserves_local_time_accounting(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """在线重开本地续读书籍零正文/样式请求、无离线告警且正常累计在线时长；完全断网仍标记离线并记入本地保留时长。"""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -202,7 +258,11 @@ async def test_online_local_reopen_hits_raw_cache_while_offline_preserves_local_
     # 在线重开：本地记录更新，零正文与样式网络请求、不弹离线告警、阅读时长保持在线 current 状态。
     scenario.requests.clear()
     async with selected_book(scenario) as (app, pilot, screen):
-        web_chapter_reqs = [path for path in scenario.requests if path.startswith(("/web/reader/", "/web/book/chapter/"))]
+        web_chapter_reqs = [
+            path
+            for path in scenario.requests
+            if path.startswith(("/web/reader/", "/web/book/chapter/"))
+        ]
         assert web_chapter_reqs == []
         assert not screen.document.from_cache
         assert not screen.provider.using_cache
@@ -211,7 +271,10 @@ async def test_online_local_reopen_hits_raw_cache_while_offline_preserves_local_
         reader.reading_clock.total += 10.0
         assert reader.flush_reading_time()
         online_intervals = scenario.store.time_intervals("reader", "1")
-        assert any(item.interval_id == reader.time_interval and item.status == "current" for item in online_intervals)
+        assert any(
+            item.interval_id == reader.time_interval and item.status == "current"
+            for item in online_intervals
+        )
         await pilot.pause()
 
     # 完全断网重开：保持 from_cache=True、弹出本地缓存提示且阅读时长归入本地保留时长（local）。
@@ -225,4 +288,7 @@ async def test_online_local_reopen_hits_raw_cache_while_offline_preserves_local_
         reader.reading_clock.total += 5.0
         assert reader.flush_reading_time()
         offline_intervals = scenario.store.time_intervals("reader", "1")
-        assert any(item.interval_id == reader.time_interval and item.status == "local" for item in offline_intervals)
+        assert any(
+            item.interval_id == reader.time_interval and item.status == "local"
+            for item in offline_intervals
+        )

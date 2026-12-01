@@ -2,12 +2,13 @@
 
 import json
 import sys
-from threading import Lock
 from dataclasses import dataclass, field
-from weread_tui.account.web_session import WebSessionState
+from threading import Lock
 
 from keyring.backend import KeyringBackend
 from keyring.errors import KeyringError
+
+from weread_tui.account.web_session import WebSessionState
 
 
 @dataclass(repr=False)
@@ -70,7 +71,15 @@ class CredentialStore:
             if self.backend is not None:
                 try:
                     self.backend.set_password(
-                        "weread-tui", "credentials", json.dumps({key: getattr(credentials, key) for key in ("vid", "skey", "refresh_token", "api_key", "user_agent")} | {"cookies": credentials.session.cookies})
+                        "weread-tui",
+                        "credentials",
+                        json.dumps(
+                            {
+                                key: getattr(credentials, key)
+                                for key in ("vid", "skey", "refresh_token", "api_key", "user_agent")
+                            }
+                            | {"cookies": credentials.session.cookies}
+                        ),
                     )
                 except KeyringError:
                     self.warning = "Keychain 保存失败，凭据仅保留在本次会话。"
@@ -79,7 +88,10 @@ class CredentialStore:
     def clear(self) -> None:
         """删除本应用授权，失败交由调用方报告，不更改阅读数据。"""
         with self._write_lock:
-            if self.backend is not None and self.backend.get_password("weread-tui", "credentials") is not None:
+            if (
+                self.backend is not None
+                and self.backend.get_password("weread-tui", "credentials") is not None
+            ):
                 self.backend.delete_password("weread-tui", "credentials")
             self._credentials.session.active = False
             self._credentials.session.save = None

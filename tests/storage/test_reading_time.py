@@ -1,7 +1,7 @@
 """临时数据库验证账本隔离、绝对检查点和事务回滚。"""
 
-from pathlib import Path
 import sqlite3
+from pathlib import Path
 
 import pytest
 
@@ -37,11 +37,14 @@ def test_shared_transaction_rolls_back_time_and_position_intent(tmp_path: Path) 
     assert store.pending_position("a", "b", attempt=True) is None
 
 
-def test_time_intent_is_atomic_and_restart_keeps_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_time_intent_is_atomic_and_restart_keeps_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """tmp_path/monkeypatch 验证两类意图一起提交或回滚，重启不把意图当成未发送。"""
+    import weread_tui.storage.progress as progress_module
     from weread_tui.core.models import Book, Chapter, ChapterDocument
     from weread_tui.reading.source_positions import prepare_document
-    import weread_tui.storage.progress as progress_module
+
     store = ProgressStore(tmp_path / "progress.sqlite3")
     document = ChapterDocument(Book("a", "b", "书"), Chapter("c", "章"), "正文", "txt")
     anchor = prepare_document(document.source, "txt").anchor_from_source(0)
@@ -51,6 +54,7 @@ def test_time_intent_is_atomic_and_restart_keeps_unknown(tmp_path: Path, monkeyp
     interval = TimeInterval("interval", "a", "b", "c", 1.9)
     store.time_checkpoint("old", interval)
     from weread_tui.storage.sync_records import put_record
+
     original = put_record
 
     def fail(*args: object) -> None:
@@ -70,5 +74,8 @@ def test_time_intent_is_atomic_and_restart_keeps_unknown(tmp_path: Path, monkeyp
     restarted = ProgressStore(store.path)
     restarted.recover_reading_time("a", "b", "new")
     records = restarted.time_intervals("a", "b")
-    assert [(item.seconds, item.status) for item in records] == [(1, "unknown"), (pytest.approx(.9), "local")]
+    assert [(item.seconds, item.status) for item in records] == [
+        (1, "unknown"),
+        (pytest.approx(0.9), "local"),
+    ]
     assert restarted.pending_position("a", "b", attempt=True) == event

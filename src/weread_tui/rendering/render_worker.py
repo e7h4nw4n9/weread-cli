@@ -12,7 +12,9 @@ PNG_COMPRESS_LEVEL = 1
 ERROR_MESSAGE = "图形排版失败，请检查本地诊断日志。"
 
 
-def rasterize_pdf_pages(source: Path | bytes, directory: Path, page_indices: Sequence[int], *, sliced: bool = False) -> None:
+def rasterize_pdf_pages(
+    source: Path | bytes, directory: Path, page_indices: Sequence[int], *, sliced: bool = False
+) -> None:
     """将 PDF source 中的 page_indices 页栅格化保存到 directory；sliced 表示 source 仅含切片后的目标页。"""
     import pypdfium2 as pdfium  # type: ignore[import-untyped]
 
@@ -84,6 +86,7 @@ def _run_persistent() -> None:
     # 预热原生库导入，将固定导入耗时移出首次分页请求；屏蔽原生库对 stdout 的杂音。
     with redirect_stdout(sys.stderr):
         import pypdfium2 as _pdfium  # noqa: F401  # type: ignore[import-untyped]
+
         import weread_tui.rendering.native_render as _native_render  # noqa: F401
 
     for raw_line in sys.stdin:

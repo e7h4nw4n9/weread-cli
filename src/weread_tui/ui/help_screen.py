@@ -1,9 +1,10 @@
 """居中自适应模块化快捷键帮助弹窗，支持当前模块置顶、Vim 滚动与顶部防抖搜索。"""
 
 from collections.abc import Callable, Sequence
+from typing import ClassVar
 
 from textual.app import ComposeResult
-from textual.binding import Binding
+from textual.binding import Binding, BindingType
 from textual.containers import CenterMiddle, Horizontal, Vertical
 from textual.screen import ModalScreen
 from textual.widget import Widget
@@ -36,7 +37,7 @@ def filter_help_sections(sections: Sequence[HelpSection], query: str) -> list[He
 class HelpScreen(ModalScreen[None]):
     """按功能模块分组展示真实快捷键的居中模态弹窗。"""
 
-    BINDINGS = [
+    BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "cancel", "关闭帮助", priority=True),
         Binding("q,question_mark", "close_help", "关闭帮助"),
         Binding("slash", "search", "搜索快捷键", key_display="/"),
@@ -122,8 +123,7 @@ class HelpScreen(ModalScreen[None]):
                 yield Static("快捷键帮助", id="help-title", markup=False)
                 yield SearchBar(placeholder="搜索模块、按键或说明…", id="help-search")
                 with VimScroll(id="help-body"):
-                    for widget in self._build_section_widgets(self._sections):
-                        yield widget
+                    yield from self._build_section_widgets(self._sections)
                 yield Static("未找到匹配的快捷键。", id="help-empty", markup=False)
         yield MessageHost()
 

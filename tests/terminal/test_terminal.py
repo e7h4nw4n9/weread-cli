@@ -9,9 +9,13 @@ from textual_image import _terminal
 from weread_tui.terminal import terminal
 
 
-def test_ioctl_refresh_updates_image_cache_without_reading_input(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ioctl_refresh_updates_image_cache_without_reading_input(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """monkeypatch 只替换系统尺寸及输入边界，运行中的刷新不能读取标准输入。"""
-    monkeypatch.setattr(_terminal.get_cell_size, "_result", _terminal.CellSize(8, 16), raising=False)
+    monkeypatch.setattr(
+        _terminal.get_cell_size, "_result", _terminal.CellSize(8, 16), raising=False
+    )
     monkeypatch.setattr(terminal, "get_tiocgwinsz", lambda: (30, 80, 960, 720))
 
     def forbidden_input(*args: Any, **kwargs: Any) -> Any:
@@ -28,13 +32,17 @@ def test_ioctl_refresh_updates_image_cache_without_reading_input(monkeypatch: py
 
 def test_unknown_pixel_size_keeps_existing_image_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     """monkeypatch 固定既有有效缓存；未知像素不能破坏已知单元格尺寸。"""
-    monkeypatch.setattr(_terminal.get_cell_size, "_result", _terminal.CellSize(8, 16), raising=False)
+    monkeypatch.setattr(
+        _terminal.get_cell_size, "_result", _terminal.CellSize(8, 16), raising=False
+    )
     monkeypatch.setattr(terminal, "get_tiocgwinsz", lambda: (30, 80, 0, 0))
     assert terminal.refresh_terminal_capabilities(Size(80, 30), Size(0, 0)) is None
     assert _terminal.get_cell_size() == _terminal.CellSize(8, 16)
 
 
-def test_tgp_cleanup_sends_spec_compliant_delete_and_frees_image_data(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_tgp_cleanup_sends_spec_compliant_delete_and_frees_image_data(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Kitty 图像清理必须发送 a=d,d=I,i=<id>,q=2 以真正释放终端图像存储，避免泄漏淘汰书页。"""
     from PIL import Image as PillowImage
     from textual_image.renderable import tgp

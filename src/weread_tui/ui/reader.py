@@ -1,54 +1,50 @@
 """图形阅读的加载与续读控制；不再渲染独立文字阅读界面。"""
 
-from weread_tui.reading.reading_clock import ReadingClock
-from weread_tui.storage.reading_time import TimeInterval
+import asyncio
 import json
 import sqlite3
-from weread_tui.core.diagnostics import failure, info, warning
-from weread_tui.reading.navigation import ChapterTarget
-from weread_tui.reading.source_positions import prepare_document
-from weread_tui.ui.session_recovery import SessionExpired
-from weread_tui.reading.reading_resume import ResumePoint
-import asyncio
-from uuid import uuid4
-from time import monotonic
 from functools import partial
+from time import monotonic
+from typing import ClassVar
+from uuid import uuid4
 
 from textual.app import ComposeResult
-from weread_tui.ui.loading import LoadingState
-from weread_tui.ui.task_messages import report
-from weread_tui.ui.task_messages import MessageHost, TaskNotice
-from weread_tui.ui.sync_notice import SyncNotice
-from textual.timer import Timer
+from textual.binding import BindingType
 from textual.screen import Screen
+from textual.timer import Timer
 from textual.widgets import Static
 
 from weread_tui.account.account import AccountService
-from weread_tui.weread.chapter_protocol import ContentError
-from weread_tui.ui.graphics_screen import GraphicsScreen
-from weread_tui.ui.catalogue import CatalogueScreen
-from weread_tui.ui.help_screen import HelpScreen
-from weread_tui.ui.navigation import LOADING_BINDINGS
-from weread_tui.core.models import Book
-from weread_tui.core.models import Chapter
-from weread_tui.core.models import ChapterDocument
+from weread_tui.core.diagnostics import failure, info, warning
+from weread_tui.core.models import Book, Chapter, ChapterDocument
 from weread_tui.core.positions import PositionError
-from weread_tui.weread.provider import ProviderError
-from weread_tui.weread.provider import WereadProvider
-from weread_tui.reading.reading_resume import ResumePlan
-from weread_tui.reading.reading_resume import load_resume
+from weread_tui.reading.navigation import ChapterTarget
+from weread_tui.reading.reading_clock import ReadingClock
+from weread_tui.reading.reading_resume import ResumePlan, ResumePoint, load_resume
+from weread_tui.reading.source_positions import prepare_document
 from weread_tui.rendering.session_render_cache import SessionRenderWorkspace
-from weread_tui.terminal.terminal import terminal_capabilities
 from weread_tui.storage.progress import ProgressStore
+from weread_tui.storage.reading_time import TimeInterval
 from weread_tui.sync.position_sync import PositionSync
 from weread_tui.sync.time_sync import settle_online
+from weread_tui.terminal.terminal import terminal_capabilities
+from weread_tui.ui.catalogue import CatalogueScreen
+from weread_tui.ui.graphics_screen import GraphicsScreen
+from weread_tui.ui.help_screen import HelpScreen
+from weread_tui.ui.loading import LoadingState
+from weread_tui.ui.navigation import LOADING_BINDINGS
+from weread_tui.ui.session_recovery import SessionExpired
+from weread_tui.ui.sync_notice import SyncNotice
+from weread_tui.ui.task_messages import MessageHost, report
+from weread_tui.weread.chapter_protocol import ContentError
+from weread_tui.weread.provider import ProviderError, WereadProvider
 from weread_tui.weread.web_reader import WebSessionExpired
 
 
 class ReaderScreen(Screen[None]):
     """加载页只显示进度或错误，正文一律交给图形书页。"""
 
-    BINDINGS = [*LOADING_BINDINGS]
+    BINDINGS: ClassVar[list[BindingType]] = [*LOADING_BINDINGS]
     PREFETCH_DELAY_SECONDS = 0.8
     DEFAULT_CSS = """
     ReaderScreen #reading-status { display: none; }
@@ -58,10 +54,19 @@ class ReaderScreen(Screen[None]):
     }
     """
 
-    def __init__(self, provider: WereadProvider, account: AccountService, book: Book,
-                 chapter: Chapter, chapters: list[Chapter] | None = None,
-                 progress: ProgressStore | None = None, resume_plan: ResumePlan | None = None, *,
-                 load_notice: tuple[str, int] | None = None, owns_provider: bool = False) -> None:
+    def __init__(
+        self,
+        provider: WereadProvider,
+        account: AccountService,
+        book: Book,
+        chapter: Chapter,
+        chapters: list[Chapter] | None = None,
+        progress: ProgressStore | None = None,
+        resume_plan: ResumePlan | None = None,
+        *,
+        load_notice: tuple[str, int] | None = None,
+        owns_provider: bool = False,
+    ) -> None:
         """provider/account 提供账号，book/chapter/chapters 指定内容，progress/resume_plan 控制续读，owns_provider 决定关闭时是否回收独立 provider。"""
         super().__init__()
         self.provider, self.account, self.book = provider, account, book
@@ -152,7 +157,9 @@ class ReaderScreen(Screen[None]):
     def render_workspace(self) -> SessionRenderWorkspace:
         """返回绑定本次阅读生命周期的会话渲染工作区，首次访问时按需初始化并清理遗留临时目录。"""
         if self._render_workspace is None:
-            self._render_workspace = SessionRenderWorkspace(self.provider.cache_root.parent / "render")
+            self._render_workspace = SessionRenderWorkspace(
+                self.provider.cache_root.parent / "render"
+            )
         return self._render_workspace
 
     async def _close_render_workspace(self) -> None:
@@ -172,7 +179,11 @@ class ReaderScreen(Screen[None]):
         self.start_load()
         self.set_interval(1, self.tick_reading_time)
         self.set_interval(30, self.retry_sync)
-        if self.sync is not None and self.progress is not None and self.progress.pending_position(self.book.account_id, self.book.book_id):
+        if (
+            self.sync is not None
+            and self.progress is not None
+            and self.progress.pending_position(self.book.account_id, self.book.book_id)
+        ):
             self.sync_timer = self.set_timer(5, self.retry_sync)
 
     def adjacent_chapter(self, offset: int) -> Chapter | None:
@@ -213,7 +224,9 @@ class ReaderScreen(Screen[None]):
         self.prefetch_timer = None
         if self.closing or self.transitioning or version != self.load_version:
             return
-        self.run_worker(self.prefetch_next_chapter(chapter, version), group="prefetch", exclusive=True)
+        self.run_worker(
+            self.prefetch_next_chapter(chapter, version), group="prefetch", exclusive=True
+        )
 
     async def prefetch_next_chapter(self, chapter: Chapter, version: int) -> None:
         """静默预缓存下一章 chapter 的原始正文、样式与插图，书页空闲时继续低优先级预渲染临时 PDF 与首屏位图。"""
@@ -231,7 +244,12 @@ class ReaderScreen(Screen[None]):
         if graphic is None or self._render_workspace is None:
             return
         await graphic.wait_until_settled()
-        if self.closing or self.transitioning or version != self.load_version or self.graphic_screen is not graphic:
+        if (
+            self.closing
+            or self.transitioning
+            or version != self.load_version
+            or self.graphic_screen is not graphic
+        ):
             return
         viewport = graphic.prerender_viewport()
         if viewport is None:
@@ -243,11 +261,20 @@ class ReaderScreen(Screen[None]):
             document, stylesheet, images = bundle
             prepared = prepare_document(document.source, document.format)
         except (ContentError, ValueError, OSError) as error:
-            warning("render.prerender.failed", book_id=self.book.book_id, chapter_uid=chapter.uid,
-                    exception=type(error).__name__)
+            warning(
+                "render.prerender.failed",
+                book_id=self.book.book_id,
+                chapter_uid=chapter.uid,
+                exception=type(error).__name__,
+            )
             return
-        if (self.closing or self.transitioning or version != self.load_version
-                or self.graphic_screen is not graphic or not graphic.is_idle_for_prerender()):
+        if (
+            self.closing
+            or self.transitioning
+            or version != self.load_version
+            or self.graphic_screen is not graphic
+            or not graphic.is_idle_for_prerender()
+        ):
             return
         width, height, font_size, line_height, foreground = viewport
         await self._render_workspace.prerender_chapter(
@@ -299,10 +326,18 @@ class ReaderScreen(Screen[None]):
         self.load_version += 1
         if self.load_version > 1 or self.load_notice is None:
             from time import monotonic_ns
-            self.load_notice = (self.load_notice[0] if self.load_notice else f"chapter-{uuid4().hex}", monotonic_ns())
+
+            self.load_notice = (
+                self.load_notice[0] if self.load_notice else f"chapter-{uuid4().hex}",
+                monotonic_ns(),
+            )
         self.loading = True
         self.show_loading("正在刷新章节…" if force_refresh else "正在加载章节…")
-        self.run_worker(self.load_chapter(self.load_version, force_refresh=force_refresh), group="chapter", exclusive=True)
+        self.run_worker(
+            self.load_chapter(self.load_version, force_refresh=force_refresh),
+            group="chapter",
+            exclusive=True,
+        )
 
     def action_reload(self) -> None:
         """主动强制联网重试当前章节，取消旧请求并使旧结果失效。"""
@@ -315,7 +350,9 @@ class ReaderScreen(Screen[None]):
             plan = self.resume_plan
             point = None
             if plan is not None:
-                document, point, plan = await load_resume(self.provider, self.book, self.chapters, plan, prefer_cache=prefer_cache)
+                document, point, plan = await load_resume(
+                    self.provider, self.book, self.chapters, plan, prefer_cache=prefer_cache
+                )
             else:
                 if (
                     prefer_cache
@@ -331,7 +368,9 @@ class ReaderScreen(Screen[None]):
                             self._settlement_prefetch_uid = None
                     if version != self.load_version or self.closing or self.transitioning:
                         return
-                document = await self.provider.get_chapter(self.book, self.chapter, prefer_cache=prefer_cache)
+                document = await self.provider.get_chapter(
+                    self.book, self.chapter, prefer_cache=prefer_cache
+                )
             if version != self.load_version or self.closing or self.transitioning:
                 return
             if document.from_cache:
@@ -339,31 +378,66 @@ class ReaderScreen(Screen[None]):
             self.document = document
             self.chapter = document.chapter
             self.resume_plan = plan
-            info("chapter.loaded", book_id=document.book.book_id, chapter_uid=document.chapter.uid,
-                 format=document.format, from_cache=document.from_cache)
+            info(
+                "chapter.loaded",
+                book_id=document.book.book_id,
+                chapter_uid=document.chapter.uid,
+                format=document.format,
+                from_cache=document.from_cache,
+            )
             if self.recovery_point is not None:
                 point = self.recovery_point
                 try:
                     prepare_document(document.source, document.format).source_offset(point.anchor)
                 except PositionError as error:
-                    failure("chapter.resume_locate", error, book_id=document.book.book_id, chapter_uid=document.chapter.uid)
-                    self.notify("正文已变化，旧位置已保留，从目标章节开头显示。", severity="warning")
+                    failure(
+                        "chapter.resume_locate",
+                        error,
+                        book_id=document.book.book_id,
+                        chapter_uid=document.chapter.uid,
+                    )
+                    self.notify(
+                        "正文已变化，旧位置已保留，从目标章节开头显示。", severity="warning"
+                    )
                     point = None
             capabilities = terminal_capabilities()
             if not capabilities.graphics:
-                raise ContentError("图像协议不可用，请退出后运行 weread doctor 检查终端；不提供文字回退。")
-            self.graphic_screen = GraphicsScreen(self.provider, document, capabilities, progress=self.progress,
-                resume=point, from_start=point is None, landing=self.chapter_target.landing, chapters=self.chapters, sync=self.sync, record_start=self.record_start, load_notice=self.load_notice,
-                reading_changed=self.reading_changed, reading_clock=self.reading_clock, reading_time_status=self.reading_time_status, retry_sync=partial(self.retry_sync, manual=True), session_expired=self.session_expired, catalogue_closed=self.apply_cloud_resume,
-                prefer_cache=prefer_cache, reading_ready=partial(self.schedule_next_prefetch, version=version),
-                workspace=self.render_workspace)
+                raise ContentError(
+                    "图像协议不可用，请退出后运行 weread doctor 检查终端；不提供文字回退。"
+                )
+            self.graphic_screen = GraphicsScreen(
+                self.provider,
+                document,
+                capabilities,
+                progress=self.progress,
+                resume=point,
+                from_start=point is None,
+                landing=self.chapter_target.landing,
+                chapters=self.chapters,
+                sync=self.sync,
+                record_start=self.record_start,
+                load_notice=self.load_notice,
+                reading_changed=self.reading_changed,
+                reading_clock=self.reading_clock,
+                reading_time_status=self.reading_time_status,
+                retry_sync=partial(self.retry_sync, manual=True),
+                session_expired=self.session_expired,
+                catalogue_closed=self.apply_cloud_resume,
+                prefer_cache=prefer_cache,
+                reading_ready=partial(self.schedule_next_prefetch, version=version),
+                workspace=self.render_workspace,
+            )
             self.graphic_screen.font_scale, self.graphic_screen.line_height = self.recovery_settings
             self.record_start = False
             self.recovery_point = None
-            self.app.push_screen(self.graphic_screen, partial(self.graphics_closed, screen=self.graphic_screen))
+            self.app.push_screen(
+                self.graphic_screen, partial(self.graphics_closed, screen=self.graphic_screen)
+            )
         except (ContentError, ProviderError, PositionError) as error:
             if version == self.load_version and not self.closing:
-                failure("chapter.load", error, book_id=self.book.book_id, chapter_uid=self.chapter.uid)
+                failure(
+                    "chapter.load", error, book_id=self.book.book_id, chapter_uid=self.chapter.uid
+                )
                 if isinstance(error, WebSessionExpired):
                     self.session_expired()
                 self.hide_loading("章节加载失败")
@@ -377,19 +451,27 @@ class ReaderScreen(Screen[None]):
         if not self.closing:
             self.post_message(SessionExpired(self))
 
-    def graphics_closed(self, reason: ChapterTarget | Chapter | str | None, *, screen: GraphicsScreen | None = None) -> None:
+    def graphics_closed(
+        self, reason: ChapterTarget | Chapter | str | None, *, screen: GraphicsScreen | None = None
+    ) -> None:
         """reason 为选中章节、云端定位失败信息或正常关闭；分别切章、回退或返回书架。"""
         if self.closing or (screen is not None and screen is not self.graphic_screen):
             return
         self.reading_clock.pause("加载")
         if isinstance(reason, ChapterTarget):
             if self.graphic_screen is not None:
-                self.recovery_settings = (self.graphic_screen.font_scale, self.graphic_screen.line_height)
+                self.recovery_settings = (
+                    self.graphic_screen.font_scale,
+                    self.graphic_screen.line_height,
+                )
             self.chapter_selected(reason.chapter, target=reason)
             return
         if isinstance(reason, Chapter):
             if self.graphic_screen is not None:
-                self.recovery_settings = (self.graphic_screen.font_scale, self.graphic_screen.line_height)
+                self.recovery_settings = (
+                    self.graphic_screen.font_scale,
+                    self.graphic_screen.line_height,
+                )
             self.chapter_selected(reason)
             return
         if reason == "force-refresh":
@@ -439,9 +521,13 @@ class ReaderScreen(Screen[None]):
         if self.loading or self.transitioning:
             self.notify("正在读取章节，请稍候。")
             return
-        self.app.push_screen(CatalogueScreen(self.chapters, self.chapter.uid), self.chapter_selected)
+        self.app.push_screen(
+            CatalogueScreen(self.chapters, self.chapter.uid), self.chapter_selected
+        )
 
-    def chapter_selected(self, chapter: Chapter | None, *, target: ChapterTarget | None = None) -> None:
+    def chapter_selected(
+        self, chapter: Chapter | None, *, target: ChapterTarget | None = None
+    ) -> None:
         """chapter 为明确选择；target 携带连续翻章落点，默认章首，结算期间改选时立即切换并行预热目标。"""
         if chapter is not None and self.close_task is None and not self.closing:
             self.cancel_prefetch()
@@ -449,7 +535,12 @@ class ReaderScreen(Screen[None]):
             self.next_target = chosen
             # 在进入结算锁前立即显示切章 loading，消除旧章 1.5-3 秒同步结算造成的空屏。
             self.show_loading("正在切换章节…")
-            info("reader.chapter_change", book_id=self.book.book_id, chapter_uid=chosen.chapter.uid, landing=chosen.landing)
+            info(
+                "reader.chapter_change",
+                book_id=self.book.book_id,
+                chapter_uid=chosen.chapter.uid,
+                landing=chosen.landing,
+            )
             if self.transitioning:
                 self._start_settlement_prefetch(chosen.chapter)
             elif not self.closing:
@@ -521,7 +612,12 @@ class ReaderScreen(Screen[None]):
             self.manual_notice_requested = True
             report(self, "sync", self.sync_notice_version, "正在同步…")
             return
-        if self.sync is not None and not self.closing and not self.transitioning and not self.syncing:
+        if (
+            self.sync is not None
+            and not self.closing
+            and not self.transitioning
+            and not self.syncing
+        ):
             if not manual and monotonic() - self.last_reading_event < 5:
                 return
             self.run_worker(self.synchronize(manual=manual), group="sync")
@@ -538,24 +634,61 @@ class ReaderScreen(Screen[None]):
             report(self, "sync", self.sync_notice_version, "正在同步…")
         started = None
         try:
-            started = self.progress.pending_position(self.book.account_id, self.book.book_id) if self.progress else None
+            started = (
+                self.progress.pending_position(self.book.account_id, self.book.book_id)
+                if self.progress
+                else None
+            )
             if time_interval is None:
                 await self.sync.sync(manual=manual)
             else:
-                await settle_online(self.sync, time_interval,
-                                    lambda: version == self.load_version and not self.closing)
+                await settle_online(
+                    self.sync,
+                    time_interval,
+                    lambda: version == self.load_version and not self.closing,
+                )
             if self.closing or self.transitioning:
                 self.sync.remote = None
                 if self.sync.notice_level != "information":
-                    self.app.post_message(SyncNotice(self.book.account_id, self.book.book_id,
-                                                    self.sync.status, self.sync.notice_level, False))
+                    self.app.post_message(
+                        SyncNotice(
+                            self.book.account_id,
+                            self.book.book_id,
+                            self.sync.status,
+                            self.sync.notice_level,
+                            False,
+                        )
+                    )
                 return
             if manual or self.manual_notice_requested:
-                report(self, "sync", self.sync_notice_version, self.sync.status, finished=True, level=self.sync.notice_level)
+                report(
+                    self,
+                    "sync",
+                    self.sync_notice_version,
+                    self.sync.status,
+                    finished=True,
+                    level=self.sync.notice_level,
+                )
                 if self.sync.notice_level == "information":
-                    self.app.post_message(SyncNotice(self.book.account_id, self.book.book_id, self.sync.status, self.sync.notice_level, False))
+                    self.app.post_message(
+                        SyncNotice(
+                            self.book.account_id,
+                            self.book.book_id,
+                            self.sync.status,
+                            self.sync.notice_level,
+                            False,
+                        )
+                    )
             else:
-                self.app.post_message(SyncNotice(self.book.account_id, self.book.book_id, self.sync.status, self.sync.notice_level, False))
+                self.app.post_message(
+                    SyncNotice(
+                        self.book.account_id,
+                        self.book.book_id,
+                        self.sync.status,
+                        self.sync.notice_level,
+                        False,
+                    )
+                )
             self.manual_notice_requested = False
             if self.sync.authentication_expired:
                 self.account.web_status = "已失效"
@@ -563,9 +696,15 @@ class ReaderScreen(Screen[None]):
                 self.account.key_status = "已失效"
             remote = self.sync.remote
             self.sync.remote = None
-            if (remote is not None and not self.closing and version == self.load_version
-                    and graphic is not None and graphic is self.graphic_screen
-                    and graphic.is_attached and not graphic.closing):
+            if (
+                remote is not None
+                and not self.closing
+                and version == self.load_version
+                and graphic is not None
+                and graphic is self.graphic_screen
+                and graphic.is_attached
+                and not graphic.closing
+            ):
                 # 目录遮挡期间保留恢复目标，不依赖下轮同步会重置的 remote。
                 self.pending_cloud_resume = ResumePlan(remote, None, "采用较新云端阅读位置。")
                 self.apply_cloud_resume()
@@ -575,20 +714,37 @@ class ReaderScreen(Screen[None]):
             self.syncing = False
             self.sync_task = None
             try:
-                pending = self.progress.pending_position(self.book.account_id, self.book.book_id) if self.progress else None
+                pending = (
+                    self.progress.pending_position(self.book.account_id, self.book.book_id)
+                    if self.progress
+                    else None
+                )
             except sqlite3.Error as error:
                 self.time_storage_failed(error)
                 pending = None
-            if pending is not None and pending != started and not self.closing and not self.transitioning:
+            if (
+                pending is not None
+                and pending != started
+                and not self.closing
+                and not self.transitioning
+            ):
                 if self.sync_timer is not None:
                     self.sync_timer.stop()
-                self.sync_timer = self.set_timer(max(0.01, 5 - (monotonic() - self.last_reading_event)), self.retry_sync)
+                self.sync_timer = self.set_timer(
+                    max(0.01, 5 - (monotonic() - self.last_reading_event)), self.retry_sync
+                )
 
     def apply_cloud_resume(self) -> None:
         """仅在原书页重新可见时消费待恢复目标；目录取消会调用此方法。"""
         graphic = self.graphic_screen
-        if (self.pending_cloud_resume is None or self.closing or graphic is None
-                or not graphic.is_attached or graphic.closing or self.app.screen is not graphic):
+        if (
+            self.pending_cloud_resume is None
+            or self.closing
+            or graphic is None
+            or not graphic.is_attached
+            or graphic.closing
+            or self.app.screen is not graphic
+        ):
             return
         self.resume_plan = self.pending_cloud_resume
         self.pending_cloud_resume = None
@@ -613,13 +769,32 @@ class ReaderScreen(Screen[None]):
                     await asyncio.gather(previous, return_exceptions=True)
                 async with self.settlement_lock:
                     if interval_id is not None and not local_only and self.sync is not None:
-                        records = self.progress.time_intervals(self.book.account_id, self.book.book_id) if self.progress else []
-                        interval = next((item for item in records if item.interval_id == interval_id), None)
-                        await self.synchronize(time_interval=interval_id if interval is not None and interval.status == "current" and interval.seconds >= 1 else None)
+                        records = (
+                            self.progress.time_intervals(self.book.account_id, self.book.book_id)
+                            if self.progress
+                            else []
+                        )
+                        interval = next(
+                            (item for item in records if item.interval_id == interval_id), None
+                        )
+                        await self.synchronize(
+                            time_interval=interval_id
+                            if interval is not None
+                            and interval.status == "current"
+                            and interval.seconds >= 1
+                            else None
+                        )
         except TimeoutError:
             warning("sync.settlement.timeout", book_id=self.book.book_id)
-            self.app.post_message(SyncNotice(self.book.account_id, self.book.book_id,
-                "结算超时；未知结果不重发。", "warning", False))
+            self.app.post_message(
+                SyncNotice(
+                    self.book.account_id,
+                    self.book.book_id,
+                    "结算超时；未知结果不重发。",
+                    "warning",
+                    False,
+                )
+            )
         except sqlite3.Error as error:
             self.time_storage_failed(error)
         finally:
@@ -688,7 +863,9 @@ class ReaderScreen(Screen[None]):
     def time_storage_failed(self, error: sqlite3.Error) -> None:
         """记录 error 的安全诊断并明确提示存储失败，不声称时长已经保存。"""
         failure("reading_time.storage", error)
-        self.notify("本地阅读记录保存或读取失败；未保存时长仅暂存本进程，退出前请重试。", severity="error")
+        self.notify(
+            "本地阅读记录保存或读取失败；未保存时长仅暂存本进程，退出前请重试。", severity="error"
+        )
 
     def flush_reading_time(self, *, local_only: bool = False) -> bool:
         """保存当前章节及失败快照；local_only 冻结本地区间，返回是否全部落盘。"""
@@ -700,11 +877,22 @@ class ReaderScreen(Screen[None]):
                 graphic = self.graphic_screen
                 anchor = graphic.reading_anchor if graphic is not None else None
                 if anchor is not None:
-                    self.time_anchor = json.dumps({"revision": anchor.revision, "run_id": anchor.run_id,
-                                                   "text_offset": anchor.text_offset})
-                interval = TimeInterval(self.time_interval, self.book.account_id, self.book.book_id,
-                                        self.document.chapter.uid, total - self.time_baseline, self.time_anchor,
-                                        "local" if local_only or self.document.from_cache else "current")
+                    self.time_anchor = json.dumps(
+                        {
+                            "revision": anchor.revision,
+                            "run_id": anchor.run_id,
+                            "text_offset": anchor.text_offset,
+                        }
+                    )
+                interval = TimeInterval(
+                    self.time_interval,
+                    self.book.account_id,
+                    self.book.book_id,
+                    self.document.chapter.uid,
+                    total - self.time_baseline,
+                    self.time_anchor,
+                    "local" if local_only or self.document.from_cache else "current",
+                )
                 self.progress.time_checkpoint(self.time_session, interval)
             else:
                 self.progress.flush_time_checkpoints()
@@ -719,16 +907,29 @@ class ReaderScreen(Screen[None]):
         self.reading_clock.advance()
         if self.reading_clock.last - self.time_saved_at >= 5:
             self.flush_reading_time()
-        if (self.reading_clock.total - self.time_baseline >= 60 and self.sync is not None
-                and not self.syncing and not self.closing and not self.transitioning):
+        if (
+            self.reading_clock.total - self.time_baseline >= 60
+            and self.sync is not None
+            and not self.syncing
+            and not self.closing
+            and not self.transitioning
+        ):
             self.run_worker(self.settle_current_time(), group="time-sync")
-        if self.graphic_screen is not None and self.graphic_screen.is_attached and not self.graphic_screen.closing:
+        if (
+            self.graphic_screen is not None
+            and self.graphic_screen.is_attached
+            and not self.graphic_screen.closing
+        ):
             self.graphic_screen.update_status()
 
     def reading_time_status(self) -> str:
         """返回本次本书累计、本地保留、待确认秒数及暂停原因。"""
         try:
-            records = self.progress.time_intervals(self.book.account_id, self.book.book_id) if self.progress else []
+            records = (
+                self.progress.time_intervals(self.book.account_id, self.book.book_id)
+                if self.progress
+                else []
+            )
         except sqlite3.Error as error:
             failure("reading_time.status", error)
             return f"有效 {int(self.reading_clock.total)}秒 · 本地记录暂不可读 · {self.reading_clock.reason}"

@@ -1,12 +1,12 @@
 """TUI 接管输入前的有界终端查询及本地环境诊断，不导入图像或原生库。"""
 
-from dataclasses import dataclass, field
 import json
 import os
 import re
 import select
 import subprocess
 import sys
+from dataclasses import dataclass, field
 from time import monotonic
 
 
@@ -33,7 +33,9 @@ def probe_terminal(timeout: float = 1.0) -> TerminalProbe:
         try:
             tty.setcbreak(descriptor, termios.TCSANOW)
             # Kitty 查询不保存/展示图片；其余分别查询设备属性、单元格和默认前背景色。
-            sys.stdout.write("\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c\x1b[16t\x1b]10;?\x1b\\\x1b]11;?\x1b\\")
+            sys.stdout.write(
+                "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c\x1b[16t\x1b]10;?\x1b\\\x1b]11;?\x1b\\"
+            )
             sys.stdout.flush()
             deadline = monotonic() + timeout
             while (remaining := deadline - monotonic()) > 0:
@@ -44,7 +46,13 @@ def probe_terminal(timeout: float = 1.0) -> TerminalProbe:
                     break
                 response += part
                 result = _terminal_reply(response)
-                if result.protocol and result.cell_width and result.cell_height and result.foreground and result.background:
+                if (
+                    result.protocol
+                    and result.cell_width
+                    and result.cell_height
+                    and result.foreground
+                    and result.background
+                ):
                     return result
             return _terminal_reply(response)
         finally:
@@ -63,10 +71,20 @@ def _terminal_reply(response: bytes) -> TerminalProbe:
         protocol = "sixel"
     size = re.search(rb"\x1b\[6;([0-9]+);([0-9]+)t", response)
     colors = {}
-    for match in re.finditer(rb"\x1b\](10|11);rgb:([0-9a-fA-F]{1,4})/([0-9a-fA-F]{1,4})/([0-9a-fA-F]{1,4})(?:\x07|\x1b\\)", response):
-        colors[match[1]] = "#" + "".join(f"{int(value, 16) * 255 // (16 ** len(value) - 1):02x}" for value in match.groups()[1:])
-    return TerminalProbe(protocol, int(size[2]) if size else 0, int(size[1]) if size else 0,
-                         colors.get(b"10", ""), colors.get(b"11", ""))
+    for match in re.finditer(
+        rb"\x1b\](10|11);rgb:([0-9a-fA-F]{1,4})/([0-9a-fA-F]{1,4})/([0-9a-fA-F]{1,4})(?:\x07|\x1b\\)",
+        response,
+    ):
+        colors[match[1]] = "#" + "".join(
+            f"{int(value, 16) * 255 // (16 ** len(value) - 1):02x}" for value in match.groups()[1:]
+        )
+    return TerminalProbe(
+        protocol,
+        int(size[2]) if size else 0,
+        int(size[1]) if size else 0,
+        colors.get(b"10", ""),
+        colors.get(b"11", ""),
+    )
 
 
 @dataclass
@@ -84,7 +102,9 @@ def check_environment() -> StartupReport:
     if sys.platform != "darwin":
         report.issues.append("当前系统不是 macOS；请在 macOS 的原生 Ghostty 中运行。")
     if not sys.stdin.isatty() or not sys.stdout.isatty():
-        report.issues.append("需要交互式终端输入和输出；请直接在 Ghostty 运行，不使用管道或重定向。")
+        report.issues.append(
+            "需要交互式终端输入和输出；请直接在 Ghostty 运行，不使用管道或重定向。"
+        )
     elif os.name == "posix":
         try:
             report.terminal = probe_terminal()
@@ -92,47 +112,69 @@ def check_environment() -> StartupReport:
             report.issues.append("终端查询失败；请在原生 Ghostty 新窗口中重试。")
         terminal = report.terminal
         if not terminal.protocol:
-            report.issues.append("图像协议查询无有效回复或已超时；请使用支持 Kitty Graphics 或 Sixel 的原生 Ghostty，退出终端复用器后重试。")
+            report.issues.append(
+                "图像协议查询无有效回复或已超时；请使用支持 Kitty Graphics 或 Sixel 的原生 Ghostty，退出终端复用器后重试。"
+            )
         if min(terminal.cell_width, terminal.cell_height) <= 0:
-            report.issues.append("无法获取实际单元格像素尺寸（查询缺失或超时）；请更新 Ghostty 并在原生窗口重试。")
+            report.issues.append(
+                "无法获取实际单元格像素尺寸（查询缺失或超时）；请更新 Ghostty 并在原生窗口重试。"
+            )
         if not terminal.foreground or not terminal.background:
-            report.issues.append("无法查询终端前景/背景色（查询缺失或超时）；请使用允许 OSC 10/11 查询的原生 Ghostty。")
+            report.issues.append(
+                "无法查询终端前景/背景色（查询缺失或超时）；请使用允许 OSC 10/11 查询的原生 Ghostty。"
+            )
     if sys.platform == "darwin":
         from weread_tui.rendering.graphics_render import render_environment
 
         try:
-            result = subprocess.run([sys.executable, "-m", "weread_tui.rendering.native_check"], capture_output=True,
-                                    text=True, env=render_environment(), timeout=20)
+            result = subprocess.run(
+                [sys.executable, "-m", "weread_tui.rendering.native_check"],
+                capture_output=True,
+                text=True,
+                env=render_environment(),
+                timeout=20,
+            )
             data = json.loads(result.stdout) if result.stdout else {}
             if result.returncode == 0 and data.get("ok") is True:
                 report.native_ready = True
             else:
                 kind = data.get("kind", "render")
                 if kind == "font":
-                    report.issues.append("排版引擎缺少测试中文字符的字形；请用 macOS 字体册启用或下载宋体 Songti SC 后重试。")
+                    report.issues.append(
+                        "排版引擎缺少测试中文字符的字形；请用 macOS 字体册启用或下载宋体 Songti SC 后重试。"
+                    )
                 else:
-                    report.issues.append("Pango/WeasyPrint/PDFium 图形排版或栅格化失败；请执行 brew install pango 和 uv sync --dev 后重试。")
+                    report.issues.append(
+                        "Pango/WeasyPrint/PDFium 图形排版或栅格化失败；请执行 brew install pango 和 uv sync --dev 后重试。"
+                    )
         except subprocess.TimeoutExpired:
-            report.issues.append("中文图形小页渲染超过 20 秒；请检查本机字体与 Pango 安装，然后重新运行 weread doctor。")
+            report.issues.append(
+                "中文图形小页渲染超过 20 秒；请检查本机字体与 Pango 安装，然后重新运行 weread doctor。"
+            )
         except (OSError, ValueError):
-            report.issues.append("原生渲染检查无法完成；请执行 uv sync --dev 并核对 Pango 安装后重试。")
+            report.issues.append(
+                "原生渲染检查无法完成；请执行 uv sync --dev 并核对 Pango 安装后重试。"
+            )
     return report
 
 
 def initialize_graphics(terminal: TerminalProbe) -> None:
     """使用 terminal 实测结果初始化固定版本图像组件，必须在导入 TUI 前调用。"""
     from textual_image._terminal import CellSize, get_cell_size
+
     # 0.13.2 在导入时检查 __stdout__.isatty 并自动查询。仅初始化期间关闭该路径，
     # 随即恢复句柄并使用已验证协议；不改变实际 stdout/stdin，也不修改终端配置。
     output = sys.__stdout__
     try:
-        setattr(sys, "__stdout__", None)
+        setattr(sys, "__stdout__", None)  # noqa: B010
         from textual_image import renderable
     finally:
-        setattr(sys, "__stdout__", output)
+        setattr(sys, "__stdout__", output)  # noqa: B010
 
-    setattr(get_cell_size, "_result", CellSize(terminal.cell_width, terminal.cell_height))
-    renderable.Image = renderable.TGPImage if terminal.protocol == "kitty" else renderable.SixelImage
+    setattr(get_cell_size, "_result", CellSize(terminal.cell_width, terminal.cell_height))  # noqa: B010
+    renderable.Image = (
+        renderable.TGPImage if terminal.protocol == "kitty" else renderable.SixelImage
+    )
 
     from weread_tui.terminal.terminal import patch_tgp_cleanup, set_terminal_colors
 

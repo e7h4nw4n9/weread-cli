@@ -7,14 +7,11 @@ import httpx
 import pytest
 
 from weread_tui.account.credentials import Credentials
-from weread_tui.weread.provider import ProviderError
-from weread_tui.weread.provider import WereadProvider
-from weread_tui.weread.chapter_protocol import ContentError
-from weread_tui.sync.models import CloudProgress
 from weread_tui.core.positions import ContentAnchor
-from weread_tui.sync.models import ReadingProgress
-from weread_tui.reading.reading_resume import ResumePlan
-from weread_tui.reading.reading_resume import load_resume
+from weread_tui.reading.reading_resume import ResumePlan, load_resume
+from weread_tui.sync.models import CloudProgress, ReadingProgress
+from weread_tui.weread.chapter_protocol import ContentError
+from weread_tui.weread.provider import ProviderError, WereadProvider
 
 
 async def test_offline_book_catalogue_and_chapter_use_account_cache(tmp_path: Path) -> None:
@@ -24,8 +21,16 @@ async def test_offline_book_catalogue_and_chapter_use_account_cache(tmp_path: Pa
     def online(request: httpx.Request) -> httpx.Response:
         """request 仅获得自造书架、目录、正文与空样式。"""
         if request.url.path.startswith("/web/reader/"):
-            state = {"reader": {"psvts": "state", "bookInfo": {"bookId": "1"}, "currentChapter": {"chapterUid": 2}}}
-            return httpx.Response(200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>")
+            state = {
+                "reader": {
+                    "psvts": "state",
+                    "bookInfo": {"bookId": "1"},
+                    "currentChapter": {"chapterUid": 2},
+                }
+            }
+            return httpx.Response(
+                200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
+            )
         if request.url.path.startswith("/web/book/chapter/"):
             endpoint = request.url.path.rsplit("/", 1)[1]
             if endpoint == "e_2":
@@ -59,12 +64,21 @@ async def test_offline_book_catalogue_and_chapter_use_account_cache(tmp_path: Pa
     _, point, _ = await load_resume(disconnected, book, [chapter], plan)
     assert point.source == "local"
     assert "缓存正文" in point.notice
-    other = WereadProvider(Credentials(vid="other", skey="session", api_key="wrk-other"),
-                           httpx.MockTransport(offline), root, cache_reads=True)
+    other = WereadProvider(
+        Credentials(vid="other", skey="session", api_key="wrk-other"),
+        httpx.MockTransport(offline),
+        root,
+        cache_reads=True,
+    )
     with pytest.raises(ProviderError):
         await other.get_bookshelf()
     for status in (401, 403):
-        denied = WereadProvider(credentials, httpx.MockTransport(lambda request: httpx.Response(status)), root, cache_reads=True)
+        denied = WereadProvider(
+            credentials,
+            httpx.MockTransport(lambda request, code=status: httpx.Response(code)),
+            root,
+            cache_reads=True,
+        )
         with pytest.raises(ContentError):
             await denied.get_chapter(book, chapter)
         with pytest.raises(ProviderError):

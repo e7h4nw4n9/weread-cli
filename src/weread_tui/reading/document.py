@@ -50,7 +50,12 @@ class DocumentParser(HTMLParser):
             if is_footnote_marker(attributes):
                 return
             self.flush_text()
-            reference = attributes.get("src") or attributes.get("href") or attributes.get("xlink:href") or ""
+            reference = (
+                attributes.get("src")
+                or attributes.get("href")
+                or attributes.get("xlink:href")
+                or ""
+            )
             self.blocks.append(ImageReference(reference, attributes.get("alt") or "插图"))
 
     def handle_endtag(self, tag: str) -> None:

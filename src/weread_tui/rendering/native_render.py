@@ -12,10 +12,9 @@ from weasyprint.urls import URLFetcher, URLFetcherResponse  # type: ignore[impor
 
 from weread_tui.core.diagnostics import debug
 from weread_tui.reading.document import is_footnote_marker
-from weread_tui.rendering.book_style import normalize_inline_style
-from weread_tui.rendering.book_style import normalize_stylesheet
+from weread_tui.rendering.book_style import normalize_inline_style, normalize_stylesheet
 from weread_tui.rendering.layout_positions import page_annotations, page_spans
-from weread_tui.rendering.render_worker import PNG_COMPRESS_LEVEL, rasterize_pdf_pages
+from weread_tui.rendering.render_worker import rasterize_pdf_pages
 
 BASE_URL = "https://weread.invalid/"
 
@@ -166,11 +165,17 @@ def _normalize_document_styles(element: Any) -> None:
         _normalize_document_styles(child)
 
 
-def _select_target_pages(page_count: int, spans: list[dict[str, Any]], job: dict[str, Any]) -> list[int]:
+def _select_target_pages(
+    page_count: int, spans: list[dict[str, Any]], job: dict[str, Any]
+) -> list[int]:
     """根据 job 的显式初始页、目标阅读锚点或首尾落点提示计算首帧需要栅格化的页码列表。"""
     initial = job.get("initial_pages")
     if isinstance(initial, list):
-        selected = list(dict.fromkeys(int(item) for item in initial if type(item) is int and 0 <= item < page_count))
+        selected = list(
+            dict.fromkeys(
+                int(item) for item in initial if type(item) is int and 0 <= item < page_count
+            )
+        )
         if selected:
             return selected
 
@@ -184,7 +189,11 @@ def _select_target_pages(page_count: int, spans: list[dict[str, Any]], job: dict
         return fallback
 
     matched = next(
-        (span for span in spans if span["run_id"] == run_id and int(span["start"]) <= text_offset < int(span["end"])),
+        (
+            span
+            for span in spans
+            if span["run_id"] == run_id and int(span["start"]) <= text_offset < int(span["end"])
+        ),
         None,
     )
     if matched is None:
@@ -205,7 +214,9 @@ def _select_target_pages(page_count: int, spans: list[dict[str, Any]], job: dict
     height = int(job["height"])
     if type(cell_height) is int and cell_height > 0 and height >= cell_height:
         page_rows = height // cell_height
-        row = max(0, min(page * page_rows + int(line_top // cell_height), (page_count - 1) * page_rows))
+        row = max(
+            0, min(page * page_rows + int(line_top // cell_height), (page_count - 1) * page_rows)
+        )
         first = min(row // page_rows, page_count - 1)
         last = min((row + page_rows - 1) // page_rows, page_count - 1)
         return list(range(first, last + 1))
@@ -281,7 +292,10 @@ def paginate(job: dict[str, Any], *, write_full_pdf: bool = False) -> dict[str, 
     _normalize_document_styles(html.etree_element)
     book_stylesheet = normalize_stylesheet(job["stylesheet"])
     document = html.render(
-        stylesheets=[CSS(string=book_stylesheet, base_url=BASE_URL, url_fetcher=fetcher), CSS(string=css)],
+        stylesheets=[
+            CSS(string=book_stylesheet, base_url=BASE_URL, url_fetcher=fetcher),
+            CSS(string=css),
+        ],
         presentational_hints=True,
     )
     directory = Path(job["directory"])
@@ -309,7 +323,9 @@ def paginate(job: dict[str, Any], *, write_full_pdf: bool = False) -> dict[str, 
         temporary.replace(path)
         rasterize_pdf_pages(path, directory, target_pages, sliced=False)
     else:
-        sliced_pdf: bytes = document.copy([document.pages[index] for index in target_pages]).write_pdf()
+        sliced_pdf: bytes = document.copy(
+            [document.pages[index] for index in target_pages]
+        ).write_pdf()
         rasterize_pdf_pages(sliced_pdf, directory, target_pages, sliced=True)
     return {
         "page_count": page_count,

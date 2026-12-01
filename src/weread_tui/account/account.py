@@ -1,23 +1,13 @@
 """账号恢复、凭据检查和登录后的保存。"""
 
-from weread_tui.weread.constants import GATEWAY
-from weread_tui.weread.constants import SKILL_VERSION
-
-
 import asyncio
-from urllib.parse import quote
 
 import httpx
 
-from weread_tui.weread.constants import SKILLS_PAGE
-from weread_tui.weread.constants import WEB_ORIGIN
-from weread_tui.account.credentials import Credentials
-from weread_tui.account.credentials import CredentialStore
-
-
-
-from weread_tui.weread.client import create_web_client
+from weread_tui.account.credentials import Credentials, CredentialStore
 from weread_tui.core.diagnostics import info, warning
+from weread_tui.weread.client import create_web_client
+from weread_tui.weread.constants import GATEWAY, SKILL_VERSION
 
 
 def _http_status(error: BaseException) -> int | None:
@@ -40,7 +30,9 @@ def credential_status(response: httpx.Response) -> str:
 class AccountService:
     """分别维护网页会话与官方密钥，不将二者视为同一登录状态。"""
 
-    def __init__(self, store: CredentialStore, transport: httpx.AsyncBaseTransport | None = None) -> None:
+    def __init__(
+        self, store: CredentialStore, transport: httpx.AsyncBaseTransport | None = None
+    ) -> None:
         """store 保存凭据，transport 可替换 HTTP 系统边界用于测试。"""
         self.store = store
         self.transport = transport
@@ -48,7 +40,9 @@ class AccountService:
         self.web_status = "未提供"
         self.key_status = "未提供"
 
-    def web_client(self, credentials: Credentials | None = None, *, user_agent: str | None = None) -> httpx.AsyncClient:
+    def web_client(
+        self, credentials: Credentials | None = None, *, user_agent: str | None = None
+    ) -> httpx.AsyncClient:
         """credentials 为空时匿名扫码；user_agent 指定本次扫码的浏览器身份。"""
         return create_web_client(credentials, self.transport, user_agent=user_agent)
 
@@ -62,10 +56,12 @@ class AccountService:
     def bind_session(self) -> None:
         """会话 Cookie 更新后仅持久化仍属于当前账号的状态。"""
         credentials = self.credentials
+
         async def save() -> None:
             """旧账号响应不得覆盖新的登录凭据。"""
             if self.credentials is credentials and credentials.session.active:
                 await asyncio.to_thread(self.store.save, credentials)
+
         credentials.session.save = save
 
     async def validate(self, credentials: Credentials) -> tuple[str, str]:
@@ -75,24 +71,35 @@ class AccountService:
             web_status = "待验证"
             try:
                 async with self.web_client(credentials) as client:
-                    response = await client.get("/api/userInfo", params={"userVid": credentials.vid})
+                    response = await client.get(
+                        "/api/userInfo", params={"userVid": credentials.vid}
+                    )
                     web_status = credential_status(response)
             except (httpx.HTTPError, ValueError) as error:
-                warning("account.validate", target="web", exception=type(error).__name__,
-                        status_code=_http_status(error))
+                warning(
+                    "account.validate",
+                    target="web",
+                    exception=type(error).__name__,
+                    status_code=_http_status(error),
+                )
         key_status = "未提供"
         if credentials.api_key:
             key_status = "待验证"
             try:
                 async with httpx.AsyncClient(transport=self.transport, timeout=15) as client:
                     response = await client.post(
-                        GATEWAY, headers={"Authorization": f"Bearer {credentials.api_key}"},
+                        GATEWAY,
+                        headers={"Authorization": f"Bearer {credentials.api_key}"},
                         json={"api_name": "/_list", "skill_version": SKILL_VERSION},
                     )
                     key_status = credential_status(response)
             except (httpx.HTTPError, ValueError) as error:
-                warning("account.validate", target="api_key", exception=type(error).__name__,
-                        status_code=_http_status(error))
+                warning(
+                    "account.validate",
+                    target="api_key",
+                    exception=type(error).__name__,
+                    status_code=_http_status(error),
+                )
         return web_status, key_status
 
     async def accept_login(self, credentials: Credentials) -> None:
@@ -105,8 +112,11 @@ class AccountService:
                 response.raise_for_status()
                 credentials.api_key = str(response.json().get("apikey") or credentials.api_key)
         except (httpx.HTTPError, ValueError) as error:
-            warning("account.apikey_fetch", exception=type(error).__name__,
-                    status_code=_http_status(error))
+            warning(
+                "account.apikey_fetch",
+                exception=type(error).__name__,
+                status_code=_http_status(error),
+            )
         web_status, key_status = await self.validate(credentials)
         self.credentials.session.active = False
         self.credentials.session.save = None

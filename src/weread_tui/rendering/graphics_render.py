@@ -1,26 +1,31 @@
 """受控长驻子进程排版会话，界面只持有图片路径。"""
 
 import asyncio
-from collections.abc import Mapping, Sequence
 import json
 import os
 import sys
+from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, Literal
 
 from weread_tui.core.annotations import Annotation
 from weread_tui.core.diagnostics import LOG_LEVEL_ENV, current_level_name, failure, phase
-from weread_tui.core.positions import ContentAnchor
-from weread_tui.core.positions import PageMap
-from weread_tui.core.positions import PageSpan
-from weread_tui.core.positions import PositionError
-from weread_tui.core.positions import PreparedDocument
+from weread_tui.core.positions import (
+    ContentAnchor,
+    PageMap,
+    PageSpan,
+    PositionError,
+    PreparedDocument,
+)
 
 if TYPE_CHECKING:
-    from weread_tui.rendering.session_render_cache import CachedRenderEntry
-    from weread_tui.rendering.session_render_cache import RenderFingerprint
-    from weread_tui.rendering.session_render_cache import SessionRenderWorkspace
+    from weread_tui.rendering.session_render_cache import (
+        CachedRenderEntry,
+        RenderFingerprint,
+        SessionRenderWorkspace,
+    )
 
 GRACEFUL_CLOSE_TIMEOUT_SECONDS = 1.0
 _ACTIVE_RENDER_DIRS: set[Path] = set()
@@ -46,9 +51,13 @@ def render_environment() -> dict[str, str]:
     environment = os.environ.copy()
     environment[LOG_LEVEL_ENV] = current_level_name()
     if sys.platform == "darwin":
-        libraries = [path for path in ("/opt/homebrew/lib", "/usr/local/lib") if Path(path).is_dir()]
+        libraries = [
+            path for path in ("/opt/homebrew/lib", "/usr/local/lib") if Path(path).is_dir()
+        ]
         existing = environment.get("DYLD_FALLBACK_LIBRARY_PATH", "")
-        environment["DYLD_FALLBACK_LIBRARY_PATH"] = os.pathsep.join(filter(None, [existing, *libraries]))
+        environment["DYLD_FALLBACK_LIBRARY_PATH"] = os.pathsep.join(
+            filter(None, [existing, *libraries])
+        )
     return environment
 
 
@@ -116,21 +125,19 @@ class RenderWorkerProcess:
         """终止并回收 process；force 为假时优先关闭 stdin 等待正常退出，避免中断仍留僵尸进程。"""
         if process.returncode is None:
             if not force and process.stdin is not None:
-                try:
+                with suppress(Exception):
                     process.stdin.close()
-                except Exception:
-                    pass
                 wait_task = asyncio.create_task(process.wait())
                 try:
-                    await asyncio.wait_for(asyncio.shield(wait_task), timeout=GRACEFUL_CLOSE_TIMEOUT_SECONDS)
+                    await asyncio.wait_for(
+                        asyncio.shield(wait_task), timeout=GRACEFUL_CLOSE_TIMEOUT_SECONDS
+                    )
                     return
                 except (TimeoutError, asyncio.CancelledError):
                     pass
             if process.returncode is None:
-                try:
+                with suppress(ProcessLookupError):
                     process.kill()
-                except ProcessLookupError:
-                    pass
         wait_task = asyncio.create_task(process.wait())
         while True:
             try:
@@ -149,11 +156,18 @@ class RenderWorkerProcess:
 
     async def _spawn_process(self) -> asyncio.subprocess.Process:
         """拉起新的长驻渲染子进程，在句柄交付期间保护取消避免孤儿子进程泄漏。"""
-        creation = asyncio.create_task(asyncio.create_subprocess_exec(
-            sys.executable, "-m", "weread_tui.rendering.render_worker", "--persistent",
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-            env=render_environment(),
-        ))
+        creation = asyncio.create_task(
+            asyncio.create_subprocess_exec(
+                sys.executable,
+                "-m",
+                "weread_tui.rendering.render_worker",
+                "--persistent",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                env=render_environment(),
+            )
+        )
         self._creation = creation
         try:
             try:
@@ -227,15 +241,17 @@ class RenderWorkerProcess:
                 if not raw_line.endswith(b"\n"):
                     # 读到 EOF 而无换行，说明子进程已结束或即将结束，先取准退出码并回收句柄。
                     if process.returncode is None:
-                        try:
+                        with suppress(TimeoutError):
                             await asyncio.wait_for(process.wait(), timeout=0.5)
-                        except TimeoutError:
-                            pass
                     returncode = process.returncode
                     await self._discard_process(force=True)
                     if returncode:
                         error = RenderError("图形渲染进程异常退出，请重新打开章节。")
-                        failure("render.signal" if returncode < 0 else "render.exit", error, returncode=returncode)
+                        failure(
+                            "render.signal" if returncode < 0 else "render.exit",
+                            error,
+                            returncode=returncode,
+                        )
                         raise error
                 if not output:
                     await self._discard_process(force=True)
@@ -256,7 +272,11 @@ class RenderWorkerProcess:
                 await self._discard_process(force=True)
                 if returncode:
                     error = RenderError("图形渲染进程异常退出，请重新打开章节。")
-                    failure("render.signal" if returncode < 0 else "render.exit", error, returncode=returncode)
+                    failure(
+                        "render.signal" if returncode < 0 else "render.exit",
+                        error,
+                        returncode=returncode,
+                    )
                     raise error from communication_error
                 failure("render.communication", communication_error)
                 raise RenderError("图形渲染通信失败，请重新打开章节。") from communication_error
@@ -327,7 +347,9 @@ def build_paginate_job(
     }
     if prepared is not None:
         job["runs"] = {run_id: run.text for run_id, run in prepared.runs.items()}
-    if target_anchor is not None and (prepared is None or target_anchor.revision == prepared.revision):
+    if target_anchor is not None and (
+        prepared is None or target_anchor.revision == prepared.revision
+    ):
         job["target_anchor"] = {
             "run_id": target_anchor.run_id,
             "text_offset": target_anchor.text_offset,
@@ -363,7 +385,11 @@ class RenderSession:
     ) -> None:
         """cache_root 保存临时分页文件；worker/workspace 可传入共享长驻子进程与会话渲染工作区。"""
         self._workspace = workspace
-        temp_root = workspace.directory if (workspace is not None and not workspace.closed and workspace.directory.is_dir()) else cache_root
+        temp_root = (
+            workspace.directory
+            if (workspace is not None and not workspace.closed and workspace.directory.is_dir())
+            else cache_root
+        )
         temp_root.mkdir(parents=True, exist_ok=True)
         self._temporary = TemporaryDirectory(prefix="pages-", dir=temp_root)
         self.directory = Path(self._temporary.name)
@@ -372,8 +398,8 @@ class RenderSession:
         self.page_map: PageMap | None = None
         self.doc_token: str | None = None
         self.cache_hit = False
-        self._fingerprint: "RenderFingerprint | None" = None
-        self._cache_entry: "CachedRenderEntry | None" = None
+        self._fingerprint: RenderFingerprint | None = None
+        self._cache_entry: CachedRenderEntry | None = None
         self._cache_generation: int | None = None
         self._last_paginate_job: dict[str, Any] | None = None
         if worker is not None:
@@ -428,12 +454,12 @@ class RenderSession:
         self._workspace.materialize_pdf(entry, self.directory)
         candidates: list[int] = []
         if initial_pages is not None:
-            candidates.extend(int(index) for index in initial_pages if 0 <= int(index) < entry.page_count)
+            candidates.extend(
+                int(index) for index in initial_pages if 0 <= int(index) < entry.page_count
+            )
         elif target_anchor is not None and entry.page_map is not None:
-            try:
+            with suppress(PositionError):
                 candidates.append(entry.page_map.locate(target_anchor))
-            except PositionError:
-                pass
         else:
             candidates.append(entry.page_count - 1 if landing == "end" else 0)
         for index in dict.fromkeys(candidates):
@@ -462,7 +488,7 @@ class RenderSession:
         if self.page_count:
             self._clear_artifacts()
         prepared = source if isinstance(source, PreparedDocument) else None
-        fingerprint: "RenderFingerprint | None" = None
+        fingerprint: RenderFingerprint | None = None
         generation: int | None = None
         if self._workspace is not None and prepared is not None:
             from weread_tui.rendering.session_render_cache import build_render_fingerprint
@@ -598,11 +624,7 @@ class RenderSession:
                 raise
             await self._recover_missing_pdf(target_page=index)
             self._sync_pdf_to_workspace()
-        if (
-            path.is_file()
-            and self._workspace is not None
-            and self._fingerprint is not None
-        ):
+        if path.is_file() and self._workspace is not None and self._fingerprint is not None:
             self._workspace.publish_page(
                 self._fingerprint,
                 index,

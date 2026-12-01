@@ -7,37 +7,48 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 from textual import events
 from textual._xterm_parser import XTermParser
+from textual.app import App
 
 from weread_tui.account.account import AccountService
-from textual.app import App
-from weread_tui.account.credentials import Credentials
-from weread_tui.account.credentials import CredentialStore
-from weread_tui.ui.graphics_screen import GraphicsScreen
-from weread_tui.core.models import Book
-from weread_tui.core.models import Chapter
-from weread_tui.core.models import ChapterDocument
-from weread_tui.weread.provider import WereadProvider
+from weread_tui.account.credentials import Credentials, CredentialStore
+from weread_tui.core.models import Book, Chapter, ChapterDocument
 from weread_tui.terminal.terminal import TerminalCapabilities
-import pytest
+from weread_tui.ui.graphics_screen import GraphicsScreen
+from weread_tui.weread.provider import WereadProvider
 
 
 async def test_graphics_pages_can_turn_and_close(tmp_path: Path) -> None:
     """tmp_path 隔离缓存；使用真实 WeasyPrint/PDFium 子进程，不伪造书页。"""
+
     def respond(request: httpx.Request) -> httpx.Response:
         """原书无额外 CSS，request 只需获得当前章节状态。"""
         if request.method == "GET":
-            state = {"reader": {"psvts": "state", "bookInfo": {"bookId": "1"},
-                                "currentChapter": {"chapterUid": 2}}}
-            return httpx.Response(200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>")
+            state = {
+                "reader": {
+                    "psvts": "state",
+                    "bookInfo": {"bookId": "1"},
+                    "currentChapter": {"chapterUid": 2},
+                }
+            }
+            return httpx.Response(
+                200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
+            )
         assert json.loads(request.content)["st"] == 1
         return httpx.Response(200, json={})
 
     account = AccountService(CredentialStore(), transport=httpx.MockTransport(respond))
-    provider = WereadProvider(Credentials(vid="reader", skey="session"), account.transport, tmp_path)
-    document = ChapterDocument(Book("reader", "1", "书"), Chapter("2", "章"),
-        '<p>第一页 First</p><p style="break-before:page">第二页 Second</p>', "epub")
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="session"), account.transport, tmp_path
+    )
+    document = ChapterDocument(
+        Book("reader", "1", "书"),
+        Chapter("2", "章"),
+        '<p>第一页 First</p><p style="break-before:page">第二页 Second</p>',
+        "epub",
+    )
     app = App[None]()
     async with app.run_test(size=(100, 40)) as pilot:
         screen = GraphicsScreen(provider, document, TerminalCapabilities(8, 16, True))
@@ -57,7 +68,9 @@ async def test_graphics_pages_can_turn_and_close(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("delayed_handle", [False, True])
 async def test_graphics_view_closes_during_native_render(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delayed_handle: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    delayed_handle: bool,
 ) -> None:
     """tmp_path 隔离会话；monkeypatch 模拟长进程，delayed_handle 延迟系统句柄交付。"""
     spawn = asyncio.create_subprocess_exec
@@ -67,7 +80,9 @@ async def test_graphics_view_closes_during_native_render(
 
     async def slow_process(*command: str, **options: Any) -> asyncio.subprocess.Process:
         """command 来自被测服务；options 保留真实进程管道和回收机制。"""
-        process = await spawn(sys.executable, "-c", "import sys,time; sys.stdin.read(); time.sleep(60)", **options)
+        process = await spawn(
+            sys.executable, "-c", "import sys,time; sys.stdin.read(); time.sleep(60)", **options
+        )
         children.append(process)
         started.set()
         if delayed_handle:
@@ -77,14 +92,23 @@ async def test_graphics_view_closes_during_native_render(
     def respond(request: httpx.Request) -> httpx.Response:
         """原书无额外 CSS，request 返回最小章节状态。"""
         if request.method == "GET":
-            state = {"reader": {"psvts": "state", "bookInfo": {"bookId": "1"},
-                                "currentChapter": {"chapterUid": 2}}}
-            return httpx.Response(200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>")
+            state = {
+                "reader": {
+                    "psvts": "state",
+                    "bookInfo": {"bookId": "1"},
+                    "currentChapter": {"chapterUid": 2},
+                }
+            }
+            return httpx.Response(
+                200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
+            )
         return httpx.Response(200, json={})
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", slow_process)
     account = AccountService(CredentialStore(), transport=httpx.MockTransport(respond))
-    provider = WereadProvider(Credentials(vid="reader", skey="session"), account.transport, tmp_path)
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="session"), account.transport, tmp_path
+    )
     document = ChapterDocument(Book("reader", "1", "书"), Chapter("2", "章"), "<p>中文</p>", "epub")
     app = App[None]()
     async with app.run_test(size=(100, 40)) as pilot:
@@ -94,6 +118,7 @@ async def test_graphics_view_closes_during_native_render(
         try:
             app.simulate_key("escape")
             if delayed_handle:
+
                 async def wait_for_close() -> None:
                     """等界面进入关闭流程后再交付进程句柄。"""
                     while not screen.closing:
@@ -107,13 +132,18 @@ async def test_graphics_view_closes_during_native_render(
         assert not screen.session.directory.exists()
 
 
-async def test_font_and_spacing_keep_current_character(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_font_and_spacing_keep_current_character(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """tmp_path 隔离资源；monkeypatch 在成功重排后模拟外部渲染失败。"""
     transport = httpx.MockTransport(lambda request: httpx.Response(200, json={}))
-    account = AccountService(CredentialStore(), transport=transport)
     provider = WereadProvider(Credentials(vid="reader", skey="session"), transport, tmp_path)
-    document = ChapterDocument(Book("reader", "1", "书"), Chapter("2", "长段"),
-                               "重复句 English 中文 😀 e\u0301。" * 300, "txt")
+    document = ChapterDocument(
+        Book("reader", "1", "书"),
+        Chapter("2", "长段"),
+        "重复句 English 中文 😀 e\u0301。" * 300,
+        "txt",
+    )
     app = App[None]()
     async with app.run_test(size=(80, 30)) as pilot:
         screen = GraphicsScreen(provider, document, TerminalCapabilities(8, 16, True))
@@ -140,8 +170,12 @@ async def test_font_and_spacing_keep_current_character(tmp_path: Path, monkeypat
         old_directory = screen.session.directory
         # 输入真实终端字符及 CSI 序列，避免测试只覆盖理想化的按键名。
         parser = XTermParser(False)
-        keys = [event.key for sequence in ("+", "\x1b[43;2u", "-", "=")
-                for event in parser.feed(sequence) if isinstance(event, events.Key)]
+        keys = [
+            event.key
+            for sequence in ("+", "\x1b[43;2u", "-", "=")
+            for event in parser.feed(sequence)
+            if isinstance(event, events.Key)
+        ]
         await pilot.press(*keys)
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=15)
         assert screen.font_scale == 1.2
@@ -173,8 +207,12 @@ async def test_font_and_spacing_keep_current_character(tmp_path: Path, monkeypat
 
         async def failed_render(*command: str, **options: Any) -> asyncio.subprocess.Process:
             """command 是外部渲染调用；options 保留进程管道与回收行为。"""
-            return await spawn(sys.executable, "-c",
-                               'import sys; sys.stdin.readline(); print(\'{"error":"测试排版失败"}\', flush=True)', **options)
+            return await spawn(
+                sys.executable,
+                "-c",
+                'import sys; sys.stdin.readline(); print(\'{"error":"测试排版失败"}\', flush=True)',
+                **options,
+            )
 
         monkeypatch.setattr(asyncio, "create_subprocess_exec", failed_render)
         await pilot.press("plus")

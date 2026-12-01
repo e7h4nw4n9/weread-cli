@@ -1,13 +1,14 @@
 """真实阅读界面与受控书籍锁验证结算时序，不访问真实云端。"""
 
 import asyncio
-from dataclasses import asdict
 import json
+from dataclasses import asdict
 from pathlib import Path
 from time import monotonic, time
 
 import httpx
 import pytest
+from test_reader_lifecycle import reader_for, reading_app, wait_for_page
 from textual.app import App
 
 from weread_tui.account.account import AccountService
@@ -18,12 +19,12 @@ from weread_tui.storage.progress import ProgressStore
 from weread_tui.ui.reader import ReaderScreen
 from weread_tui.weread.provider import WereadProvider
 
-from test_reader_lifecycle import reading_app, reader_for, wait_for_page
-
 
 @pytest.mark.parametrize("exit_reason", ["chapter", "leave", "quit", "local"])
 async def test_transition_cancels_old_sync_before_freezing_generation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exit_reason: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exit_reason: str,
 ) -> None:
     """exit_reason 覆盖切章、离书、退出及本地收口；旧锁释放后才能切换正文。"""
     async with reading_app(tmp_path, monkeypatch, cloud={}) as (app, pilot, store):
@@ -49,10 +50,12 @@ async def test_transition_cancels_old_sync_before_freezing_generation(
         await asyncio.wait_for(entered.wait(), 1)
         reader.reading_clock.total += 2
         interval_id = reader.time_interval
+
         # 新结算仍使用真实书籍锁，但不额外发出网络写入。
         async def settled(*, manual: bool = False) -> None:
             """manual 对齐接口；确认旧任务已收口才进入新同步。"""
             assert cancelled.is_set()
+
         monkeypatch.setattr(reader.sync, "sync", settled)
         reader.document = None if exit_reason == "quit" else reader.document
         if exit_reason == "chapter":
@@ -71,13 +74,16 @@ async def test_transition_cancels_old_sync_before_freezing_generation(
             await reader.close_reader(local_only=True)
             await reader.close_reader(local_only=True)
             records = store.time_intervals("reader", "1")
-            assert next(item for item in records if item.interval_id == interval_id).status == "local"
+            assert (
+                next(item for item in records if item.interval_id == interval_id).status == "local"
+            )
         assert cancelled.is_set() and old.done()
         await asyncio.gather(old, return_exceptions=True)
 
 
 async def test_lock_wait_uses_three_second_total_budget_and_retains_time(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """真实书籍锁不释放时，三秒后结束且原时长转为本地保留。"""
     async with reading_app(tmp_path, monkeypatch, cloud={}) as (app, pilot, store):
@@ -94,15 +100,27 @@ async def test_lock_wait_uses_three_second_total_budget_and_retains_time(
             reader.sync.lock.release()
         assert 2.8 <= monotonic() - started < 3.8
         assert reader.sync_task is None and not reader.syncing
-        assert next(item for item in store.time_intervals("reader", "1")
-                    if item.interval_id == interval_id).status == "local"
+        assert (
+            next(
+                item
+                for item in store.time_intervals("reader", "1")
+                if item.interval_id == interval_id
+            ).status
+            == "local"
+        )
         await reader.close_reader()
         assert reader.closing
 
 
-@pytest.mark.parametrize("phase,status", [("prepare", "local"), ("post", "unknown"), ("readback", "accepted"), ("reject", "local")])
+@pytest.mark.parametrize(
+    "phase,status",
+    [("prepare", "local"), ("post", "unknown"), ("readback", "accepted"), ("reject", "local")],
+)
 async def test_http_phases_share_deadline_without_replaying_time(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str, status: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+    status: str,
 ) -> None:
     """phase 阻塞真实 HTTP 阶段；status 验证取消后账本独立于位置读回。"""
     book = Book("reader", "1", "书")
@@ -127,9 +145,19 @@ async def test_http_phases_share_deadline_without_replaying_time(
                 await asyncio.Future[None]()
             return httpx.Response(200, json={"token": "page-token"})
         if request.method == "GET":
-            return httpx.Response(200, text="window.__INITIAL_STATE__=" + json.dumps({"reader": {
-                "psvts": "state", "bookInfo": {"bookId": "1", "version": 3},
-                "currentChapter": {"chapterUid": 2, "chapterIdx": 1}}}))
+            return httpx.Response(
+                200,
+                text="window.__INITIAL_STATE__="
+                + json.dumps(
+                    {
+                        "reader": {
+                            "psvts": "state",
+                            "bookInfo": {"bookId": "1", "version": 3},
+                            "currentChapter": {"chapterUid": 2, "chapterIdx": 1},
+                        }
+                    }
+                ),
+            )
         assert path == "/web/book/read"
         assert json.loads(request.content)["rt"] == 60
         writes += 1
@@ -143,7 +171,13 @@ async def test_http_phases_share_deadline_without_replaying_time(
     transport = httpx.MockTransport(respond)
     provider = WereadProvider(Credentials(vid="reader", skey="test", api_key="key"), transport)
     store = ProgressStore(tmp_path / "progress.sqlite3")
-    reader = ReaderScreen(provider, AccountService(CredentialStore(), transport), book, document.chapter, progress=store)
+    reader = ReaderScreen(
+        provider,
+        AccountService(CredentialStore(), transport),
+        book,
+        document.chapter,
+        progress=store,
+    )
     monkeypatch.setattr(ReaderScreen, "on_mount", lambda self: None)
     reader.document = document
     anchor = prepare_document(document.source, "txt").anchor_from_source(2)
@@ -153,12 +187,16 @@ async def test_http_phases_share_deadline_without_replaying_time(
     reader.reading_clock.total = 60
     interval_id = reader.time_interval
     from textual.message import Message
+
     from weread_tui.ui.sync_notice import SyncNotice
+
     notices: list[SyncNotice] = []
+
     def capture(message: Message) -> None:
         """记录正式消息边界，结算失败不能在切换期间静默丢弃。"""
         if isinstance(message, SyncNotice):
             notices.append(message)
+
     app: App[None] = App()
     async with app.run_test(message_hook=capture) as pilot:
         await app.push_screen(reader)
@@ -172,8 +210,14 @@ async def test_http_phases_share_deadline_without_replaying_time(
         else:
             assert 2.8 <= elapsed < 3.8
         assert reader.sync_task is None and not reader.syncing
-        assert next(item for item in store.time_intervals("reader", "1")
-                    if item.interval_id == interval_id).status == status
+        assert (
+            next(
+                item
+                for item in store.time_intervals("reader", "1")
+                if item.interval_id == interval_id
+            ).status
+            == status
+        )
         count = writes
         await reader.close_reader()
         await pilot.pause()

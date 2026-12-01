@@ -9,9 +9,8 @@ app = typer.Typer(invoke_without_command=True, help="微信读书终端阅读器
 
 def check_startup(*, verbose: bool = False) -> TerminalProbe:
     """启动与 doctor 共用诊断；必要能力缺失时集中显示修复办法并退出。"""
-    from weread_tui.terminal.startup import check_environment
-
     from weread_tui.core.diagnostics import failure, phase
+    from weread_tui.terminal.startup import check_environment
 
     with phase("startup.environment"):
         report = check_environment()
@@ -23,8 +22,10 @@ def check_startup(*, verbose: bool = False) -> TerminalProbe:
         raise typer.Exit(1)
     terminal = report.terminal
     if verbose:
-        typer.echo(f"环境检查通过：{terminal.protocol}，单元格 {terminal.cell_width}×{terminal.cell_height}px，"
-               f"前景 {terminal.foreground}，背景 {terminal.background}；中文排版与栅格化正常。")
+        typer.echo(
+            f"环境检查通过：{terminal.protocol}，单元格 {terminal.cell_width}×{terminal.cell_height}px，"
+            f"前景 {terminal.foreground}，背景 {terminal.background}；中文排版与栅格化正常。"
+        )
     return terminal
 
 
@@ -60,7 +61,9 @@ def _subcommand_logging(context: typer.Context, log_level: str | None) -> None:
 def launch(
     context: typer.Context,
     debug: bool = typer.Option(False, "--debug", help="显示首页诊断信息"),
-    log_level: str | None = typer.Option(None, "--log-level", help="设置日志等级（error/warning/info/debug）"),
+    log_level: str | None = typer.Option(
+        None, "--log-level", help="设置日志等级（error/warning/info/debug）"
+    ),
 ) -> None:
     """context 无子命令时先检测再启动，debug 开启首页诊断，log_level 显式控制日志等级。"""
     _validate_log_level(log_level)
@@ -93,8 +96,9 @@ def _run_reader(debug: bool) -> None:
     with phase("startup.graphics"):
         initialize_graphics(terminal)
     from pathlib import Path
-    from weread_tui.ui.app import WereadApp
+
     from weread_tui.storage.progress import ProgressStore
+    from weread_tui.ui.app import WereadApp
 
     progress = ProgressStore(Path.home() / ".local/share/weread-tui/progress.sqlite3")
     application = WereadApp(progress=progress, debug_mode=debug)
@@ -104,7 +108,9 @@ def _run_reader(debug: bool) -> None:
 @app.command()
 def doctor(
     context: typer.Context,
-    log_level: str | None = typer.Option(None, "--log-level", help="设置日志等级（error/warning/info/debug）"),
+    log_level: str | None = typer.Option(
+        None, "--log-level", help="设置日志等级（error/warning/info/debug）"
+    ),
 ) -> None:
     """检查终端、中文字体与原生图形依赖，不打开阅读器；context 继承父级选项，log_level 覆盖日志等级。"""
     from weread_tui.core.diagnostics import info
@@ -117,12 +123,15 @@ def doctor(
 @app.command()
 def logout(
     context: typer.Context,
-    log_level: str | None = typer.Option(None, "--log-level", help="设置日志等级（error/warning/info/debug）"),
+    log_level: str | None = typer.Option(
+        None, "--log-level", help="设置日志等级（error/warning/info/debug）"
+    ),
 ) -> None:
     """清除本应用全部本地登录凭据，保留阅读记录和缓存；context 继承父级选项，log_level 覆盖日志等级。"""
+    from keyring.errors import KeyringError
+
     from weread_tui.account.credentials import CredentialStore
     from weread_tui.core.diagnostics import failure, info
-    from keyring.errors import KeyringError
 
     _subcommand_logging(context, log_level)
     try:

@@ -3,12 +3,11 @@
 import asyncio
 
 import httpx
+from textual.widgets import Input, Static
 
 from weread_tui.account.account import AccountService
+from weread_tui.account.credentials import Credentials, CredentialStore
 from weread_tui.ui.app import WereadApp
-from weread_tui.account.credentials import Credentials
-from weread_tui.account.credentials import CredentialStore
-from textual.widgets import Input, Static
 
 
 async def test_cancel_stops_pending_login_request() -> None:
@@ -41,6 +40,7 @@ async def test_cancel_stops_pending_login_request() -> None:
 
 async def test_user_can_supply_api_key_without_exposing_it() -> None:
     """已有网页会话缺少 Key 时自动引导隐藏输入，成功后显示书架而非重复扫码。"""
+
     def respond(request: httpx.Request) -> httpx.Response:
         """验证 request 使用了新密钥，然后返回可用状态。"""
         if request.url.path == "/api/userInfo":
@@ -67,6 +67,7 @@ async def test_user_can_supply_api_key_without_exposing_it() -> None:
 
 async def test_successful_scan_updates_homepage_and_preserves_web_session() -> None:
     """扫码成功后即使没有官方密钥，网页会话仍可用。"""
+
     def respond(request: httpx.Request) -> httpx.Response:
         """为 request 返回独立编造的协议样本，不使用真实凭据。"""
         path = request.url.path
@@ -95,6 +96,7 @@ async def test_successful_scan_updates_homepage_and_preserves_web_session() -> N
         assert "secret" not in status
         assert "需要补充官方 API Key" in str(app.query_one("#account-status", Static).content)
         from weread_tui.ui.login import ApiKeyScreen
+
         assert isinstance(app.screen, ApiKeyScreen)
         await pilot.press("escape")
         assert app.query_one("#set-api-key").display
@@ -125,7 +127,10 @@ async def test_expired_qr_can_be_replaced_in_place() -> None:
         await pilot.pause()
         await asyncio.wait_for(expired.wait(), timeout=2)
         await pilot.pause()
-        assert any("过期" in str(widget.content) for widget in app.screen.query("MessageHost Static").results(Static))
+        assert any(
+            "过期" in str(widget.content)
+            for widget in app.screen.query("MessageHost Static").results(Static)
+        )
         await pilot.click(app.screen.query_one("#retry", Button))
         await pilot.pause()
         assert attempts == 2

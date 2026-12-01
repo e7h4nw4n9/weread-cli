@@ -8,23 +8,31 @@ import pytest
 from textual.app import App
 
 from weread_tui.account.account import AccountService
-from weread_tui.account.credentials import CredentialStore, Credentials
+from weread_tui.account.credentials import Credentials, CredentialStore
 from weread_tui.core import diagnostics
 from weread_tui.core.models import Book, Chapter
 from weread_tui.ui.reader import ReaderScreen
 from weread_tui.weread.provider import WereadProvider
 
 
-async def test_chapter_http_failure_is_logged_without_private_content(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_chapter_http_failure_is_logged_without_private_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """tmp_path 隔离日志与缓存；HTTP 故障通过实际章节读取入口触发。"""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     assert diagnostics.configure()
-    transport = httpx.MockTransport(lambda request: httpx.Response(503, text="private-response-marker"))
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(503, text="private-response-marker")
+    )
     account = AccountService(CredentialStore(), transport=transport)
-    provider = WereadProvider(Credentials(vid="reader", skey="private-session-marker"), transport, tmp_path)
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="private-session-marker"), transport, tmp_path
+    )
     app = App[None]()
     async with app.run_test() as pilot:
-        await app.push_screen(ReaderScreen(provider, account, Book("reader", "1", "书"), Chapter("2", "章")))
+        await app.push_screen(
+            ReaderScreen(provider, account, Book("reader", "1", "书"), Chapter("2", "章"))
+        )
         await pilot.pause()
         await asyncio.wait_for(app.workers.wait_for_complete(), 10)
         text = (tmp_path / ".local/state/weread-tui/weread.log").read_text()

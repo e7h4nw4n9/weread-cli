@@ -3,25 +3,30 @@
 import json
 from pathlib import Path
 
-import pytest
 import httpx
+import pytest
 from textual.widgets import Label
 
 from weread_tui.account.account import AccountService
+from weread_tui.account.credentials import Credentials, CredentialStore
 from weread_tui.ui.app import WereadApp
-from weread_tui.account.credentials import Credentials
-from weread_tui.account.credentials import CredentialStore
 from weread_tui.ui.library import LibraryScreen
 
 
 async def test_saved_account_opens_bookshelf_without_welcome_or_button() -> None:
     """有效凭据恢复后直接显示本人书架，不需要点击中间按钮。"""
+
     def respond(request: httpx.Request) -> httpx.Response:
         """request 经过真实认证与书架入口，数据只使用合成样本。"""
         if request.url.path == "/api/userInfo":
             return httpx.Response(200, json={"name": "测试读者"})
         api = json.loads(request.content)["api_name"]
-        return httpx.Response(200, json={"books": [{"bookId": "1", "title": "首页测试书"}]} if api == "/shelf/sync" else {})
+        return httpx.Response(
+            200,
+            json={"books": [{"bookId": "1", "title": "首页测试书"}]}
+            if api == "/shelf/sync"
+            else {},
+        )
 
     store = CredentialStore()
     store.save(Credentials(vid="reader", skey="test-session", api_key="wrk-test"))
@@ -29,19 +34,21 @@ async def test_saved_account_opens_bookshelf_without_welcome_or_button() -> None
     async with app.run_test(size=(100, 40)) as pilot:
         await pilot.pause()
         assert isinstance(app.screen, LibraryScreen)
-        assert [str(label.content) for label in app.screen.query("#books Label").results(Label)] == ["首页测试书"]
+        assert [
+            str(label.content) for label in app.screen.query("#books Label").results(Label)
+        ] == ["首页测试书"]
         assert not app.query("#welcome") and not app.query("#bookshelf")
         assert not app.screen.query("#chapters")
         await pilot.press("q")
         assert not app.is_running
 
 
-async def test_pinned_books_use_latest_real_reading_time_and_account_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_pinned_books_use_latest_real_reading_time_and_account_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """tmp_path 隔离真实进度；置顶优先，更新时间不参与，缺失/同时间保留源顺序。"""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    from weread_tui.core.models import Book
-    from weread_tui.core.models import Chapter
-    from weread_tui.core.models import ChapterDocument
+    from weread_tui.core.models import Book, Chapter, ChapterDocument
     from weread_tui.core.positions import ContentAnchor
     from weread_tui.storage.progress import ProgressStore
 
@@ -53,6 +60,7 @@ async def test_pinned_books_use_latest_real_reading_time_and_account_isolation(t
         {"bookId": "pin-new", "title": "新置顶", "isTop": 1, "readUpdateTime": 200},
         {"bookId": "tie", "title": "同时间", "readUpdateTime": 300},
     ]
+
     def respond(request: httpx.Request) -> httpx.Response:
         """真实 HTTP 入口提供有置顶及时间的合成书架。"""
         if request.url.path == "/api/userInfo":
@@ -62,7 +70,9 @@ async def test_pinned_books_use_latest_real_reading_time_and_account_isolation(t
 
     progress = ProgressStore(tmp_path / "progress.sqlite3")
     for account, book_id, timestamp in [("reader", "local", 400), ("other", "missing", 1000)]:
-        document = ChapterDocument(Book(account, book_id, "测试书"), Chapter("1", "正文"), "正文", "txt")
+        document = ChapterDocument(
+            Book(account, book_id, "测试书"), Chapter("1", "正文"), "正文", "txt"
+        )
         progress.save(document, ContentAnchor("r1", 0, document.revision), updated_at=timestamp)
     credentials = CredentialStore()
     credentials.save(Credentials(vid="reader", skey="test-session", api_key="wrk-test"))
@@ -70,31 +80,45 @@ async def test_pinned_books_use_latest_real_reading_time_and_account_isolation(t
     async with app.run_test(size=(100, 40)) as pilot:
         await pilot.pause()
         labels = [str(label.content) for label in app.screen.query("#books Label").results(Label)]
-        assert labels == ["新置顶", "旧置顶", "本地最近",
-                          "云端最近", "同时间", "缺时间"]
+        assert labels == ["新置顶", "旧置顶", "本地最近", "云端最近", "同时间", "缺时间"]
 
 
 @pytest.mark.parametrize("account_id", ["reader", "other"])
 async def test_offline_restore_keeps_only_own_cached_shelf(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, account_id: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    account_id: str,
 ) -> None:
     """account_id 区分缓存所有者；离线不强制扫码，也不显示其他账号缓存。"""
     from textual.widgets import Static
+
     from weread_tui.storage.progress import ProgressStore
     from weread_tui.weread.provider import WereadProvider
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     first = Credentials(vid="reader", skey="session", api_key="wrk-first")
-    online = WereadProvider(first, httpx.MockTransport(lambda request: httpx.Response(
-        200, json={"books": [{"bookId": "1", "title": "本账号缓存书"}]})), cache_reads=True)
+    online = WereadProvider(
+        first,
+        httpx.MockTransport(
+            lambda request: httpx.Response(
+                200, json={"books": [{"bookId": "1", "title": "本账号缓存书"}]}
+            )
+        ),
+        cache_reads=True,
+    )
     await online.get_bookshelf()
+
     def disconnected(request: httpx.Request) -> httpx.Response:
         """所有实际 HTTP 请求均连接失败，不能伪造明确鉴权拒绝。"""
         raise httpx.ConnectError("offline", request=request)
 
     store = CredentialStore()
     store.save(Credentials(vid=account_id, skey="session", api_key="wrk-offline"))
-    app = WereadApp(AccountService(store, httpx.MockTransport(disconnected)), ProgressStore(tmp_path / "progress.sqlite3"), debug_mode=True)
+    app = WereadApp(
+        AccountService(store, httpx.MockTransport(disconnected)),
+        ProgressStore(tmp_path / "progress.sqlite3"),
+        debug_mode=True,
+    )
     async with app.run_test(size=(100, 40)) as pilot:
         await pilot.pause()
         assert isinstance(app.screen, LibraryScreen)
@@ -108,27 +132,44 @@ async def test_offline_restore_keeps_only_own_cached_shelf(
 @pytest.mark.parametrize("removed_chapter", [False, True])
 @pytest.mark.parametrize("progress_unavailable", [False, True])
 async def test_return_from_reading_updates_sort_and_keeps_selected_book(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, removed_chapter: bool, progress_unavailable: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    removed_chapter: bool,
+    progress_unavailable: bool,
 ) -> None:
     """removed_chapter/进度网络故障仅影响续读；临时存储验证首章回退、旧记录保留及排序。"""
     import asyncio
+
     from textual.widgets import ListView
-    from weread_tui.storage.progress import ProgressStore
-    from weread_tui.ui.graphics_screen import GraphicsScreen
-    from weread_tui.terminal import terminal
     from textual_image.renderable.tgp import Image as TGPRenderable
+
+    from weread_tui.storage.progress import ProgressStore
+    from weread_tui.terminal import terminal
+    from weread_tui.ui.graphics_screen import GraphicsScreen
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(terminal, "Image", TGPRenderable)
     fixture = json.loads((Path(__file__).parents[1] / "fixtures/chapter.json").read_text())
+
     def respond(request: httpx.Request) -> httpx.Response:
         """完整外部 HTTP 返回实际解码所需原文，进度只从真实阅读动作保存。"""
         path = request.url.path
         if path == "/api/userInfo":
             return httpx.Response(200, json={})
         if path.startswith("/web/reader/"):
-            return httpx.Response(200, text='window.__INITIAL_STATE__=' + json.dumps({"reader": {
-                "psvts": "state", "bookInfo": {"bookId": "2"}, "currentChapter": {"chapterUid": 2}}}))
+            return httpx.Response(
+                200,
+                text="window.__INITIAL_STATE__="
+                + json.dumps(
+                    {
+                        "reader": {
+                            "psvts": "state",
+                            "bookInfo": {"bookId": "2"},
+                            "currentChapter": {"chapterUid": 2},
+                        }
+                    }
+                ),
+            )
         if path.startswith("/web/book/chapter/"):
             endpoint = path.rsplit("/", 1)[1]
             if endpoint == "e_2":
@@ -137,8 +178,12 @@ async def test_return_from_reading_updates_sort_and_keeps_selected_book(
         api = json.loads(request.content)["api_name"]
         data: dict[str, object] = {}
         if api == "/shelf/sync":
-            data = {"books": [{"bookId": "1", "title": "原先最近", "readUpdateTime": 300},
-                              {"bookId": "2", "title": "刚读的书", "readUpdateTime": 100}]}
+            data = {
+                "books": [
+                    {"bookId": "1", "title": "原先最近", "readUpdateTime": 300},
+                    {"bookId": "2", "title": "刚读的书", "readUpdateTime": 100},
+                ]
+            }
         elif api == "/book/chapterinfo":
             data = {"chapters": [{"chapterUid": 2, "title": "正文"}]}
         elif api == "/book/getprogress":
@@ -151,12 +196,15 @@ async def test_return_from_reading_updates_sort_and_keeps_selected_book(
     credentials.save(Credentials(vid="reader", skey="session", api_key="wrk-test"))
     progress = ProgressStore(tmp_path / "progress.sqlite3")
     if removed_chapter:
-        from weread_tui.core.models import Book
-        from weread_tui.core.models import Chapter
-        from weread_tui.core.models import ChapterDocument
+        from weread_tui.core.models import Book, Chapter, ChapterDocument
         from weread_tui.core.positions import ContentAnchor
-        old_document = ChapterDocument(Book("reader", "2", "刚读的书"), Chapter("removed", "旧章"), "旧正文", "txt")
-        previous = progress.save(old_document, ContentAnchor("r1", 0, old_document.revision), updated_at=10)
+
+        old_document = ChapterDocument(
+            Book("reader", "2", "刚读的书"), Chapter("removed", "旧章"), "旧正文", "txt"
+        )
+        previous = progress.save(
+            old_document, ContentAnchor("r1", 0, old_document.revision), updated_at=10
+        )
     app = WereadApp(AccountService(credentials, httpx.MockTransport(respond)), progress)
     async with app.run_test(size=(100, 40)) as pilot:
         await pilot.pause()
@@ -174,12 +222,14 @@ async def test_return_from_reading_updates_sort_and_keeps_selected_book(
         assert labels == ["刚读的书", "原先最近"]
         assert shelf.index == 0
         from textual.widgets import Static
+
         assert "正在读取" not in str(app.screen.query_one("#library-status", Static).content)
 
 
 async def test_new_scan_with_key_goes_directly_to_bookshelf() -> None:
     """新账号扫码授权并获取 Key 后直达书架，不显示中间按钮或遗留旧账号。"""
     requests: list[str] = []
+
     def respond(request: httpx.Request) -> httpx.Response:
         """匿名扫码与授权后 API 使用独立合成凭据。"""
         path = request.url.path
@@ -187,7 +237,9 @@ async def test_new_scan_with_key_goes_directly_to_bookshelf() -> None:
         if path.endswith("getLoginUid"):
             return httpx.Response(200, json={"uid": "attempt"})
         if path.endswith("getLoginInfo"):
-            return httpx.Response(200, json={"webLoginVid": "new-reader", "accessToken": "synthetic-session"})
+            return httpx.Response(
+                200, json={"webLoginVid": "new-reader", "accessToken": "synthetic-session"}
+            )
         if path.endswith("apikeyGet"):
             return httpx.Response(200, json={"apikey": "wrk-new"})
         if request.method == "POST" and json.loads(request.content)["api_name"] == "/shelf/sync":
@@ -208,6 +260,7 @@ async def test_new_scan_with_key_goes_directly_to_bookshelf() -> None:
 async def test_expired_key_prompts_once_without_restarting_scan() -> None:
     """网页会话有效但 Key 明确拒绝时，引导补 Key；再次拒绝只保留手动重试。"""
     from textual.widgets import Input, Static
+
     from weread_tui.ui.login import ApiKeyScreen
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -234,14 +287,25 @@ async def test_expired_key_prompts_once_without_restarting_scan() -> None:
 
 async def test_bookshelf_hides_audio_and_articles() -> None:
     """仅电子书可见，有声书和文章收藏不参与列表导航。"""
+
     def respond(request: httpx.Request) -> httpx.Response:
         """request 的字段由固定版本官方 shelf 文档定义。"""
         if request.url.path == "/api/userInfo":
             return httpx.Response(200, json={})
         if json.loads(request.content)["api_name"] == "/shelf/sync":
-            return httpx.Response(200, json={"books": [{"bookId": "1", "title": "电子书", "readUpdateTime": 300}],
-                "albums": [{"albumInfo": {"albumId": "audio", "name": "有声书", "updateTime": 1},
-                            "albumInfoExtra": {"isTop": 1, "lectureReadUpdateTime": 100}}], "mp": {"present": 1}})
+            return httpx.Response(
+                200,
+                json={
+                    "books": [{"bookId": "1", "title": "电子书", "readUpdateTime": 300}],
+                    "albums": [
+                        {
+                            "albumInfo": {"albumId": "audio", "name": "有声书", "updateTime": 1},
+                            "albumInfoExtra": {"isTop": 1, "lectureReadUpdateTime": 100},
+                        }
+                    ],
+                    "mp": {"present": 1},
+                },
+            )
         return httpx.Response(200, json={})
 
     credentials = CredentialStore()
@@ -256,10 +320,12 @@ async def test_bookshelf_hides_audio_and_articles() -> None:
 async def test_account_actions_are_disabled_until_scan_is_saved() -> None:
     """慢速授权验证期间不能再次扫码，避免两套账号保存互相覆盖。"""
     import asyncio
+
     from textual.widgets import Button
 
     waiting, release = asyncio.Event(), asyncio.Event()
     attempts = 0
+
     async def respond(request: httpx.Request) -> httpx.Response:
         """外部 Key 获取暂挂，窗口返回根页后仍必须保持互斥。"""
         nonlocal attempts
@@ -290,6 +356,7 @@ async def test_account_actions_are_disabled_until_scan_is_saved() -> None:
 async def test_shelf_authentication_failure_can_be_repaired_without_restart() -> None:
     """启动检查通过但书架拒绝 Key 时直接补充，使用新 Key 恢复首页。"""
     from textual.widgets import Input
+
     from weread_tui.ui.login import ApiKeyScreen
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -320,12 +387,18 @@ async def test_shelf_authentication_failure_can_be_repaired_without_restart() ->
 async def test_book_with_empty_catalogue_stays_on_shelf_with_reason() -> None:
     """无可读章节时留在书籍列表解释原因，不尝试索引空目录或进入空阅读页。"""
     from textual.widgets import Static
+
     def respond(request: httpx.Request) -> httpx.Response:
         """外部书架包含一个空目录条目，其余认证通过。"""
         if request.url.path == "/api/userInfo":
             return httpx.Response(200, json={})
         api = json.loads(request.content)["api_name"]
-        return httpx.Response(200, json={"books": [{"bookId": "empty", "title": "空目录书"}]} if api == "/shelf/sync" else {})
+        return httpx.Response(
+            200,
+            json={"books": [{"bookId": "empty", "title": "空目录书"}]}
+            if api == "/shelf/sync"
+            else {},
+        )
 
     credentials = CredentialStore()
     credentials.save(Credentials(vid="reader", skey="session", api_key="wrk-test"))
@@ -335,4 +408,7 @@ async def test_book_with_empty_catalogue_stays_on_shelf_with_reason() -> None:
         await pilot.press("enter")
         await pilot.pause()
         assert isinstance(app.screen, LibraryScreen)
-        assert any("暂无可读章节" in str(widget.content) for widget in app.screen.query("MessageHost Static").results(Static))
+        assert any(
+            "暂无可读章节" in str(widget.content)
+            for widget in app.screen.query("MessageHost Static").results(Static)
+        )

@@ -16,8 +16,14 @@ from weread_tui.weread.web_reader import WebSessionExpired
 async def settle_online(sync: PositionSync, interval_id: str, current: Callable[[], bool]) -> None:
     """借用 sync 的书籍锁；interval_id 必须为本次在线区间，current 核实阅读代次。"""
     store, book = sync.store, sync.book
-    interval = next((item for item in store.time_intervals(book.account_id, book.book_id)
-                     if item.interval_id == interval_id and item.status == "current"), None)
+    interval = next(
+        (
+            item
+            for item in store.time_intervals(book.account_id, book.book_id)
+            if item.interval_id == interval_id and item.status == "current"
+        ),
+        None,
+    )
     if interval is None:
         return
     try:
@@ -46,13 +52,22 @@ async def settle_online(sync: PositionSync, interval_id: str, current: Callable[
         sync.notice_level = "warning"
         sync.status = "时长上传失败：本地记录保留"
     except (httpx.HTTPStatusError, ContentError, PositionError, ValueError) as error:
-        failure("sync.reading_time", error, book_id=book.book_id,
-                status_code=error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None)
+        failure(
+            "sync.reading_time",
+            error,
+            book_id=book.book_id,
+            status_code=error.response.status_code
+            if isinstance(error, httpx.HTTPStatusError)
+            else None,
+        )
         sync.notice_level = "warning"
         sync.status = "时长上传失败：本地记录保留"
     finally:
-        saved = next(item for item in store.time_intervals(book.account_id, book.book_id)
-                     if item.interval_id == interval_id)
+        saved = next(
+            item
+            for item in store.time_intervals(book.account_id, book.book_id)
+            if item.interval_id == interval_id
+        )
         final_status = saved.status
         if saved.status == "intent":
             store.set_time_status(interval_id, "unknown")
@@ -61,7 +76,12 @@ async def settle_online(sync: PositionSync, interval_id: str, current: Callable[
             store.set_time_status(interval_id, "local")
             final_status = "local"
         if final_status == "accepted":
-            info("sync.reading_time.completed", book_id=book.book_id, status=final_status, seconds=int(saved.seconds))
+            info(
+                "sync.reading_time.completed",
+                book_id=book.book_id,
+                status=final_status,
+                seconds=int(saved.seconds),
+            )
             if str(sync.notice_level) != "information":
                 sync.status = "时长报告已接收；阅读位置暂未核实，请稍后重试位置同步"
         if final_status == "unknown":

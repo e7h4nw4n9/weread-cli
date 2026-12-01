@@ -1,10 +1,11 @@
 """居中自适应书籍注释弹窗，支持长注释 Vim 滚动及纯文本安全展示。"""
 
 from collections.abc import Callable
+from typing import ClassVar
 
 from textual import events
 from textual.app import ComposeResult
-from textual.binding import Binding
+from textual.binding import Binding, BindingType
 from textual.containers import CenterMiddle, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Static
@@ -16,7 +17,7 @@ from weread_tui.ui.task_messages import MessageHost
 class AnnotationModal(ModalScreen[None]):
     """以居中模态框展示单条弹窗注释，关闭后无缝返回图形阅读页。"""
 
-    BINDINGS = [
+    BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "close_modal", "关闭注释", priority=True),
         Binding("q,enter", "close_modal", "关闭注释"),
     ]

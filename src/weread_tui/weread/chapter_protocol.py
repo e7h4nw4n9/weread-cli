@@ -14,11 +14,14 @@ def encode_id(value: str) -> str:
     """把原始 value 转为网页标识，不改变目录中的原始身份。"""
     digest = md5(value.encode()).hexdigest()
     numeric = value.isascii() and value.isdecimal()
-    groups = ([f"{int(value[index:index + 9]):x}" for index in range(0, len(value), 9)]
-              if numeric else ["".join(f"{byte:x}" for byte in value.encode())])
+    groups = (
+        [f"{int(value[index : index + 9]):x}" for index in range(0, len(value), 9)]
+        if numeric
+        else ["".join(f"{byte:x}" for byte in value.encode())]
+    )
     prefix = digest[:3] + ("3" if numeric else "4") + "2" + digest[-2:]
     encoded = prefix + "g".join(f"{len(group):02x}{group}" for group in groups)
-    encoded += digest[:max(0, 20 - len(encoded))]
+    encoded += digest[: max(0, 20 - len(encoded))]
     return encoded + md5(encoded.encode()).hexdigest()[:3]
 
 
@@ -54,19 +57,28 @@ def decode_content(payload: str) -> str:
         positions = [0, 2]
     elif length >= 11:
         tail_size = min(4, (length + 9) // 10)
-        digits = "".join(str(int(f"{ord(character):b}", 4)) for character in reversed(characters[-tail_size:]))
+        digits = "".join(
+            str(int(f"{ord(character):b}", 4)) for character in reversed(characters[-tail_size:])
+        )
         modulus = length - tail_size - 2
         width = len(str(modulus))
         for start in range(0, len(digits) - width, width):
-            positions.extend([int(digits[start:start + width]) % modulus,
-                              int(digits[start + 1:start + width + 1]) % modulus])
+            positions.extend(
+                [
+                    int(digits[start : start + width]) % modulus,
+                    int(digits[start + 1 : start + width + 1]) % modulus,
+                ]
+            )
             if len(positions) == 10:
                 break
     # 成对交换必须逆序还原，相邻的两字节也按逆序交换。
     for index in range(len(positions) - 2, -1, -2):
-        left, right = positions[index:index + 2]
+        left, right = positions[index : index + 2]
         for offset in (1, 0):
-            characters[left + offset], characters[right + offset] = characters[right + offset], characters[left + offset]
+            characters[left + offset], characters[right + offset] = (
+                characters[right + offset],
+                characters[left + offset],
+            )
     encoded = "".join("".join(characters).split()).replace("-", "+").replace("_", "/")
     try:
         return base64.b64decode(encoded + "=" * (-len(encoded) % 4), validate=True).decode("utf-8")

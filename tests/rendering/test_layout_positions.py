@@ -5,13 +5,15 @@ from pathlib import Path
 import pypdfium2 as pdfium  # type: ignore[import-untyped]
 import pytest
 
-from weread_tui.rendering.graphics_render import RenderSession
 from weread_tui.reading.source_positions import prepare_document
+from weread_tui.rendering.graphics_render import RenderSession
 
 
 @pytest.mark.parametrize("font_size", [16, 20, 28])
 @pytest.mark.parametrize("line_height", [1.2, 1.6, 2.0])
-async def test_long_paragraph_anchor_matches_actual_pdf_page(tmp_path: Path, font_size: int, line_height: float) -> None:
+async def test_long_paragraph_anchor_matches_actual_pdf_page(
+    tmp_path: Path, font_size: int, line_height: float
+) -> None:
     """tmp_path 隔离会话；font_size/line_height 变化后锚点仍位于包含它的真实 PDF 页。"""
     before = "重复句中文 English 与组合 e\u0301、emoji 😀👩‍💻。" * 35
     after = "这是同段后面的重复句，重复句。" * 35
@@ -20,8 +22,15 @@ async def test_long_paragraph_anchor_matches_actual_pdf_page(tmp_path: Path, fon
     anchor = prepared.anchor_from_source(source.index("锚"))
     session = RenderSession(tmp_path)
     try:
-        count = await session.paginate(prepared, stylesheet="", images={}, width=320, height=400,
-                                       font_size=font_size, line_height=line_height)
+        count = await session.paginate(
+            prepared,
+            stylesheet="",
+            images={},
+            width=320,
+            height=400,
+            font_size=font_size,
+            line_height=line_height,
+        )
         assert count >= 3
         assert session.page_map is not None
         mapped_page = session.page_map.locate(anchor)
@@ -58,7 +67,9 @@ async def test_preserved_txt_spaces_remain_addressable(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("alternative", ["A", "缺失图片替代文字" * 20])
-async def test_missing_image_alternative_preserves_object_anchor(tmp_path: Path, alternative: str) -> None:
+async def test_missing_image_alternative_preserves_object_anchor(
+    tmp_path: Path, alternative: str
+) -> None:
     """alternative 换行也只映射图片对象，后续正文保持可定位。"""
     prepared = prepare_document(f'<img src="missing.png" alt="{alternative}"><p>正文</p>')
     session = RenderSession(tmp_path)
@@ -75,7 +86,9 @@ async def test_missing_image_alternative_preserves_object_anchor(tmp_path: Path,
 
 @pytest.mark.parametrize("style", ["visibility:hidden", "opacity:0", "display:none"])
 @pytest.mark.parametrize("loaded", [False, True])
-async def test_hidden_image_does_not_match_alt_as_body(tmp_path: Path, style: str, loaded: bool) -> None:
+async def test_hidden_image_does_not_match_alt_as_body(
+    tmp_path: Path, style: str, loaded: bool
+) -> None:
     """style/loaded 覆盖隐藏成功图片、缺图及长 alt，后续正文保持源位置。"""
     from PIL import Image
 
@@ -98,7 +111,9 @@ async def test_hidden_image_does_not_match_alt_as_body(tmp_path: Path, style: st
         await session.close()
 
 
-async def test_missing_image_has_short_placeholder_and_stable_following_anchor(tmp_path: Path) -> None:
+async def test_missing_image_has_short_placeholder_and_stable_following_anchor(
+    tmp_path: Path,
+) -> None:
     """tmp_path 隔离真实分页；长 alt 不撑页，重排后正文源坐标保持不变。"""
     source = f'<img src="missing.png" alt="{"很长的替代文字" * 2000}"><p>后续正文</p>'
     prepared = prepare_document(source)
@@ -106,9 +121,14 @@ async def test_missing_image_has_short_placeholder_and_stable_following_anchor(t
     session = RenderSession(tmp_path)
     try:
         for width in (320, 400):
-            assert await session.paginate(prepared, stylesheet="", images={}, width=width, height=400) == 1
+            assert (
+                await session.paginate(prepared, stylesheet="", images={}, width=width, height=400)
+                == 1
+            )
             assert session.page_map is not None
-            placeholders = [span for span in session.page_map.spans if span.image_kind == "placeholder"]
+            placeholders = [
+                span for span in session.page_map.spans if span.image_kind == "placeholder"
+            ]
             assert placeholders
             assert all(not span.cells and span.nonblank_characters == 0 for span in placeholders)
             assert not session.page_map.readable_images(0, 0, 400)
@@ -136,7 +156,9 @@ async def test_loaded_image_is_readable_only_in_its_actual_viewport(tmp_path: Pa
     prepared = prepare_document('<img src="image.png" alt="替代文字"><img src="missing.png">')
     session = RenderSession(tmp_path)
     try:
-        await session.paginate(prepared, stylesheet="", images={"image.png": path}, width=320, height=400)
+        await session.paginate(
+            prepared, stylesheet="", images={"image.png": path}, width=320, height=400
+        )
         assert session.page_map is not None
         images = session.page_map.readable_images(0, 0, 400)
         assert len(images) == 1
@@ -181,12 +203,16 @@ async def test_nonempty_source_producing_zero_spans_fails_explicitly(tmp_path: P
     session = RenderSession(tmp_path)
     try:
         with pytest.raises(RenderError, match="图形排版失败"):
-            await session.paginate(prepared, stylesheet="body { display: none; }", images={}, width=320, height=400)
+            await session.paginate(
+                prepared, stylesheet="body { display: none; }", images={}, width=320, height=400
+            )
     finally:
         await session.close()
 
 
-async def test_qqreader_footnote_renders_compact_marker_and_preserves_anchors(tmp_path: Path) -> None:
+async def test_qqreader_footnote_renders_compact_marker_and_preserves_anchors(
+    tmp_path: Path,
+) -> None:
     """qqreader-footnote 排为紧凑 [注] 角标而非“图片未加载”，且不改变前后正文锚点与有效图片统计。"""
     source = '<p>前句正文<img alt="这是一段很长的脚注内容" class="qqreader-footnote" src="../Images/note.png"/>后句正文</p>'
     prepared = prepare_document(source)

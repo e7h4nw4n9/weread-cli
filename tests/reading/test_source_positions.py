@@ -37,9 +37,8 @@ def test_normalization_removes_soft_hyphen_and_unifies_line_endings() -> None:
 def test_revision_changes_and_missing_characters_fail_explicitly() -> None:
     """跨正文版本或丢失的字符没有可猜测的替代页码。"""
     import pytest
-    from weread_tui.core.positions import PageMap
-    from weread_tui.core.positions import PageSpan
-    from weread_tui.core.positions import PositionError
+
+    from weread_tui.core.positions import PageMap, PageSpan, PositionError
 
     prepared = prepare_document("<p>甲乙</p>")
     anchor = prepared.anchor_from_source(4)
@@ -53,9 +52,9 @@ def test_revision_changes_and_missing_characters_fail_explicitly() -> None:
 
 def test_table_whitespace_keeps_original_structure() -> None:
     """结构标签之间的空白不产生非法行内包装元素。"""
-    prepared = prepare_document('<table>\n<tr><td>内容</td></tr>\n</table>')
-    assert '<table>\n<tr>' in prepared.html
-    assert '</tr>\n</table>' in prepared.html
+    prepared = prepare_document("<table>\n<tr><td>内容</td></tr>\n</table>")
+    assert "<table>\n<tr>" in prepared.html
+    assert "</tr>\n</table>" in prepared.html
     assert [run.text for run in prepared.runs.values()] == ["内容"]
 
 
@@ -80,7 +79,9 @@ def test_xhtml_self_closing_non_void_tags_expand_without_shifting_offsets() -> N
     assert prepared.source_offset(anchor) == source.index("乙")
 
 
-def test_prepare_document_reuses_immutable_mapping_by_revision_and_format_with_bounded_cache() -> None:
+def test_prepare_document_reuses_immutable_mapping_by_revision_and_format_with_bounded_cache() -> (
+    None
+):
     """相同正文版本与格式复用不可变映射，变更版本或格式隔离，超出容量按有界策略淘汰。"""
     source = "<p>版本复用测试甲乙丙</p>"
     first = prepare_document(source, "epub")
@@ -115,15 +116,22 @@ def test_prepare_document_reuses_immutable_mapping_by_revision_and_format_with_b
     assert rebuilt_oldest == oldest
 
 
-@pytest.mark.parametrize("format_name,source", [
-    ("txt", "长章正文😀甲乙丙丁戊己" * 200),
-    ("epub", "<p>长章正文😀甲乙丙丁</p><p>第二段戊己庚辛</p>"),
-])
+@pytest.mark.parametrize(
+    "format_name,source",
+    [
+        ("txt", "长章正文😀甲乙丙丁戊己" * 200),
+        ("epub", "<p>长章正文😀甲乙丙丁</p><p>第二段戊己庚辛</p>"),
+    ],
+)
 def test_resume_graphics_and_position_sync_reuse_prepared_mapping(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, format_name: str, source: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    format_name: str,
+    source: str,
 ) -> None:
     """tmp_path/monkeypatch 隔离进度库，format_name/source 覆盖 TXT 与 EPUB；校验续读、图形页与保存位置复用映射。"""
     import httpx
+
     from weread_tui.account.credentials import Credentials
     from weread_tui.core.models import Book, Chapter, ChapterDocument
     from weread_tui.reading import source_positions
@@ -160,11 +168,20 @@ def test_resume_graphics_and_position_sync_reuse_prepared_mapping(
     third_anchor = prepared.anchor_from_source(third_offset)
 
     # 续读位置校验与图形书页初始化应直接复用同一份源映射。
-    assert prepare_document(document.source, document.format).source_offset(first_anchor) == first_offset
+    assert (
+        prepare_document(document.source, document.format).source_offset(first_anchor)
+        == first_offset
+    )
     store = ProgressStore(tmp_path / "progress.sqlite3")
-    provider = WereadProvider(Credentials(vid="reader", skey="session"), httpx.MockTransport(lambda _: httpx.Response(200, json={})), tmp_path / "resources")
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="session"),
+        httpx.MockTransport(lambda _: httpx.Response(200, json={})),
+        tmp_path / "resources",
+    )
     sync = PositionSync(provider, store, book)
-    screen = GraphicsScreen(provider, document, TerminalCapabilities(8, 16, True), progress=store, sync=sync)
+    screen = GraphicsScreen(
+        provider, document, TerminalCapabilities(8, 16, True), progress=store, sync=sync
+    )
     assert screen.prepared is prepared
 
     # 连续移动位置保存本地阅读记录与待同步事件不触发重复解析，且偏移与时间保持准确。
