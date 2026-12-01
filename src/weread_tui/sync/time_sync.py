@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Callable
+from typing import Literal
 
 import httpx
 
@@ -12,9 +13,26 @@ from weread_tui.weread.chapter_protocol import ContentError
 from weread_tui.weread.provider import AuthenticationExpired, ProviderError
 from weread_tui.weread.web_reader import WebSessionExpired
 
+TimeSettlementStatus = Literal["accepted", "unknown", "local", "rolled_back", "skipped"]
+_LOCAL_FALLBACK_STATUS = "时长未上传：当前区间已本地保留"
+_UPLOAD_FAILED_LOCAL_STATUS = "时长上传失败：本地记录保留"
+_ROLLED_BACK_STATUS = "时长暂未上传：已滚回本次累计，稍后重试"
 
-async def settle_online(sync: PositionSync, interval_id: str, current: Callable[[], bool]) -> None:
-    """借用 sync 的书籍锁；interval_id 必须为本次在线区间，current 核实阅读代次。"""
+
+async def settle_online(
+    sync: PositionSync,
+    interval_id: str,
+    current: Callable[[], bool],
+    *,
+    manual: bool = False,
+    on_rollback: Callable[[float], None] | None = None,
+) -> TimeSettlementStatus:
+    """借用 sync 的书籍锁结算单次在线时长区间 interval_id，返回本次结算终态。
+
+    current 核实调用方是否仍在阅读本书；manual 允许越过此前拒绝阻塞标记重试；
+    on_rollback 非空且发生发送前失败（尚未进入写入意图或明确未发送）且仍在阅读本书时，
+    先删除临时 current 记录再回调无损滚回秒数。
+    """
     store, book = sync.store, sync.book
     interval = next(
         (
@@ -25,18 +43,18 @@ async def settle_online(sync: PositionSync, interval_id: str, current: Callable[
         None,
     )
     if interval is None:
-        return
+        return "skipped"
+    final_status: TimeSettlementStatus = "local"
     try:
         async with sync.lock:
             sync.remote = None
             sync.authentication_expired = False
             sync.key_expired = False
-            if not current() or interval.seconds < 1:
-                return
-            sync.notice_level = "warning"
-            sync.status = "时长未上传：当前区间已本地保留"
-            async with asyncio.timeout(8):
-                await sync._sync(manual=False, interval=interval, current=current)
+            if current() and interval.seconds >= 1:
+                sync.notice_level = "warning"
+                sync.status = _LOCAL_FALLBACK_STATUS
+                async with asyncio.timeout(8):
+                    await sync._sync(manual=manual, interval=interval, current=current)
     except AuthenticationExpired as error:
         failure("sync.reading_time.authentication", error)
         sync.key_expired = True
@@ -50,7 +68,7 @@ async def settle_online(sync: PositionSync, interval_id: str, current: Callable[
     except (TimeoutError, httpx.RequestError, ProviderError) as error:
         warning("sync.reading_time.deferred", book_id=book.book_id, exception=type(error).__name__)
         sync.notice_level = "warning"
-        sync.status = "时长上传失败：本地记录保留"
+        sync.status = _UPLOAD_FAILED_LOCAL_STATUS
     except (httpx.HTTPStatusError, ContentError, PositionError, ValueError) as error:
         failure(
             "sync.reading_time",
@@ -61,30 +79,58 @@ async def settle_online(sync: PositionSync, interval_id: str, current: Callable[
             else None,
         )
         sync.notice_level = "warning"
-        sync.status = "时长上传失败：本地记录保留"
+        sync.status = _UPLOAD_FAILED_LOCAL_STATUS
     finally:
         saved = next(
-            item
-            for item in store.time_intervals(book.account_id, book.book_id)
-            if item.interval_id == interval_id
+            (
+                item
+                for item in store.time_intervals(book.account_id, book.book_id)
+                if item.interval_id == interval_id
+            ),
+            None,
         )
-        final_status = saved.status
-        if saved.status == "intent":
-            store.set_time_status(interval_id, "unknown")
-            final_status = "unknown"
-        elif saved.status == "current":
-            store.set_time_status(interval_id, "local")
-            final_status = "local"
-        if final_status == "accepted":
-            info(
-                "sync.reading_time.completed",
-                book_id=book.book_id,
-                status=final_status,
-                seconds=int(saved.seconds),
-            )
-            if str(sync.notice_level) != "information":
-                sync.status = "时长报告已接收；阅读位置暂未核实，请稍后重试位置同步"
-        if final_status == "unknown":
-            warning("sync.reading_time.unknown", book_id=book.book_id, seconds=int(saved.seconds))
-            sync.notice_level = "warning"
-            sync.status = "时长待确认：未重发；位置读回不代表时长已接收"
+        if saved is not None:
+            if saved.status == "intent":
+                store.set_time_status(interval_id, "unknown")
+                final_status = "unknown"
+            elif saved.status == "current":
+                if (
+                    on_rollback is not None
+                    and current()
+                    and sync.remote is None
+                    and store.delete_current_time_interval(interval_id)
+                ):
+                    on_rollback(saved.seconds)
+                    final_status = "rolled_back"
+                    info(
+                        "sync.reading_time.rolled_back",
+                        book_id=book.book_id,
+                        seconds=int(saved.seconds),
+                    )
+                    if sync.status in (_LOCAL_FALLBACK_STATUS, _UPLOAD_FAILED_LOCAL_STATUS):
+                        sync.status = _ROLLED_BACK_STATUS
+                else:
+                    store.set_time_status(interval_id, "local")
+                    final_status = "local"
+            elif saved.status == "accepted":
+                final_status = "accepted"
+            elif saved.status == "unknown":
+                final_status = "unknown"
+            else:
+                final_status = "local"
+            if final_status == "accepted":
+                info(
+                    "sync.reading_time.completed",
+                    book_id=book.book_id,
+                    status=final_status,
+                    seconds=int(saved.seconds),
+                )
+                if str(sync.notice_level) != "information":
+                    sync.status = "时长报告已接收；阅读位置暂未核实，请稍后重试位置同步"
+            if final_status == "unknown":
+                warning(
+                    "sync.reading_time.unknown", book_id=book.book_id, seconds=int(saved.seconds)
+                )
+                sync.notice_level = "warning"
+                sync.status = "时长待确认：未重发；位置读回不代表时长已接收"
+    return final_status

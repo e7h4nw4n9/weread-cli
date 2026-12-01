@@ -1,7 +1,6 @@
 """当前书籍的位置同步；写入意图先落盘，未知结果只读回，不重放旧报文。"""
 
 import asyncio
-import json
 from collections.abc import Callable
 from dataclasses import replace
 from secrets import randbelow
@@ -208,35 +207,19 @@ class PositionSync:
                 self.status = "待确认：上次写入尚未核实，未重发"
                 return
         if interval is not None:
-            position = self.store.load(account, book)
-            document = self.documents.get(interval.chapter_uid)
-            if position is None or document is None or position.chapter_uid != interval.chapter_uid:
-                return
-            prepared = prepare_document(document.source, document.format)
-            try:
-                anchor = prepared.normalize_anchor(ContentAnchor(**json.loads(interval.anchor)))
-                stored_anchor = prepared.normalize_anchor(position.anchor)
-            except PositionError:
-                return
-            if anchor != stored_anchor:
-                return
+            original, event = self._latest_book_event(interval)
             if event is None:
-                offset = prepared.source_offset(anchor)
-                event = PendingPosition(
-                    interval.interval_id, position, utf16_length(document.source[:offset])
-                )
+                return
         if event is None:
             self.status = "暂无待同步进度"
             self.notice_level = "information"
             return
-        if self.store.sync_blocked(event) and not manual:
-            warning("sync.position.blocked", book_id=book)
-            self.notice_level = "error"
-            self.status = "同步失败：服务拒绝，等待手动重试；本地记录保留"
+        if self._is_blocked(event, manual=manual):
             return
         require_timing_token = interval is not None
         attempt = self.store.pending_position(account, book, attempt=True)
         prefetched_context: WriteContext | BaseException | None = None
+        prefetched_chapter_uid: str | None = None
         prefetch_epoch = self.provider.write_context_epoch
         # 仅在无未核实意图、保鲜窗口内无需主动续期、上下文缓存未命中且持有网页会话时，
         # 并发拉取云端进度与阅读页上下文；上下文异常延迟到确认需要写回后再消化，避免云端较新时误报错。
@@ -250,12 +233,13 @@ class PositionSync:
             and self.provider.has_web_session
         ):
             web_client = self.provider.web_client()
+            prefetched_chapter_uid = event.position.chapter_uid
             cloud_result, context_result = await asyncio.gather(
                 self.provider.get_cloud_progress(self.book),
                 position_context(
                     web_client,
                     book,
-                    event.position.chapter_uid,
+                    prefetched_chapter_uid,
                     require_timing_token=require_timing_token,
                 ),
                 return_exceptions=True,
@@ -277,8 +261,16 @@ class PositionSync:
                 )
                 self.notice_level = "information"
                 self.status = "同步成功"
-                event = self.store.pending_position(account, book)
-                if event is None:
+                if interval is not None:
+                    original, event = self._latest_book_event(interval)
+                    if event is None:
+                        return
+                else:
+                    event = self.store.pending_position(account, book)
+                    original = event
+                    if event is None:
+                        return
+                if self._is_blocked(event, manual=manual):
                     return
             else:
                 if (
@@ -310,11 +302,7 @@ class PositionSync:
                 event, cloud, allow_no_pending=interval is not None and original is None
             )
             return
-        document = await self._resolve_upload_document(event)
-        prepared = prepare_document(document.source, document.format)
-        # 基于当前实际原始正文重算 UTF-16 源偏移，避免动态图片地址长度变化导致外发偏移漂移。
-        send_offset = utf16_length(document.source[: prepared.source_offset(event.position.anchor)])
-        send_event = replace(event, offset=send_offset) if send_offset != event.offset else event
+        send_event = await self._prepare_send_event(event)
         if cloud is None or cloud.percentage is None:
             raise ValueError("云端缺少可沿用的实际百分比，未猜测写入。")
         client = self.provider.web_client()
@@ -325,23 +313,77 @@ class PositionSync:
             prefetched_context = None
         if self.provider.write_context_epoch != prefetch_epoch:
             prefetched_context = None
-        context, renewed_this_sync = await self._obtain_write_context(
-            client,
-            book,
-            event.position.chapter_uid,
-            require_timing_token=require_timing_token,
-            renewed_this_sync=renewed_this_sync,
-            prefetched=prefetched_context,
-        )
-        # 准备上下文时可能又阅读了新位置；过期事件不再发出。
-        if self.store.pending_position(account, book) != original or not current():
-            return
         if interval is None:
+            matched_prefetched = (
+                prefetched_context
+                if prefetched_chapter_uid == send_event.position.chapter_uid
+                else None
+            )
+            context, renewed_this_sync = await self._obtain_write_context(
+                client,
+                book,
+                send_event.position.chapter_uid,
+                require_timing_token=False,
+                renewed_this_sync=renewed_this_sync,
+                prefetched=matched_prefetched,
+            )
+            # 准备上下文时可能又阅读了新位置；无时长写回让过期事件自然让路。
+            if self.store.pending_position(account, book) != original or not current():
+                return
             self.store.start_attempt(send_event, previous_pending=original)
-        elif not self.store.start_time_attempt(interval, send_event, previous_pending=original):
-            return
+        else:
+            # 书籍级时长回传：准备期间若用户继续翻页或切章，改绑本书最新有效位置并按需切换新章上下文。
+            context_ready: WriteContext | None = None
+            while True:
+                if not current():
+                    return
+                latest_original, latest_event = self._latest_book_event(interval)
+                if latest_event is None:
+                    return
+                changed = latest_original != original or latest_event.position != event.position
+                if changed:
+                    if self._is_blocked(latest_event, manual=manual):
+                        return
+                    if (
+                        choose_progress(
+                            latest_event.position,
+                            cloud,
+                            now=time(),
+                            receipt=self.store.sync_receipt(account, book),
+                        )
+                        == "cloud"
+                    ):
+                        await self.adopt_remote(
+                            latest_event, cloud, allow_no_pending=latest_original is None
+                        )
+                        return
+                    original, event = latest_original, latest_event
+                    send_event = await self._prepare_send_event(event)
+                if context_ready is not None and not changed:
+                    break
+                if (
+                    context_ready is None
+                    or context_ready.chapter_uid != send_event.position.chapter_uid
+                ):
+                    matched_prefetched = (
+                        prefetched_context
+                        if prefetched_chapter_uid == send_event.position.chapter_uid
+                        else None
+                    )
+                    prefetched_context = None
+                    context_ready, renewed_this_sync = await self._obtain_write_context(
+                        client,
+                        book,
+                        send_event.position.chapter_uid,
+                        require_timing_token=True,
+                        renewed_this_sync=renewed_this_sync,
+                        prefetched=matched_prefetched,
+                    )
+            context = context_ready
+            if not self.store.start_time_attempt(interval, send_event, previous_pending=original):
+                return
         expected_pending = send_event if original is not None else None
-        result = await self._write_with_controlled_retry(
+        result, send_event = await self._write_with_controlled_retry(
             client,
             context,
             send_event,
@@ -353,19 +395,32 @@ class PositionSync:
         )
         if result is None:
             return
+        if result.status == "not_sent":
+            if interval is not None:
+                self.store.revert_not_sent_time_attempt(interval.interval_id, send_event)
+            else:
+                self.store.finish_attempt(send_event)
+            warning(
+                "sync.position.rejected",
+                book_id=book,
+                result=result.status,
+                http_status=result.http_status,
+            )
+            self.notice_level = "error"
+            self.status = "同步失败：确定未发送，稍后重试"
+            return
         if interval is not None:
             self.store.set_time_status(
                 interval.interval_id,
                 "accepted"
                 if result.status == "confirmed"
                 else "local"
-                if result.status in ("not_sent", "rejected")
+                if result.status == "rejected"
                 else "unknown",
             )
-        if result.status in ("not_sent", "rejected"):
+        if result.status == "rejected":
             self.store.finish_attempt(send_event)
-            if result.status == "rejected":
-                self.store.block_sync(send_event)
+            self.store.block_sync(send_event)
             if _is_auth_rejection(result):
                 raise WebSessionExpired("网页会话已失效。")
             warning(
@@ -375,11 +430,7 @@ class PositionSync:
                 http_status=result.http_status,
             )
             self.notice_level = "error"
-            self.status = (
-                "同步失败：确定未发送，稍后重试"
-                if result.status == "not_sent"
-                else "同步失败：服务拒绝，等待手动重试"
-            )
+            self.status = "同步失败：服务拒绝，等待手动重试"
             return
         returned = await self.provider.get_cloud_progress(self.book)
         if matches_position(send_event, returned):
@@ -398,6 +449,35 @@ class PositionSync:
             warning("sync.position.unconfirmed", book_id=book)
             self.notice_level = "warning"
             self.status = "待确认：云端尚未匹配，未重发"
+
+    def _is_blocked(self, event: PendingPosition, *, manual: bool) -> bool:
+        """检查 event 是否命中上次拒绝阻塞标记；manual 为真时允许越过阻塞并重试。"""
+        if not manual and self.store.sync_blocked(event):
+            warning("sync.position.blocked", book_id=self.book.book_id)
+            self.notice_level = "error"
+            self.status = "同步失败：服务拒绝，等待手动重试；本地记录保留"
+            return True
+        return False
+
+    def _latest_book_event(
+        self, interval: TimeInterval
+    ) -> tuple[PendingPosition | None, PendingPosition | None]:
+        """读取本书最新待同步位置或本地阅读记录，返回 (待同步原事件, 用于上报的位置事件)。"""
+        account, book = self.book.account_id, self.book.book_id
+        pending = self.store.pending_position(account, book)
+        if pending is not None:
+            return pending, pending
+        position = self.store.load(account, book)
+        if position is None:
+            return None, None
+        return None, PendingPosition(interval.interval_id, position, 0)
+
+    async def _prepare_send_event(self, event: PendingPosition) -> PendingPosition:
+        """解析 event 对应正文并按当前实际原始正文重算 UTF-16 源偏移，避免动态图片地址长度变化导致漂移。"""
+        document = await self._resolve_upload_document(event)
+        prepared = prepare_document(document.source, document.format)
+        send_offset = utf16_length(document.source[: prepared.source_offset(event.position.anchor)])
+        return replace(event, offset=send_offset) if send_offset != event.offset else event
 
     async def _resolve_upload_document(self, event: PendingPosition) -> ChapterDocument:
         """为本机待同步 event 取得版本匹配的正文；在线命中的本人原始缓存免重拉，断网降级文档禁止直接信任。"""
@@ -522,8 +602,8 @@ class PositionSync:
         renewed_this_sync: bool,
         expected_pending: PendingPosition | None,
         current: Callable[[], bool],
-    ) -> WriteResult | None:
-        """通过 client 发送写回报文并在明确认证失效或 -2054 时各受控重试一次；若重试前事件已过时则返回 None。
+    ) -> tuple[WriteResult | None, PendingPosition]:
+        """通过 client 发送写回报文并在明确认证失效或 -2054 时各受控重试一次，返回 (结果, 最终发送事件)。
 
         context 为初始写回上下文；send_event/percentage/interval 决定报文内容；
         renewed_this_sync 标记本轮是否已续期；expected_pending 与 current 用于重试前核对事件时效。
@@ -544,14 +624,14 @@ class PositionSync:
                     self.store.set_time_status(interval.interval_id, "unknown")
                 raise
             if result.status == "confirmed":
-                return result
+                return result, send_event
             self.provider.invalidate_write_context(book_id, chapter_uid)
             if result.status != "rejected":
-                return result
+                return result, send_event
             retry_auth = _is_auth_rejection(result) and not auth_retried
             retry_token = _is_token_expired_rejection(result) and not token_retried
             if not retry_auth and not retry_token:
-                return result
+                return result, send_event
             try:
                 if retry_auth:
                     auth_retried = True
@@ -586,14 +666,57 @@ class PositionSync:
                             chapter_uid,
                             require_timing_token=True,
                         )
+                if not current():
+                    self._abort_rejected_attempt(send_event, interval)
+                    return None, send_event
+                if interval is None:
+                    # 续期或刷新上下文期间已翻页/切章；无时长写回直接让路，避免覆盖新位置。
+                    if self.store.pending_position(account, book_id) != expected_pending:
+                        self._abort_rejected_attempt(send_event, interval)
+                        return None, send_event
+                else:
+                    # 时长写回在重试刷新期间若继续翻页/切章，改绑本书最新有效位置与新章上下文后重试。
+                    while True:
+                        if not current():
+                            self._abort_rejected_attempt(send_event, interval)
+                            return None, send_event
+                        latest_original, latest_event = self._latest_book_event(interval)
+                        if latest_event is None:
+                            self._abort_rejected_attempt(send_event, interval)
+                            return None, send_event
+                        if (
+                            latest_original == expected_pending
+                            and latest_event.position == send_event.position
+                        ):
+                            break
+                        new_send_event = await self._prepare_send_event(latest_event)
+                        if context.chapter_uid != new_send_event.position.chapter_uid:
+                            context, auth_retried = await self._obtain_write_context(
+                                client,
+                                book_id,
+                                new_send_event.position.chapter_uid,
+                                require_timing_token=True,
+                                renewed_this_sync=auth_retried,
+                                prefetched=None,
+                            )
+                        if not current():
+                            self._abort_rejected_attempt(send_event, interval)
+                            return None, send_event
+                        if not self.store.rebind_time_attempt(
+                            interval.interval_id,
+                            send_event,
+                            new_send_event,
+                            previous_pending=latest_original,
+                        ):
+                            self._abort_rejected_attempt(send_event, interval)
+                            return None, send_event
+                        send_event = new_send_event
+                        expected_pending = send_event if latest_original is not None else None
+                        chapter_uid = send_event.position.chapter_uid
             except BaseException:
                 # 前次写回已明确拒绝且本次尚未重发，异常时清理意图避免误标未知状态。
                 self._abort_rejected_attempt(send_event, interval)
                 raise
-            # 续期或刷新上下文期间可能已翻页/切章；过时事件不再重发，避免覆盖新位置或错报旧时长。
-            if self.store.pending_position(account, book_id) != expected_pending or not current():
-                self._abort_rejected_attempt(send_event, interval)
-                return None
 
     async def adopt_remote(
         self, event: PendingPosition, cloud: CloudProgress, *, allow_no_pending: bool = False

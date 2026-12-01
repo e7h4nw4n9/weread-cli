@@ -1,10 +1,11 @@
 """按账号隔离、按正文版本保留的 SQLite 阅读记录。"""
 
+import json
 import sqlite3
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -248,7 +249,12 @@ class ProgressStore:
 
     def time_checkpoint(self, session_id: str, interval: TimeInterval) -> None:
         """保存 session_id 本次 interval 的绝对秒数及位置；重复调用不会累计两次。"""
-        self.unsaved_time[interval.interval_id] = (session_id, interval)
+        self.time_checkpoints(session_id, (interval,))
+
+    def time_checkpoints(self, session_id: str, intervals: Sequence[TimeInterval]) -> None:
+        """批量登记 session_id 下的多个 intervals 快照后统一落盘；任一锁冲突均保留全部快照供重试。"""
+        for interval in intervals:
+            self.unsaved_time[interval.interval_id] = (session_id, interval)
         self.flush_time_checkpoints()
 
     def flush_time_checkpoints(self) -> None:
@@ -290,6 +296,71 @@ class ProgressStore:
                 "UPDATE reading_time SET status=? WHERE interval_id=?", (status, interval_id)
             )
 
+    def delete_current_time_interval(self, interval_id: str) -> bool:
+        """仅删除尚未进入写入意图的临时 current 时长区间 interval_id，用于发送前失败的无损滚回。"""
+        with self._connect() as database:
+            cursor = database.execute(
+                "DELETE FROM reading_time WHERE interval_id=? AND status='current'",
+                (interval_id,),
+            )
+        if cursor.rowcount > 0:
+            self.unsaved_time.pop(interval_id, None)
+            return True
+        return False
+
+    def revert_not_sent_time_attempt(self, interval_id: str, event: PendingPosition) -> None:
+        """写回明确未发送时原子撤销位置意图 event 与时长意图 interval_id，将区间还原为 current 供滚回或本地保留。"""
+        account, book = event.position.account_id, event.position.book_id
+        with self._connect() as database:
+            database.execute(
+                "DELETE FROM position_sync WHERE account_id=? AND book_id=? AND kind='attempt' AND payload=?",
+                (account, book, event.encode()),
+            )
+            database.execute(
+                "UPDATE reading_time SET status='current' WHERE interval_id=? AND status='intent'",
+                (interval_id,),
+            )
+
+    def rebind_time_attempt(
+        self,
+        interval_id: str,
+        previous_event: PendingPosition,
+        event: PendingPosition,
+        *,
+        previous_pending: PendingPosition | None = None,
+    ) -> bool:
+        """在受控重试前将 intent 状态的 interval_id 从 previous_event 原子改绑到最新位置 event。
+
+        previous_pending 非空且仍为当前待同步项时一并更新 pending，确保位置与时长意图保持一致。
+        """
+        account, book = event.position.account_id, event.position.book_id
+        bound_chapter_uid = event.position.chapter_uid
+        bound_anchor = json.dumps(asdict(event.position.anchor))
+        encoded = event.encode()
+        with self._connect() as database:
+            row = database.execute(
+                "SELECT status FROM reading_time WHERE interval_id=?",
+                (interval_id,),
+            ).fetchone()
+            if (
+                row is None
+                or row[0] != "intent"
+                or get_record(database, account, book, "attempt") != previous_event.encode()
+            ):
+                return False
+            database.execute(
+                "UPDATE reading_time SET chapter_uid=?, anchor=? WHERE interval_id=?",
+                (bound_chapter_uid, bound_anchor, interval_id),
+            )
+            if (
+                previous_pending is not None
+                and previous_pending != event
+                and get_record(database, account, book, "pending") == previous_pending.encode()
+            ):
+                put_record(database, account, book, "pending", encoded)
+            put_record(database, account, book, "attempt", encoded)
+        return True
+
     def start_time_attempt(
         self,
         interval: TimeInterval,
@@ -297,7 +368,12 @@ class ProgressStore:
         *,
         previous_pending: PendingPosition | None = None,
     ) -> bool:
-        """将 interval 的整数秒意图与 event 位置意图原子保存，小数余量本地保留；若 previous_pending 仍为当前待同步项则同步更新。"""
+        """将 interval 的整数秒意图与 event 位置意图原子保存并更新区间位置元数据，小数余量本地保留。
+
+        previous_pending 非空且仍为当前待同步项时同步更新 pending 为 event。
+        """
+        bound_chapter_uid = event.position.chapter_uid
+        bound_anchor = json.dumps(asdict(event.position.anchor))
         with self._connect() as database:
             row = database.execute(
                 "SELECT session_id, seconds, status FROM reading_time WHERE interval_id=?",
@@ -320,15 +396,15 @@ class ProgressStore:
                         uuid4().hex,
                         interval.account_id,
                         interval.book_id,
-                        interval.chapter_uid,
+                        bound_chapter_uid,
                         remainder,
-                        interval.anchor,
+                        bound_anchor,
                         "local",
                     ),
                 )
             database.execute(
-                "UPDATE reading_time SET seconds=?, status='intent' WHERE interval_id=?",
-                (seconds, interval.interval_id),
+                "UPDATE reading_time SET chapter_uid=?, anchor=?, seconds=?, status='intent' WHERE interval_id=?",
+                (bound_chapter_uid, bound_anchor, seconds, interval.interval_id),
             )
             account, book = event.position.account_id, event.position.book_id
             encoded = event.encode()

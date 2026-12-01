@@ -79,3 +79,102 @@ def test_time_intent_is_atomic_and_restart_keeps_unknown(
         (pytest.approx(0.9), "local"),
     ]
     assert restarted.pending_position("a", "b", attempt=True) == event
+
+
+def test_book_level_checkpoint_rebind_not_sent_revert_and_safe_delete(tmp_path: Path) -> None:
+    """书籍级区间支持跨章更新元数据、整数秒不拆余量行、not_sent 原子撤回与仅删 current 记录。"""
+    import json
+    from dataclasses import asdict
+
+    from weread_tui.core.models import Book, Chapter, ChapterDocument
+    from weread_tui.reading.source_positions import prepare_document
+
+    store = ProgressStore(tmp_path / "progress.sqlite3")
+    book = Book("a", "b", "书")
+    doc1 = ChapterDocument(book, Chapter("c1", "第一章"), "甲乙", "txt")
+    doc2 = ChapterDocument(book, Chapter("c2", "第二章"), "丙丁", "txt")
+    anchor1 = prepare_document(doc1.source, "txt").anchor_from_source(1)
+    anchor2 = prepare_document(doc2.source, "txt").anchor_from_source(1)
+
+    # 1. 同一书籍级 current 区间跨章 checkpoint 时，chapter_uid 与 anchor 同步更新
+    store.time_checkpoint(
+        "s1", TimeInterval("iv-book", "a", "b", "c1", 20.0, json.dumps(asdict(anchor1)))
+    )
+    store.time_checkpoint(
+        "s1", TimeInterval("iv-book", "a", "b", "c2", 60.0, json.dumps(asdict(anchor2)))
+    )
+    current_row = store.time_intervals("a", "b")[0]
+    assert (current_row.chapter_uid, current_row.seconds, current_row.anchor) == (
+        "c2",
+        60.0,
+        json.dumps(asdict(anchor2)),
+    )
+
+    # 2. start_time_attempt 同步更新区间位置元数据；整数秒不产生额外 local 余量行
+    store.save(doc2, anchor2, sync_offset=1)
+    event2 = store.pending_position("a", "b")
+    assert event2 is not None
+    # 故意传入旧章节元数据的时间区间，验证 start_time_attempt 改绑为 event2 的新章位置
+    store.time_checkpoint(
+        "s1", TimeInterval("iv-int", "a", "b", "c1", 60.0, json.dumps(asdict(anchor1)))
+    )
+    assert store.start_time_attempt(
+        TimeInterval("iv-int", "a", "b", "c1", 60.0, json.dumps(asdict(anchor1))),
+        event2,
+        previous_pending=event2,
+    )
+    records = {item.interval_id: item for item in store.time_intervals("a", "b")}
+    assert len(records) == 2  # 没有因整数秒拆出多余的 local 行
+    assert records["iv-int"].status == "intent"
+    assert records["iv-int"].chapter_uid == "c2"
+    assert records["iv-int"].anchor == json.dumps(asdict(anchor2))
+
+    # 3. intent 状态绝不可被 delete_current_time_interval 删除
+    assert not store.delete_current_time_interval("iv-int")
+
+    # 4. rebind_time_attempt 在 intent 状态下原子切换位置与 attempt
+    store.save(doc1, anchor1, sync_offset=1)
+    event1 = store.pending_position("a", "b")
+    assert event1 is not None
+    assert store.rebind_time_attempt("iv-int", event2, event1, previous_pending=event1)
+    rebound = next(item for item in store.time_intervals("a", "b") if item.interval_id == "iv-int")
+    assert rebound.chapter_uid == "c1"
+    assert rebound.anchor == json.dumps(asdict(anchor1))
+    assert store.pending_position("a", "b", attempt=True) == event1
+
+    # 5. revert_not_sent_time_attempt 原子撤销 attempt 并还原为 current，随后可安全删除
+    store.revert_not_sent_time_attempt("iv-int", event1)
+    assert store.pending_position("a", "b", attempt=True) is None
+    reverted = next(item for item in store.time_intervals("a", "b") if item.interval_id == "iv-int")
+    assert reverted.status == "current"
+    assert store.delete_current_time_interval("iv-int")
+    assert all(item.interval_id != "iv-int" for item in store.time_intervals("a", "b"))
+
+    # 6. unknown 与 local 记录绝不可被 delete_current_time_interval 删除
+    store.time_checkpoint("s1", TimeInterval("iv-local", "a", "b", "c1", 5.0, "", "local"))
+    store.time_checkpoint("s1", TimeInterval("iv-unk", "a", "b", "c1", 10.0, "", "unknown"))
+    assert not store.delete_current_time_interval("iv-local")
+    assert not store.delete_current_time_interval("iv-unk")
+    remaining_ids = {item.interval_id for item in store.time_intervals("a", "b")}
+    assert {"iv-book", "iv-local", "iv-unk"} == remaining_ids
+
+    # 7. time_checkpoints 在外部写锁冲突时须保留全部批次快照（不因首个失败丢失第二个离线桶）
+    writer = sqlite3.connect(store.path)
+    writer.execute("BEGIN IMMEDIATE")
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            store.time_checkpoints(
+                "s2",
+                [
+                    TimeInterval("iv-batch-on", "a", "b", "c1", 2.0, "", "local"),
+                    TimeInterval("iv-batch-off", "a", "b", "c2", 8.5, "", "local"),
+                ],
+            )
+        assert {"iv-batch-on", "iv-batch-off"} <= set(store.unsaved_time)
+    finally:
+        writer.rollback()
+        writer.close()
+    store.flush_time_checkpoints()
+    saved_map = {item.interval_id: item for item in store.time_intervals("a", "b")}
+    assert saved_map["iv-batch-on"].seconds == 2.0
+    assert saved_map["iv-batch-off"].seconds == 8.5

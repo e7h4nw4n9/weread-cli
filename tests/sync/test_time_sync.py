@@ -532,3 +532,532 @@ async def test_time_sync_2054_refresh_recovers_from_401_via_single_renewal(
         == "accepted"
     )
     await provider.aclose()
+
+
+async def test_time_sync_rebinds_latest_position_on_page_turn_and_chapter_switch_during_prepare(
+    tmp_path: Path,
+) -> None:
+    """准备上下文期间翻页或切章不放弃有效时长：同章直接改绑新锚点，跨章切换新章上下文并更新区间元数据。"""
+    book = Book("reader", "1", "书")
+    doc2 = ChapterDocument(book, Chapter("2", "二章"), "甲😀乙丙丁", "txt")
+    doc3 = ChapterDocument(book, Chapter("3", "三章"), "戊己庚辛", "txt")
+    prepared2 = prepare_document(doc2.source, "txt")
+    prepared3 = prepare_document(doc3.source, "txt")
+    anchor2_old = prepared2.anchor_from_source(1)
+    anchor2_new = prepared2.anchor_from_source(3)
+    anchor3 = prepared3.anchor_from_source(2)
+    stamp = time() - 60
+    cloud: dict[str, int | float] = {
+        "chapterUid": 2,
+        "chapterOffset": 0,
+        "updateTime": stamp - 30,
+        "progress": 20,
+    }
+    writes: list[dict[str, object]] = []
+    stage = "page_turn"
+    switched = False
+    store = ProgressStore(tmp_path / "progress.sqlite3")
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """在拉取阅读页上下文时模拟用户继续翻页或切入下一章。"""
+        nonlocal switched
+        if request.url.path == "/api/agent/gateway":
+            return httpx.Response(200, json={"bookId": "1", "book": cloud})
+        if request.url.path == "/api/skills/apikeyGet":
+            return httpx.Response(200, json={"apikey": "key"})
+        if request.url.path == "/web/login/renewal":
+            return httpx.Response(200, json={"succ": 1})
+        if request.method == "GET":
+            # 模拟准备上下文期间用户翻页（同章）或切章（跨章）
+            if stage == "page_turn" and not switched:
+                switched = True
+                sync.record(doc2, anchor2_new, updated_at=stamp + 10)
+            elif stage == "chapter_switch" and not switched:
+                switched = True
+                sync.record(doc3, anchor3, updated_at=stamp + 30)
+            is_ch3 = request.url.path.endswith("k" + encode_id_for_test("3"))
+            uid = 3 if is_ch3 else 2
+            idx = 2 if is_ch3 else 1
+            state = {
+                "reader": {
+                    "psvts": f"state-{uid}",
+                    "bookInfo": {"bookId": "1", "version": 3},
+                    "currentChapter": {"chapterUid": uid, "chapterIdx": idx},
+                    "token": f"token-{uid}",
+                }
+            }
+            return httpx.Response(
+                200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
+            )
+        body = json.loads(request.content)
+        writes.append(body)
+        uid_written = 3 if body["c"] == encode_id_for_test("3") else 2
+        cloud.update(chapterUid=uid_written, chapterOffset=int(body["co"]), updateTime=time())
+        return httpx.Response(200, json={"succ": 1})
+
+    from weread_tui.weread.chapter_protocol import encode_id as encode_id_for_test
+
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="test", api_key="key"), httpx.MockTransport(respond)
+    )
+    sync = PositionSync(provider, store, book)
+    sync.record(doc2, anchor2_old, updated_at=stamp)
+
+    # 1. 准备期同章翻页：使用新偏移（甲😀乙 -> UTF-16 长度 4）与 60s 一并提交，并更新区间锚点
+    store.time_checkpoint(
+        "s1", TimeInterval("iv-page", "reader", "1", "2", 60.0, json.dumps(asdict(anchor2_old)))
+    )
+    outcome1 = await settle_online(sync, "iv-page", lambda: True)
+    assert outcome1 == "accepted"
+    assert len(writes) == 1
+    first_write = writes[0]
+    assert (
+        first_write["c"] == encode_id_for_test("2")
+        and first_write["co"] == 4
+        and first_write["rt"] == 60
+    )
+    rec1 = next(i for i in store.time_intervals("reader", "1") if i.interval_id == "iv-page")
+    assert rec1.status == "accepted"
+    assert rec1.chapter_uid == "2"
+    assert rec1.anchor == json.dumps(asdict(anchor2_new))
+
+    # 2. 准备期跨章切入第 3 章：自动切换第 3 章写回上下文（ci=2, c=encode_id("3")），更新区间章节与锚点
+    writes.clear()
+    stage = "chapter_switch"
+    switched = False
+    # 清除第 2 章缓存以触发拉取上下文期间切章
+    provider.invalidate_write_context("1", "2")
+    store.time_checkpoint(
+        "s1", TimeInterval("iv-ch", "reader", "1", "2", 60.0, json.dumps(asdict(anchor2_new)))
+    )
+    outcome2 = await settle_online(sync, "iv-ch", lambda: True)
+    assert outcome2 == "accepted"
+    assert len(writes) == 1
+    second_write = writes[0]
+    assert (
+        second_write["c"] == encode_id_for_test("3")
+        and second_write["ci"] == 2
+        and second_write["co"] == 2
+    )
+    assert second_write["rt"] == 60 and second_write["ps"] == "state-3"
+    rec2 = next(i for i in store.time_intervals("reader", "1") if i.interval_id == "iv-ch")
+    assert rec2.status == "accepted"
+    assert rec2.chapter_uid == "3"
+    assert rec2.anchor == json.dumps(asdict(anchor3))
+    await provider.aclose()
+
+
+async def test_time_sync_rollback_on_pre_send_failure_and_guards_unknown_or_rejected(
+    tmp_path: Path,
+) -> None:
+    """发送前失败/not_sent 在仍阅读本书时无损滚回并删临时记录；离书、明确拒绝与已入意图未知结果绝不滚回。"""
+    book = Book("reader", "1", "书")
+    document = ChapterDocument(book, Chapter("2", "章"), "甲😀乙丙", "txt")
+    prepared = prepare_document(document.source, "txt")
+    anchor = prepared.anchor_from_source(2)
+    stamp = time() - 30
+    cloud: dict[str, int | float] = {
+        "chapterUid": 2,
+        "chapterOffset": 0,
+        "updateTime": stamp - 60,
+        "progress": 17,
+    }
+    mode = "prepare_offline"
+    writes = 0
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """按 mode 控制发送前失败、not_sent、明确拒绝与未知结果。"""
+        nonlocal writes
+        if request.url.path == "/api/agent/gateway":
+            if mode == "prepare_offline":
+                raise httpx.ConnectError("offline", request=request)
+            return httpx.Response(200, json={"bookId": "1", "book": cloud})
+        if request.url.path == "/api/skills/apikeyGet":
+            return httpx.Response(200, json={"apikey": "key"})
+        if request.url.path == "/web/login/renewal":
+            return httpx.Response(200, json={"succ": 1})
+        if request.method == "GET":
+            state = {
+                "reader": {
+                    "psvts": "state-1",
+                    "bookInfo": {"bookId": "1", "version": 3},
+                    "currentChapter": {"chapterUid": 2, "chapterIdx": 1},
+                    "token": "token-1",
+                }
+            }
+            return httpx.Response(
+                200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
+            )
+        writes += 1
+        if mode == "not_sent":
+            raise httpx.ConnectError("connect refused", request=request)
+        if mode == "rejected":
+            return httpx.Response(200, json={"succ": 0})
+        if mode == "unknown":
+            raise httpx.ReadTimeout("timeout after send", request=request)
+        cloud.update(chapterOffset=3, updateTime=time())
+        return httpx.Response(200, json={"succ": 1})
+
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="test", api_key="key"), httpx.MockTransport(respond)
+    )
+    store = ProgressStore(tmp_path / "progress.sqlite3")
+    sync = PositionSync(provider, store, book)
+    sync.record(document, anchor, updated_at=stamp)
+    rolled_back: list[float] = []
+
+    # 1. 发送前网络故障 + 仍在阅读 -> 滚回 60s 并清理临时 current 记录，零 local 残留
+    store.time_checkpoint(
+        "s1", TimeInterval("iv-prep", "reader", "1", "2", 60.0, json.dumps(asdict(anchor)))
+    )
+    assert (
+        await settle_online(sync, "iv-prep", lambda: True, on_rollback=rolled_back.append)
+        == "rolled_back"
+    )
+    assert rolled_back == [60.0]
+    assert store.time_intervals("reader", "1") == []
+
+    # 2. 发送阶段明确未发送（ConnectError -> not_sent）+ 仍在阅读 -> 撤回意图并滚回 60s
+    rolled_back.clear()
+    mode = "not_sent"
+    store.time_checkpoint(
+        "s1", TimeInterval("iv-ns", "reader", "1", "2", 60.0, json.dumps(asdict(anchor)))
+    )
+    assert (
+        await settle_online(sync, "iv-ns", lambda: True, on_rollback=rolled_back.append)
+        == "rolled_back"
+    )
+    assert rolled_back == [60.0]
+    assert store.time_intervals("reader", "1") == []
+    assert store.pending_position("reader", "1", attempt=True) is None
+
+    # 3. 发送前失败但已停止阅读（current=False）-> 不滚回，落为 local 保底
+    rolled_back.clear()
+    mode = "prepare_offline"
+    store.time_checkpoint(
+        "s1", TimeInterval("iv-left", "reader", "1", "2", 60.0, json.dumps(asdict(anchor)))
+    )
+    assert (
+        await settle_online(sync, "iv-left", lambda: False, on_rollback=rolled_back.append)
+        == "local"
+    )
+    assert rolled_back == []
+    assert (
+        next(i for i in store.time_intervals("reader", "1") if i.interval_id == "iv-left").status
+        == "local"
+    )
+
+    # 4. 服务明确拒绝（succ=0）-> 归为 local 且绝不滚回
+    rolled_back.clear()
+    mode = "rejected"
+    store.time_checkpoint(
+        "s1", TimeInterval("iv-rej", "reader", "1", "2", 60.0, json.dumps(asdict(anchor)))
+    )
+    assert (
+        await settle_online(sync, "iv-rej", lambda: True, on_rollback=rolled_back.append) == "local"
+    )
+    assert rolled_back == []
+    assert (
+        next(i for i in store.time_intervals("reader", "1") if i.interval_id == "iv-rej").status
+        == "local"
+    )
+
+    # 5. 已进入写入意图但结果不明（ReadTimeout）-> 严格标为 unknown，绝不滚回也绝不重放
+    rolled_back.clear()
+    writes = 0
+    mode = "unknown"
+    sync.record(document, prepared.anchor_from_source(3), updated_at=stamp + 5)
+    store.time_checkpoint(
+        "s1",
+        TimeInterval(
+            "iv-unk",
+            "reader",
+            "1",
+            "2",
+            60.0,
+            json.dumps(asdict(prepared.anchor_from_source(3))),
+        ),
+    )
+    assert (
+        await settle_online(sync, "iv-unk", lambda: True, on_rollback=rolled_back.append)
+        == "unknown"
+    )
+    assert rolled_back == []
+    assert writes == 1
+    assert (
+        next(i for i in store.time_intervals("reader", "1") if i.interval_id == "iv-unk").status
+        == "unknown"
+    )
+    await settle_online(sync, "iv-unk", lambda: True, manual=True, on_rollback=rolled_back.append)
+    assert writes == 1
+    await provider.aclose()
+
+
+async def test_time_sync_manual_mode_bypasses_blocked_rejection_and_uploads_time(
+    tmp_path: Path,
+) -> None:
+    """被拒绝阻塞后自动时长同步不发请求并可滚回，显式 manual=True 越过阻塞标记携带时长重试成功。"""
+    book = Book("reader", "1", "书")
+    document = ChapterDocument(book, Chapter("2", "章"), "甲😀乙", "txt")
+    anchor = prepare_document(document.source, "txt").anchor_from_source(2)
+    stamp = time() - 30
+    cloud: dict[str, int | float] = {
+        "chapterUid": 2,
+        "chapterOffset": 0,
+        "updateTime": stamp - 60,
+        "progress": 17,
+    }
+    reject_next = True
+    writes: list[dict[str, object]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """首次写回拒绝以触发 block_sync，后续放行并验证 manual 带时长重试。"""
+        nonlocal reject_next
+        if request.url.path == "/api/agent/gateway":
+            return httpx.Response(200, json={"bookId": "1", "book": cloud})
+        if request.url.path == "/api/skills/apikeyGet":
+            return httpx.Response(200, json={"apikey": "key"})
+        if request.url.path == "/web/login/renewal":
+            return httpx.Response(200, json={"succ": 1})
+        if request.method == "GET":
+            state = {
+                "reader": {
+                    "psvts": "state-1",
+                    "bookInfo": {"bookId": "1", "version": 3},
+                    "currentChapter": {"chapterUid": 2, "chapterIdx": 1},
+                    "token": "token-1",
+                }
+            }
+            return httpx.Response(
+                200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
+            )
+        body = json.loads(request.content)
+        writes.append(body)
+        if reject_next:
+            reject_next = False
+            return httpx.Response(200, json={"succ": 0})
+        cloud.update(chapterOffset=int(body["co"]), updateTime=time())
+        return httpx.Response(200, json={"succ": 1})
+
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="test", api_key="key"), httpx.MockTransport(respond)
+    )
+    store = ProgressStore(tmp_path / "progress.sqlite3")
+    sync = PositionSync(provider, store, book)
+    sync.record(document, anchor, updated_at=stamp)
+
+    # 1. 先由位置同步触发明确拒绝，写入 block_sync 标记
+    await sync.sync()
+    assert len(writes) == 1
+    pending = store.pending_position("reader", "1")
+    assert pending is not None and store.sync_blocked(pending)
+
+    # 2. 自动模式（manual=False）被阻塞，不发网络写回并无损滚回 25s
+    rolled_back: list[float] = []
+    store.time_checkpoint(
+        "s1", TimeInterval("iv-auto", "reader", "1", "2", 25.0, json.dumps(asdict(anchor)))
+    )
+    assert (
+        await settle_online(
+            sync, "iv-auto", lambda: True, manual=False, on_rollback=rolled_back.append
+        )
+        == "rolled_back"
+    )
+    assert len(writes) == 1
+    assert rolled_back == [25.0]
+    assert store.time_intervals("reader", "1") == []
+
+    # 3. 手动模式（manual=True）越过阻塞标记，成功携带 25s 提交并核实位置
+    store.time_checkpoint(
+        "s1", TimeInterval("iv-manual", "reader", "1", "2", 25.0, json.dumps(asdict(anchor)))
+    )
+    assert (
+        await settle_online(
+            sync, "iv-manual", lambda: True, manual=True, on_rollback=rolled_back.append
+        )
+        == "accepted"
+    )
+    assert len(writes) == 2
+    assert writes[1]["rt"] == 25 and writes[1]["co"] == 3
+    assert sync.status == "同步成功"
+    assert store.pending_position("reader", "1") is None
+    assert (
+        next(i for i in store.time_intervals("reader", "1") if i.interval_id == "iv-manual").status
+        == "accepted"
+    )
+    await provider.aclose()
+
+
+async def test_time_sync_2054_retry_rebinds_to_new_chapter_on_switch(tmp_path: Path) -> None:
+    """首次时长写回遇 -2054 后刷新上下文期间用户切章，重试自动改绑新章上下文与位置并更新区间元数据。"""
+    from weread_tui.weread.chapter_protocol import encode_id
+
+    book = Book("reader", "1", "书")
+    doc2 = ChapterDocument(book, Chapter("2", "二章"), "甲😀乙", "txt")
+    doc3 = ChapterDocument(book, Chapter("3", "三章"), "丙丁戊", "txt")
+    anchor2 = prepare_document(doc2.source, "txt").anchor_from_source(2)
+    anchor3 = prepare_document(doc3.source, "txt").anchor_from_source(1)
+    stamp = time() - 30
+    cloud: dict[str, int | float] = {
+        "chapterUid": 2,
+        "chapterOffset": 0,
+        "updateTime": stamp - 60,
+        "progress": 20,
+    }
+    writes: list[dict[str, object]] = []
+    switched_on_refresh = False
+    get_count = 0
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """首次写回返回 -2054，第二次 GET（刷新上下文）期间切到第 3 章，随后校验新章重试成功。"""
+        nonlocal switched_on_refresh, get_count
+        if request.url.path == "/api/agent/gateway":
+            return httpx.Response(200, json={"bookId": "1", "book": cloud})
+        if request.url.path == "/api/skills/apikeyGet":
+            return httpx.Response(200, json={"apikey": "key"})
+        if request.url.path == "/web/login/renewal":
+            return httpx.Response(200, json={"succ": 1})
+        if request.method == "GET":
+            get_count += 1
+            if get_count == 2 and not switched_on_refresh:
+                switched_on_refresh = True
+                sync.record(doc3, anchor3, updated_at=stamp + 15)
+            is_ch3 = request.url.path.endswith("k" + encode_id("3"))
+            uid = 3 if is_ch3 else 2
+            idx = 2 if is_ch3 else 1
+            state = {
+                "reader": {
+                    "psvts": f"state-{uid}-{get_count}",
+                    "bookInfo": {"bookId": "1", "version": 3},
+                    "currentChapter": {"chapterUid": uid, "chapterIdx": idx},
+                    "token": f"token-{uid}-{get_count}",
+                }
+            }
+            return httpx.Response(
+                200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
+            )
+        body = json.loads(request.content)
+        writes.append(body)
+        if len(writes) == 1:
+            return httpx.Response(200, json={"errCode": -2054})
+        uid_written = 3 if body["c"] == encode_id("3") else 2
+        cloud.update(chapterUid=uid_written, chapterOffset=int(body["co"]), updateTime=time())
+        return httpx.Response(200, json={"succ": 1})
+
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="test", api_key="key"), httpx.MockTransport(respond)
+    )
+    store = ProgressStore(tmp_path / "progress.sqlite3")
+    sync = PositionSync(provider, store, book)
+    sync.record(doc2, anchor2, updated_at=stamp)
+    store.time_checkpoint(
+        "s1", TimeInterval("iv-rebind", "reader", "1", "2", 60.0, json.dumps(asdict(anchor2)))
+    )
+    assert await settle_online(sync, "iv-rebind", lambda: True) == "accepted"
+    assert len(writes) == 2
+    assert writes[0]["c"] == encode_id("2")
+    assert writes[1]["c"] == encode_id("3") and writes[1]["ci"] == 2 and writes[1]["co"] == 1
+    assert writes[1]["rt"] == 60
+    rec = next(i for i in store.time_intervals("reader", "1") if i.interval_id == "iv-rebind")
+    assert rec.status == "accepted"
+    assert rec.chapter_uid == "3"
+    assert rec.anchor == json.dumps(asdict(anchor3))
+    await provider.aclose()
+
+
+async def test_time_sync_isolates_on_adopt_remote_and_distinguishes_cancel_before_vs_after_intent(
+    tmp_path: Path,
+) -> None:
+    """采用较新云端位置时隔离旧区间为 local；进入写入意图前取消可滚回，进入意图后取消严格记 unknown。"""
+    book = Book("reader", "1", "书")
+    document = ChapterDocument(book, Chapter("2", "章"), "甲😀乙丙", "txt", verified_online=True)
+    prepared = prepare_document(document.source, "txt")
+    anchor_local = prepared.anchor_from_source(1)
+    stamp = time() - 60
+    cloud: dict[str, int | float] = {
+        "chapterUid": 2,
+        "chapterOffset": 3,
+        "updateTime": stamp + 30,
+        "progress": 20,
+    }
+    mode = "adopt_remote"
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """按 mode 模拟云端较新、准备期取消或发包后取消。"""
+        if request.url.path == "/api/agent/gateway":
+            return httpx.Response(200, json={"bookId": "1", "book": cloud})
+        if request.url.path == "/api/skills/apikeyGet":
+            return httpx.Response(200, json={"apikey": "key"})
+        if request.url.path == "/web/login/renewal":
+            return httpx.Response(200, json={"succ": 1})
+        if request.method == "GET":
+            if mode == "cancel_before_intent":
+                raise asyncio.CancelledError
+            state = {
+                "reader": {
+                    "psvts": "state-1",
+                    "bookInfo": {"bookId": "1", "version": 3},
+                    "currentChapter": {"chapterUid": 2, "chapterIdx": 1},
+                    "token": "token-1",
+                }
+            }
+            return httpx.Response(
+                200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
+            )
+        if mode == "cancel_after_intent":
+            raise asyncio.CancelledError
+        return httpx.Response(200, json={"succ": 1})
+
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="test", api_key="key"), httpx.MockTransport(respond)
+    )
+    store = ProgressStore(tmp_path / "progress.sqlite3")
+    sync = PositionSync(provider, store, book)
+    sync.record(document, anchor_local, updated_at=stamp)
+    rolled_back: list[float] = []
+
+    # 1. 云端更晚触发 adopt_remote -> 旧区间隔离为 local，不滚回新云端阅读会话
+    store.time_checkpoint(
+        "s1", TimeInterval("iv-remote", "reader", "1", "2", 60.0, json.dumps(asdict(anchor_local)))
+    )
+    assert (
+        await settle_online(sync, "iv-remote", lambda: True, on_rollback=rolled_back.append)
+        == "local"
+    )
+    assert sync.remote is not None
+    assert rolled_back == []
+    assert (
+        next(i for i in store.time_intervals("reader", "1") if i.interval_id == "iv-remote").status
+        == "local"
+    )
+
+    # 2. 进入写入意图前取消且仍在阅读 -> 清理临时 current 记录并滚回 60s
+    mode = "cancel_before_intent"
+    cloud.update(updateTime=stamp - 30)
+    sync.record(document, anchor_local, updated_at=stamp + 40)
+    store.time_checkpoint(
+        "s1",
+        TimeInterval("iv-cancel-pre", "reader", "1", "2", 60.0, json.dumps(asdict(anchor_local))),
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await settle_online(sync, "iv-cancel-pre", lambda: True, on_rollback=rolled_back.append)
+    assert rolled_back == [60.0]
+    assert all(i.interval_id != "iv-cancel-pre" for i in store.time_intervals("reader", "1"))
+
+    # 3. 进入写入意图后取消 -> 绝不滚回，严格记为 unknown
+    rolled_back.clear()
+    mode = "cancel_after_intent"
+    store.time_checkpoint(
+        "s1",
+        TimeInterval("iv-cancel-post", "reader", "1", "2", 60.0, json.dumps(asdict(anchor_local))),
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await settle_online(sync, "iv-cancel-post", lambda: True, on_rollback=rolled_back.append)
+    assert rolled_back == []
+    assert (
+        next(
+            i for i in store.time_intervals("reader", "1") if i.interval_id == "iv-cancel-post"
+        ).status
+        == "unknown"
+    )
+    await provider.aclose()

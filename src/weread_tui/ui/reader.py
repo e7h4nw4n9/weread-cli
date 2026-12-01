@@ -23,9 +23,9 @@ from weread_tui.reading.navigation import ChapterTarget
 from weread_tui.reading.reading_clock import ReadingClock
 from weread_tui.reading.reading_resume import ResumePlan, ResumePoint, load_resume
 from weread_tui.reading.source_positions import prepare_document
+from weread_tui.reading.time_ledger import BookTimeLedger
 from weread_tui.rendering.session_render_cache import SessionRenderWorkspace
 from weread_tui.storage.progress import ProgressStore
-from weread_tui.storage.reading_time import TimeInterval
 from weread_tui.sync.position_sync import PositionSync
 from weread_tui.sync.time_sync import settle_online
 from weread_tui.terminal.terminal import terminal_capabilities
@@ -104,8 +104,7 @@ class ReaderScreen(Screen[None]):
         self.pending_cloud_resume: ResumePlan | None = None
         self.reading_clock = ReadingClock()
         self.time_session = uuid4().hex
-        self.time_interval = uuid4().hex
-        self.time_baseline = 0.0
+        self.time_ledger = BookTimeLedger(book.account_id, book.book_id)
         self.time_anchor = ""
         self.time_saved_at = self.reading_clock.last
         if progress is not None:
@@ -376,6 +375,7 @@ class ReaderScreen(Screen[None]):
                 return
             if document.from_cache:
                 self.notify("正在使用本地缓存阅读。", severity="warning")
+            self._absorb_reading_time()
             self.document = document
             self.chapter = document.chapter
             self.resume_plan = plan
@@ -627,8 +627,14 @@ class ReaderScreen(Screen[None]):
                 return
             self.run_worker(self.synchronize(manual=manual), group="sync")
 
-    async def synchronize(self, *, manual: bool = False, time_interval: str | None = None) -> None:
-        """同步状态传回图形页，manual 允许明确重试；较新云端沿用既有恢复流程。"""
+    async def synchronize(
+        self,
+        *,
+        manual: bool = False,
+        time_interval: str | None = None,
+        allow_rollback: bool = False,
+    ) -> None:
+        """同步状态传回图形页，manual 允许明确重试；allow_rollback 仅在仍继续阅读本书时启用无损滚回。"""
         if self.sync is None or self.syncing:
             return
         self.syncing = True
@@ -650,7 +656,9 @@ class ReaderScreen(Screen[None]):
                 await settle_online(
                     self.sync,
                     time_interval,
-                    lambda: version == self.load_version and not self.closing,
+                    lambda: not self.closing and (not allow_rollback or not self.transitioning),
+                    manual=manual,
+                    on_rollback=self.rollback_reading_time if allow_rollback else None,
                 )
             if self.closing or self.transitioning:
                 self.sync.remote = None
@@ -766,29 +774,29 @@ class ReaderScreen(Screen[None]):
         interval_id = None
         try:
             async with asyncio.timeout_at(deadline):
-                interval_id = self.close_time_interval(local_only=local_only)
+                saved, interval_id = self._close_time_interval_checked(local_only=local_only)
                 # 旧同步必须完成取消清理，避免切章后仍写旧位置；不能取消自身。
                 previous = self.sync_task
                 if previous is not None and previous is not asyncio.current_task():
                     previous.cancel()
                     await asyncio.gather(previous, return_exceptions=True)
                 async with self.settlement_lock:
-                    if interval_id is not None and not local_only and self.sync is not None:
-                        records = (
-                            self.progress.time_intervals(self.book.account_id, self.book.book_id)
-                            if self.progress
-                            else []
-                        )
-                        interval = next(
-                            (item for item in records if item.interval_id == interval_id), None
-                        )
-                        await self.synchronize(
-                            time_interval=interval_id
-                            if interval is not None
-                            and interval.status == "current"
-                            and interval.seconds >= 1
-                            else None
-                        )
+                    if saved and not local_only and self.sync is not None:
+                        time_interval = None
+                        if interval_id is not None and self.progress is not None:
+                            records = self.progress.time_intervals(
+                                self.book.account_id, self.book.book_id
+                            )
+                            interval = next(
+                                (item for item in records if item.interval_id == interval_id), None
+                            )
+                            if (
+                                interval is not None
+                                and interval.status == "current"
+                                and interval.seconds >= 1
+                            ):
+                                time_interval = interval_id
+                        await self.synchronize(time_interval=time_interval)
         except TimeoutError:
             warning("sync.settlement.timeout", book_id=self.book.book_id)
             self.app.post_message(
@@ -838,6 +846,7 @@ class ReaderScreen(Screen[None]):
         self.pending_cloud_resume = None
         await self.settle_before_transition(local_only=local_only)
         self.closing = True
+        self.flush_reading_time(local_only=True)
         self.load_version += 1
 
     async def leave_book(self) -> None:
@@ -857,13 +866,45 @@ class ReaderScreen(Screen[None]):
         self.cancel_prefetch()
         self._cancel_settlement_prefetch()
         self.reading_clock.pause("离书")
-        self.flush_reading_time()
+        self.flush_reading_time(local_only=True)
         self.closing = True
         self.pending_cloud_resume = None
         report(self, "chapter", self.load_version, "", cancelled=True)
         report(self, "sync", self.sync_notice_version, "", cancelled=True)
         self.load_version += 1
         await self._close_render_workspace()
+
+    @property
+    def time_interval(self) -> str:
+        """返回当前在线或离线桶的活跃时长区间标识。"""
+        offline = self.document is not None and self.document.from_cache
+        return self.time_ledger.active_interval_id(offline=offline)
+
+    def _current_time_anchor(self) -> str:
+        """同步并序列化当前图形页阅读锚点，未挂载时沿用最近一次缓存锚点。"""
+        graphic = self.graphic_screen
+        anchor = graphic.reading_anchor if graphic is not None else None
+        if anchor is not None:
+            self.time_anchor = json.dumps(
+                {
+                    "revision": anchor.revision,
+                    "run_id": anchor.run_id,
+                    "text_offset": anchor.text_offset,
+                }
+            )
+        return self.time_anchor
+
+    def _absorb_reading_time(self) -> None:
+        """结算单调时钟增量并按当前正文是否离线降级分别记入在线桶或离线桶。"""
+        total = self.reading_clock.advance()
+        if self.document is None:
+            return
+        self.time_ledger.absorb(
+            total,
+            offline=self.document.from_cache,
+            chapter_uid=self.document.chapter.uid,
+            anchor=self._current_time_anchor(),
+        )
 
     def time_storage_failed(self, error: sqlite3.Error) -> None:
         """记录 error 的安全诊断并明确提示存储失败，不声称时长已经保存。"""
@@ -873,47 +914,33 @@ class ReaderScreen(Screen[None]):
         )
 
     def flush_reading_time(self, *, local_only: bool = False) -> bool:
-        """保存当前章节及失败快照；local_only 冻结本地区间，返回是否全部落盘。"""
-        total = self.reading_clock.advance()
+        """保存当前在线与离线活跃桶及失败快照；local_only 冻结为 local，返回是否全部落盘。"""
+        self._absorb_reading_time()
         if self.progress is None:
             return True
         try:
-            if self.document is not None and total > self.time_baseline:
-                graphic = self.graphic_screen
-                anchor = graphic.reading_anchor if graphic is not None else None
-                if anchor is not None:
-                    self.time_anchor = json.dumps(
-                        {
-                            "revision": anchor.revision,
-                            "run_id": anchor.run_id,
-                            "text_offset": anchor.text_offset,
-                        }
-                    )
-                interval = TimeInterval(
-                    self.time_interval,
-                    self.book.account_id,
-                    self.book.book_id,
-                    self.document.chapter.uid,
-                    total - self.time_baseline,
-                    self.time_anchor,
-                    "local" if local_only or self.document.from_cache else "current",
-                )
-                self.progress.time_checkpoint(self.time_session, interval)
-            else:
-                self.progress.flush_time_checkpoints()
+            checkpoints = self.time_ledger.pending_checkpoints(local_only=local_only)
+            self.progress.time_checkpoints(self.time_session, checkpoints)
         except sqlite3.Error as error:
             self.time_storage_failed(error)
             return False
         self.time_saved_at = self.reading_clock.last
         return True
 
+    def rollback_reading_time(self, seconds: float) -> None:
+        """发送前失败时将未发出的在线整数秒无损滚回当前在线桶并刷新持久化检查点。"""
+        self.time_ledger.rollback_online(seconds)
+        self.flush_reading_time()
+
     def tick_reading_time(self) -> None:
-        """每秒刷新调试信息，每五秒持久化真实阅读余量。"""
-        self.reading_clock.advance()
+        """每秒刷新调试信息，每五秒持久化真实阅读余量，仅在线纯累计满 60 秒触发自动上报。"""
+        self._absorb_reading_time()
         if self.reading_clock.last - self.time_saved_at >= 5:
             self.flush_reading_time()
         if (
-            self.reading_clock.total - self.time_baseline >= 60
+            self.document is not None
+            and not self.document.from_cache
+            and self.time_ledger.online_seconds >= 60
             and self.sync is not None
             and not self.syncing
             and not self.closing
@@ -942,19 +969,47 @@ class ReaderScreen(Screen[None]):
         unknown = sum(item.seconds for item in records if item.status == "unknown")
         return f"有效 {int(self.reading_clock.total)}秒 · 本地保留 {int(local)}秒 · 待确认 {int(unknown)}秒 · {self.reading_clock.reason}"
 
+    def _close_time_interval_checked(self, *, local_only: bool) -> tuple[bool, str | None]:
+        """冻结并持久化区间，返回 (存储是否成功, 冻结出的区间标识)；区分存储锁失败与不足 1 秒。"""
+        self._absorb_reading_time()
+        if self.progress is None:
+            return True, None
+        chapter_uid = self.document.chapter.uid if self.document is not None else ""
+        anchor = self._current_time_anchor()
+        try:
+            if local_only:
+                frozen = self.time_ledger.freeze_local(chapter_uid=chapter_uid, anchor=anchor)
+                self.time_anchor = ""
+                self.progress.time_checkpoints(self.time_session, frozen)
+                self.time_saved_at = self.reading_clock.last
+                return True, frozen[0].interval_id if frozen else None
+            # 在线冻结前先收集离线桶一并批量登记，避免锁冲突丢失离线快照，同时确保离线时长绝不混入在线上报。
+            to_save = [
+                item for item in self.time_ledger.pending_checkpoints() if item.status == "local"
+            ]
+            online_interval = (
+                None
+                if self.document is not None and self.document.from_cache
+                else self.time_ledger.freeze_online(chapter_uid=chapter_uid, anchor=anchor)
+            )
+            if online_interval is not None:
+                to_save.append(online_interval)
+            self.progress.time_checkpoints(self.time_session, to_save)
+            self.time_saved_at = self.reading_clock.last
+            return True, online_interval.interval_id if online_interval is not None else None
+        except sqlite3.Error as error:
+            self.time_storage_failed(error)
+            return False, None
+
     def close_time_interval(self, *, local_only: bool = True) -> str | None:
-        """冻结并轮换区间；local_only 默认本地保留，保存失败仅保留快照而不上传。"""
-        saved = self.flush_reading_time(local_only=local_only)
-        previous = self.time_interval
-        self.time_interval = uuid4().hex
-        self.time_baseline = self.reading_clock.total
-        self.time_anchor = ""
-        return previous if saved else None
+        """冻结并轮换区间；在线模式仅冻结整数秒并保留 <1s 余量，离线降级始终仅记本地。"""
+        _, interval_id = self._close_time_interval_checked(local_only=local_only)
+        return interval_id
 
     async def settle_current_time(self) -> None:
-        """轮换并单次结算当前在线区间；供定时上传和生命周期统一预算调用。"""
+        """冻结在线整数秒并单次结算，发送前失败时无损滚回当前在线桶。"""
         if self.sync is None or self.syncing or self.transitioning or self.closing:
             return
         interval_id = self.close_time_interval(local_only=False)
         if interval_id is not None:
-            await self.synchronize(time_interval=interval_id)
+            await self.synchronize(time_interval=interval_id, allow_rollback=True)

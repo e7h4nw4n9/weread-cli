@@ -74,14 +74,19 @@ async def test_external_writer_preserves_failed_interval_without_blocking_ui(
             writer.close()
         assert reader.flush_reading_time()
         old, new = store.time_intervals("reader", "1")
+        # 在线结算按整数秒冻结（2.0s）并将 0.5s 余量滚入下轮（1.5s），local_only 全量冻结（2.5s / 1.0s）。
         assert (old.interval_id, old.chapter_uid, old.anchor, old.seconds, old.status) == (
             interval_id,
             "2",
             "original-anchor",
-            2.5,
+            2.5 if local_only else 2.0,
             "local",
         )
-        assert (new.chapter_uid, new.anchor, new.seconds) == ("3", "new-anchor", 1)
+        assert (new.chapter_uid, new.anchor, new.seconds) == (
+            "3",
+            "new-anchor",
+            1.0 if local_only else 1.5,
+        )
         assert reader.flush_reading_time()
         assert len(store.time_intervals("reader", "1")) == 2
         writer = sqlite3.connect(store.path)
