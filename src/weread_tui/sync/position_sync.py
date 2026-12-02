@@ -29,10 +29,9 @@ from weread_tui.weread.chapter_protocol import ContentError, encode_id
 from weread_tui.weread.provider import AuthenticationExpired, ProviderError, WereadProvider
 from weread_tui.weread.web_reader import WebSessionExpired
 from weread_tui.weread.write_client import (
-    AUTH_ERROR_CODES,
-    TOKEN_EXPIRED_CODE,
     WriteClient,
     WriteResult,
+    is_auth_http_status,
 )
 from weread_tui.weread.write_context import position_context
 from weread_tui.weread.write_protocol import (
@@ -71,25 +70,6 @@ class _SyncState:
             key_expired=self.key_expired,
             time_status=self.time_status,
         )
-
-
-def _write_error_code(result: WriteResult) -> object:
-    """提取写回响应 result 中的业务错误码，缺失时返回 None。"""
-    return result.data.get("errCode", result.data.get("errcode"))
-
-
-def _is_auth_rejection(result: WriteResult) -> bool:
-    """判断写回拒绝 result 是否属于明确认证失效（HTTP 3xx/401/403 或 -2010/-2012/-2013）。"""
-    return (
-        result.http_status in (401, 403)
-        or (result.http_status is not None and 300 <= result.http_status < 400)
-        or _write_error_code(result) in AUTH_ERROR_CODES
-    )
-
-
-def _is_token_expired_rejection(result: WriteResult) -> bool:
-    """判断写回拒绝 result 是否属于计时 token 过期（-2054）。"""
-    return _write_error_code(result) == TOKEN_EXPIRED_CODE
 
 
 def _build_write_payload(
@@ -269,7 +249,7 @@ class PositionSync:
                 book_id=self.book.book_id,
                 status_code=status_code,
             )
-            if status_code in (401, 403) or 300 <= status_code < 400:
+            if is_auth_http_status(status_code):
                 self._mark_web_session_expired(state, is_time=is_time)
             else:
                 state.notice_level = "warning" if is_time else "error"
@@ -405,8 +385,115 @@ class PositionSync:
             return event, original is None
         local = self.store.load(self.book.account_id, self.book.book_id)
         if local is not None:
-            return PendingPosition(attempt.event_id, local, attempt.offset), True
+            same_position = (local.chapter_uid, local.anchor) == (
+                attempt.position.chapter_uid,
+                attempt.position.anchor,
+            )
+            offset = attempt.offset if same_position else self._local_position_offset(local)
+            return PendingPosition(attempt.event_id, local, offset), True
         return attempt, True
+
+    async def _adopt_if_cloud_newer(
+        self,
+        state: _SyncState,
+        event: PendingPosition,
+        cloud: CloudProgress | None,
+        *,
+        allow_no_pending: bool,
+    ) -> bool:
+        """若 cloud 较 event 更新则核实正文并采用云端进度，返回是否已采用。"""
+        if (
+            cloud is None
+            or choose_progress(
+                event.position,
+                cloud,
+                now=time(),
+                receipt=self.store.sync_receipt(self.book.account_id, self.book.book_id),
+            )
+            != "cloud"
+        ):
+            return False
+        await self._adopt_remote(state, event, cloud, allow_no_pending=allow_no_pending)
+        return True
+
+    async def _reconcile_attempt(
+        self,
+        state: _SyncState,
+        attempt: PendingPosition,
+        cloud: CloudProgress | None,
+        event: PendingPosition | None,
+        original: PendingPosition | None,
+        *,
+        manual: bool,
+        interval: TimeInterval | None,
+    ) -> tuple[PendingPosition | None, PendingPosition | None]:
+        """核实未确认旧意图 attempt，按结果完成、采用云端或有条件放弃，返回待继续同步的 (original, event)。"""
+        account, book = self.book.account_id, self.book.book_id
+        is_time = interval is not None
+        if matches_position(attempt, cloud):
+            assert cloud is not None
+            self.store.finish_attempt(attempt, cloud_fingerprint(cloud))
+            info(
+                "sync.position.completed",
+                book_id=book,
+                chapter_uid=attempt.position.chapter_uid,
+            )
+            state.notice_level = "information"
+            state.status = "同步成功"
+            if interval is not None:
+                original, event = self._latest_book_event(interval)
+            else:
+                event = self.store.pending_position(account, book)
+                original = event
+            if event is None or self._is_blocked(state, event, manual=manual, is_time=is_time):
+                return None, None
+            return original, event
+        compare_event, allow_no_pending = self._attempt_compare_event(event, original, attempt)
+        if await self._adopt_if_cloud_newer(
+            state, compare_event, cloud, allow_no_pending=allow_no_pending
+        ):
+            return None, None
+        has_new_position = (
+            compare_event.position.chapter_uid,
+            compare_event.position.anchor,
+        ) != (attempt.position.chapter_uid, attempt.position.anchor)
+        supersede_reason: str | None = None
+        if has_new_position:
+            supersede_reason = "newer_position"
+        elif interval is not None:
+            supersede_reason = "new_time_interval"
+        elif manual:
+            supersede_reason = "manual_sync"
+        if supersede_reason is None:
+            self._log_position_mismatch(
+                "sync.position.unconfirmed",
+                expected=attempt,
+                cloud=cloud,
+                reason="attempt_unmatched",
+            )
+            state.notice_level = "warning"
+            state.status = "待确认：上次写入尚未核实，未重发"
+            return None, None
+        # 严守不伪造同步回执、不删新待同步位置、不重放旧待确认时长：仅清理旧位置写入意图后继续同步。
+        self._log_position_mismatch(
+            "sync.position.attempt_superseded",
+            expected=attempt,
+            cloud=cloud,
+            reason=supersede_reason,
+        )
+        self.store.finish_attempt(attempt)
+        if event is None:
+            if (manual or has_new_position) and self.store.load(account, book) is not None:
+                event = compare_event
+                original = None
+            else:
+                if interval is None:
+                    state.status = "暂无待同步进度"
+                    state.notice_level = "information"
+                return None, None
+        if self._is_blocked(state, event, manual=manual, is_time=is_time):
+            return None, None
+        return original, event
 
     async def _sync(
         self,
@@ -471,97 +558,21 @@ class PositionSync:
         else:
             cloud = await self.provider.get_cloud_progress(self.book)
         if attempt is not None:
-            if matches_position(attempt, cloud):
-                assert cloud is not None
-                self.store.finish_attempt(attempt, cloud_fingerprint(cloud))
-                info(
-                    "sync.position.completed",
-                    book_id=book,
-                    chapter_uid=attempt.position.chapter_uid,
-                )
-                state.notice_level = "information"
-                state.status = "同步成功"
-                if interval is not None:
-                    original, event = self._latest_book_event(interval)
-                else:
-                    event = self.store.pending_position(account, book)
-                    original = event
-                if event is None:
-                    return
-                if self._is_blocked(state, event, manual=manual, is_time=is_time):
-                    return
-            else:
-                compare_event, allow_no_pending = self._attempt_compare_event(
-                    event, original, attempt
-                )
-                if (
-                    cloud is not None
-                    and choose_progress(
-                        compare_event.position,
-                        cloud,
-                        now=time(),
-                        receipt=self.store.sync_receipt(account, book),
-                    )
-                    == "cloud"
-                ):
-                    await self._adopt_remote(
-                        state,
-                        compare_event,
-                        cloud,
-                        allow_no_pending=allow_no_pending,
-                    )
-                    return
-                has_new_position = (
-                    compare_event.position.chapter_uid,
-                    compare_event.position.anchor,
-                ) != (attempt.position.chapter_uid, attempt.position.anchor)
-                supersede_reason: str | None = None
-                if has_new_position:
-                    supersede_reason = "newer_position"
-                elif interval is not None:
-                    supersede_reason = "new_time_interval"
-                elif manual:
-                    supersede_reason = "manual_sync"
-                if supersede_reason is None:
-                    self._log_position_mismatch(
-                        "sync.position.unconfirmed",
-                        expected=attempt,
-                        cloud=cloud,
-                        reason="attempt_unmatched",
-                    )
-                    state.notice_level = "warning"
-                    state.status = "待确认：上次写入尚未核实，未重发"
-                    return
-                # 严守不伪造同步回执、不删新待同步位置、不重放旧待确认时长：仅清理旧位置写入意图后继续同步。
-                self._log_position_mismatch(
-                    "sync.position.attempt_superseded",
-                    expected=attempt,
-                    cloud=cloud,
-                    reason=supersede_reason,
-                )
-                self.store.finish_attempt(attempt)
-                if event is None:
-                    if (manual or has_new_position) and self.store.load(account, book) is not None:
-                        event = compare_event
-                        original = None
-                    else:
-                        if interval is None:
-                            state.status = "暂无待同步进度"
-                            state.notice_level = "information"
-                        return
-                if self._is_blocked(state, event, manual=manual, is_time=is_time):
-                    return
+            original, event = await self._reconcile_attempt(
+                state,
+                attempt,
+                cloud,
+                event,
+                original,
+                manual=manual,
+                interval=interval,
+            )
+            if event is None:
+                return
         assert event is not None
-        if (
-            cloud is not None
-            and choose_progress(
-                event.position, cloud, now=time(), receipt=self.store.sync_receipt(account, book)
-            )
-            == "cloud"
+        if await self._adopt_if_cloud_newer(
+            state, event, cloud, allow_no_pending=interval is not None and original is None
         ):
-            await self._adopt_remote(
-                state, event, cloud, allow_no_pending=interval is not None and original is None
-            )
             return
         send_event = await self._prepare_send_event(event)
         if self._is_blocked(state, send_event, manual=manual, is_time=is_time):
@@ -607,18 +618,9 @@ class PositionSync:
                 if changed:
                     if self._is_blocked(state, latest_event, manual=manual, is_time=True):
                         return
-                    if (
-                        choose_progress(
-                            latest_event.position,
-                            cloud,
-                            now=time(),
-                            receipt=self.store.sync_receipt(account, book),
-                        )
-                        == "cloud"
+                    if await self._adopt_if_cloud_newer(
+                        state, latest_event, cloud, allow_no_pending=latest_original is None
                     ):
-                        await self._adopt_remote(
-                            state, latest_event, cloud, allow_no_pending=latest_original is None
-                        )
                         return
                     original, event = latest_original, latest_event
                     send_event = await self._prepare_send_event(event)
@@ -687,9 +689,9 @@ class PositionSync:
             )
         if result.status == "rejected":
             self.store.finish_attempt(send_event)
-            self.store.block_sync(send_event)
-            if _is_auth_rejection(result):
+            if result.is_auth_rejection:
                 raise WebSessionExpired("网页会话已失效。")
+            self.store.block_sync(send_event)
             warning(
                 "sync.position.rejected",
                 book_id=book,
@@ -939,8 +941,8 @@ class PositionSync:
             self.provider.invalidate_write_context(book_id, chapter_uid)
             if result.status != "rejected":
                 return result, send_event
-            retry_auth = _is_auth_rejection(result) and not auth_retried
-            retry_token = _is_token_expired_rejection(result) and not token_retried
+            retry_auth = result.is_auth_rejection and not auth_retried
+            retry_token = result.is_token_expired and not token_retried
             if not retry_auth and not retry_token:
                 return result, send_event
             try:

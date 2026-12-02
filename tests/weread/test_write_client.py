@@ -7,7 +7,12 @@ import pytest
 
 from weread_tui.account.credentials import Credentials
 from weread_tui.weread.client import create_web_client
-from weread_tui.weread.write_client import WriteClient, matching_account, renew_session
+from weread_tui.weread.write_client import (
+    WriteClient,
+    is_auth_http_status,
+    matching_account,
+    renew_session,
+)
 from weread_tui.weread.write_protocol import WriteContext
 
 CONTEXT = WriteContext("1", "2", 1, 7, "page-ps", "page-pc", "page-token")
@@ -128,7 +133,7 @@ async def test_failed_writes_are_classified_without_automatic_retries(
 
 
 @pytest.mark.parametrize(
-    "response_factory,expected_status,expected_http,expected_reason,expected_keys",
+    "response_factory,expected_status,expected_http,expected_reason,expected_keys,expected_auth,expected_token_expired",
     [
         (
             lambda: httpx.Response(429, json={"z_secret": "SECRET_VAL", "a_info": "SECRET_2"}),
@@ -136,6 +141,8 @@ async def test_failed_writes_are_classified_without_automatic_retries(
             429,
             "rate_limited",
             ("a_info", "z_secret"),
+            False,
+            False,
         ),
         (
             lambda: httpx.Response(302, headers={"Location": "https://weread.qq.com/login"}),
@@ -143,6 +150,8 @@ async def test_failed_writes_are_classified_without_automatic_retries(
             302,
             "auth_redirect",
             (),
+            True,
+            False,
         ),
         (
             lambda: httpx.Response(307),
@@ -150,6 +159,35 @@ async def test_failed_writes_are_classified_without_automatic_retries(
             307,
             "auth_redirect",
             (),
+            True,
+            False,
+        ),
+        (
+            lambda: httpx.Response(401),
+            "rejected",
+            401,
+            "http_auth_rejected",
+            (),
+            True,
+            False,
+        ),
+        (
+            lambda: httpx.Response(403),
+            "rejected",
+            403,
+            "http_auth_rejected",
+            (),
+            True,
+            False,
+        ),
+        (
+            lambda: httpx.Response(400),
+            "rejected",
+            400,
+            "http_client_rejected",
+            (),
+            False,
+            False,
         ),
         (
             lambda: httpx.Response(200, json={}),
@@ -157,6 +195,8 @@ async def test_failed_writes_are_classified_without_automatic_retries(
             200,
             "empty_json_object",
             (),
+            False,
+            False,
         ),
         (
             lambda: httpx.Response(200, json={"zKey": "SECRET_VAL", "aKey": "TOKEN_VAL"}),
@@ -164,6 +204,8 @@ async def test_failed_writes_are_classified_without_automatic_retries(
             200,
             "missing_succ",
             ("aKey", "zKey"),
+            False,
+            False,
         ),
         (
             lambda: httpx.Response(200, json={"succ": 1, "extra": "SECRET_VAL"}),
@@ -171,6 +213,8 @@ async def test_failed_writes_are_classified_without_automatic_retries(
             200,
             "confirmed",
             ("extra", "succ"),
+            False,
+            False,
         ),
         (
             lambda: httpx.Response(200, json={"errCode": -2012, "errMsg": "SECRET_MSG"}),
@@ -178,6 +222,8 @@ async def test_failed_writes_are_classified_without_automatic_retries(
             200,
             "auth_error_code",
             ("errCode", "errMsg"),
+            True,
+            False,
         ),
         (
             lambda: httpx.Response(200, json={"errCode": -2054, "detail": "SECRET_TOKEN"}),
@@ -185,6 +231,8 @@ async def test_failed_writes_are_classified_without_automatic_retries(
             200,
             "token_expired",
             ("detail", "errCode"),
+            False,
+            True,
         ),
         (
             lambda: httpx.Response(200, json={"errCode": -9999, "errMsg": "SECRET_ERR"}),
@@ -192,6 +240,8 @@ async def test_failed_writes_are_classified_without_automatic_retries(
             200,
             "service_error_code",
             ("errCode", "errMsg"),
+            False,
+            False,
         ),
         (
             lambda: httpx.Response(200, json={"succ": 0, "msg": "SECRET_FAIL"}),
@@ -199,6 +249,8 @@ async def test_failed_writes_are_classified_without_automatic_retries(
             200,
             "succ_false",
             ("msg", "succ"),
+            False,
+            False,
         ),
     ],
 )
@@ -208,8 +260,10 @@ async def test_write_result_classifies_429_3xx_and_exposes_sanitized_reason_and_
     expected_http: int,
     expected_reason: str,
     expected_keys: tuple[str, ...],
+    expected_auth: bool,
+    expected_token_expired: bool,
 ) -> None:
-    """HTTP 429 归类为未发送，3xx 归类为认证失效拒绝，WriteResult 仅暴露脱敏原因与排序顶层键。"""
+    """HTTP 429 归类为未发送，3xx/401/403 归类为认证失效拒绝，WriteResult 仅暴露脱敏原因与排序顶层键。"""
     assert callable(response_factory)
 
     def respond(_request: httpx.Request) -> httpx.Response:
@@ -224,6 +278,11 @@ async def test_write_result_classifies_429_3xx_and_exposes_sanitized_reason_and_
     assert result.http_status == expected_http
     assert result.reason == expected_reason
     assert result.response_keys == expected_keys
+    assert result.is_auth_rejection is expected_auth
+    assert result.is_token_expired is expected_token_expired
+    assert is_auth_http_status(expected_http) is (
+        expected_http in (401, 403) or 300 <= expected_http < 400
+    )
     rendered = repr(result)
     for secret in (
         "SECRET_VAL",

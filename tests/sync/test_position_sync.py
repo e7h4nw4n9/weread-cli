@@ -1738,3 +1738,63 @@ async def test_blocked_position_unblocks_on_page_flip_chapter_switch_and_clears_
     assert adopted.status == "已采用较新云端位置"
     assert store.sync_blocked(blocked_ch3) is False
     await provider.aclose()
+
+
+async def test_no_pending_stale_attempt_with_newer_blocked_local_uses_local_offset_without_refetch(
+    tmp_path: Path,
+) -> None:
+    """无 pending 仅存旧 attempt 且本地已推进到被拒新位置时，应按本地位置偏移命中阻塞而不误用旧偏移或重拉正文。"""
+    import time
+
+    import httpx
+
+    from weread_tui.account.credentials import Credentials
+    from weread_tui.sync.models import PendingPosition
+    from weread_tui.sync.position_sync import PositionSync
+    from weread_tui.weread.constants import GATEWAY
+    from weread_tui.weread.provider import WereadProvider
+
+    book = Book("reader", "1", "书")
+    # 故意标记 from_cache=True：若阻塞检查误用旧 attempt.offset 漏判，
+    # 后续 _prepare_send_event 会因无法信任缓存正文而额外发起目录与章节拉取请求。
+    doc = ChapterDocument(book, Chapter("2", "二章"), "甲😀乙丙丁", "txt", from_cache=True)
+    prepared = prepare_document(doc.source, "txt")
+    stamp = time.time() - 120
+    cloud: dict[str, int | float] = {
+        "chapterUid": 2,
+        "chapterOffset": 0,
+        "updateTime": stamp - 120,
+        "progress": 20,
+    }
+    requests: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """记录所有出站请求；只允许核实旧 attempt 的单次云端进度查询。"""
+        requests.append(f"{request.method} {request.url.path}")
+        if str(request.url) == GATEWAY:
+            return httpx.Response(200, json={"bookId": "1", "book": cloud})
+        raise AssertionError(f"不应触发额外网络请求: {request.method} {request.url}")
+
+    store = ProgressStore(tmp_path / "progress.sqlite3")
+    pos_old = store.save(doc, prepared.anchor_from_source(1), updated_at=stamp - 60)
+    stale_attempt = PendingPosition("stale-attempt", pos_old, 1)
+    store.start_attempt(stale_attempt)
+    # 推进到本地更新位置（"丙" 的 UTF-16 源偏移为 4）且不写入 pending，并预设该位置被服务拒绝阻塞。
+    pos_new = store.save(doc, prepared.anchor_from_source(3), updated_at=stamp)
+    store.block_sync(PendingPosition("blocked-new", pos_new, 4))
+    assert store.pending_position("reader", "1") is None
+    assert store.pending_position("reader", "1", attempt=True) == stale_attempt
+
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="session", api_key="key"),
+        httpx.MockTransport(respond),
+    )
+    sync = PositionSync(provider, store, book)
+    sync.attach(doc)
+
+    outcome = await sync.sync()
+    assert outcome.notice_level == "error"
+    assert "服务拒绝" in outcome.status
+    assert store.pending_position("reader", "1", attempt=True) is None
+    assert requests == ["POST /api/agent/gateway"]
+    await provider.aclose()

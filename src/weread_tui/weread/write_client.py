@@ -14,6 +14,41 @@ from weread_tui.weread.write_protocol import WriteContext
 AUTH_ERROR_CODES = frozenset({-2010, -2012, -2013})
 TOKEN_EXPIRED_CODE = -2054
 
+WriteReason = Literal[
+    "",
+    "connect_timeout",
+    "pool_timeout",
+    "connect_error",
+    "read_timeout",
+    "write_timeout",
+    "timeout",
+    "request_error",
+    "rate_limited",
+    "auth_redirect",
+    "http_auth_rejected",
+    "http_client_rejected",
+    "http_server_error",
+    "http_unexpected_status",
+    "invalid_json",
+    "non_object_json",
+    "auth_error_code",
+    "token_expired",
+    "service_error_code",
+    "succ_false",
+    "confirmed",
+    "empty_json_object",
+    "missing_identifier",
+    "missing_succ",
+]
+_AUTH_REJECTION_REASONS: frozenset[WriteReason] = frozenset(
+    {"auth_redirect", "http_auth_rejected", "auth_error_code"}
+)
+
+
+def is_auth_http_status(status_code: int) -> bool:
+    """判断 HTTP 状态码 status_code 是否属于网页会话认证失效（3xx、401 或 403）。"""
+    return status_code in (401, 403) or 300 <= status_code < 400
+
 
 async def renew_session(client: httpx.AsyncClient, target_path: str) -> dict[str, Any]:
     """使用 client 单次执行官网正常续期；target_path 为待验证接口，返回回执并保留响应 Cookie。"""
@@ -54,7 +89,7 @@ def _response_keys(response: httpx.Response) -> tuple[str, ...]:
     return _sorted_keys(parsed) if isinstance(parsed, dict) else ()
 
 
-def _not_sent_reason(error: httpx.RequestError) -> str:
+def _not_sent_reason(error: httpx.RequestError) -> WriteReason:
     """将发送前连接异常归类为固定脱敏原因标签。"""
     if isinstance(error, httpx.ConnectTimeout):
         return "connect_timeout"
@@ -63,7 +98,7 @@ def _not_sent_reason(error: httpx.RequestError) -> str:
     return "connect_error"
 
 
-def _unknown_request_reason(error: httpx.RequestError) -> str:
+def _unknown_request_reason(error: httpx.RequestError) -> WriteReason:
     """将发送后结果不明的网络异常归类为固定脱敏原因标签。"""
     if isinstance(error, httpx.ReadTimeout):
         return "read_timeout"
@@ -84,8 +119,18 @@ class WriteResult:
     status: Literal["confirmed", "rejected", "not_sent", "unknown"]
     data: dict[str, Any] = field(default_factory=dict, repr=False)
     http_status: int | None = None
-    reason: str = ""
+    reason: WriteReason = ""
     response_keys: tuple[str, ...] = ()
+
+    @property
+    def is_auth_rejection(self) -> bool:
+        """返回本次写回结果是否属于明确认证失效拒绝（HTTP 3xx/401/403 或 -2010/-2012/-2013）。"""
+        return self.status == "rejected" and self.reason in _AUTH_REJECTION_REASONS
+
+    @property
+    def is_token_expired(self) -> bool:
+        """返回本次写回结果是否属于计时 token 过期拒绝（-2054）。"""
+        return self.status == "rejected" and self.reason == "token_expired"
 
 
 class WriteClient:
@@ -154,6 +199,7 @@ class WriteClient:
         keys = _sorted_keys(data)
         err_code = data.get("errCode", data.get("errcode", 0))
         if err_code or data.get("succ") in (0, False):
+            reason: WriteReason
             if err_code in AUTH_ERROR_CODES:
                 reason = "auth_error_code"
             elif err_code == TOKEN_EXPIRED_CODE:
@@ -168,6 +214,7 @@ class WriteClient:
             return WriteResult(
                 "confirmed", data, status_code, reason="confirmed", response_keys=keys
             )
+        unknown_reason: WriteReason
         if not data:
             unknown_reason = "empty_json_object"
         elif identifier:

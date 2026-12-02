@@ -27,7 +27,7 @@
 
 ### 3. 修订 ADR-0004 / ADR-0006：拒绝阻塞指纹与精准错误分类
 
-- **拒绝阻塞指纹边界**：`block_sync` 按被服务明确拒绝的具体事件序列化指纹（`event.encode()`）记录阻塞，仅阻止同一事件被自动重复提交，不阻碍后续新阅读或用户按 `s` 手动重试。
+- **拒绝阻塞指纹边界**：`block_sync` 仅对**非认证失效**的服务明确拒绝按稳定位置指纹（`PositionFingerprint.encode()`，包含 `account_id`、`book_id`、`chapter_uid`、`offset` 与 `anchor`，忽略随机 `event_id` 与 `updated_at`）记录阻塞，并兼容读取既有本地库中旧格式 `PendingPosition.encode()` 阻塞记录；仅阻止同一位置被自动重复提交（含无待同步位置时的后续自动纯时长同步，命中阻塞时直接转本地保留且不滚回、不重打服务端），不阻碍翻页/切章后的新位置或用户按 `s` 手动重试；认证失效拒绝（HTTP 3xx/401/403 或 `-2010/-2012/-2013`）直接触发网页会话失效而不写入阻塞指纹，避免重登后同位置自动补传与纯时长同步误受阻；核实成功写入回执或采用云端进度时自动清理陈旧阻塞记录。
 - **HTTP 429 归类为明确未发送（`not_sent`）**：限流响应不视为服务永久拒绝，不写入拒绝阻塞指纹；时长结算原子撤回位置与时长意图，在仍处于活跃阅读期时无损滚回在线秒数并触发 60 秒自动重试退避。
 - **HTTP 3xx 归类为认证失效拒绝（`rejected`, `reason="auth_redirect"`）**：写回接口禁用自动重定向（`follow_redirects=False`），3xx 与 401/403/`-2010/-2012/-2013` 一并走至多一次受控续期重试（含前后双次 `matching_account` 核对）；再次遇 3xx 或续期接口自身返回 3xx 时标记**网页会话**失效且不滚回时长。
 - **跨账号响应不匹配专用异常穿透**：`WebSessionState.capture` 在检测到响应下发异账号 `wr_vid` 时抛出继承自 `httpx.RequestError` 的专用异常 `ResponseAccountMismatch`；`WriteClient` 显式放行不吞并，`PositionSync` 捕获后立即标记**网页会话**失效（已发出的时长区间仍保底记为 `unknown` 且不覆写会话失效错误提示）；只读链路既有 `except httpx.RequestError` 处理逻辑（转为 `ChapterUnavailable`）完全保持兼容。

@@ -1791,3 +1791,150 @@ async def test_no_pending_consecutive_pure_time_sync_blocked_falls_back_to_local
     assert resumed.time_status == "accepted"
     assert len(writes) == 3
     await provider.aclose()
+
+
+@pytest.mark.parametrize(
+    "rejection_kind",
+    ["http-302", "http-401", "http-403", "err-2012", "token-2054-session-expired"],
+)
+async def test_auth_rejection_does_not_write_block_and_relogin_auto_sync_succeeds(
+    tmp_path: Path,
+    rejection_kind: str,
+) -> None:
+    """HTTP 3xx/401/403 与认证/token 失效拒绝触发会话失效时不写阻塞指纹，重登后同位置自动同步与纯时长同步均成功。"""
+    from weread_tui.sync.models import PendingPosition
+
+    book = Book("reader", "1", "书")
+    document = ChapterDocument(book, Chapter("2", "章"), "甲😀乙丙", "txt", verified_online=True)
+    anchor = prepare_document(document.source, "txt").anchor_from_source(2)
+    stamp = time() - 60
+    cloud: dict[str, int | float] = {
+        "chapterUid": 2,
+        "chapterOffset": 0,
+        "updateTime": stamp - 120,
+        "progress": 17,
+    }
+    session_expired = True
+    token_refresh_hits = 0
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """session_expired 为真时按 rejection_kind 注入认证失效拒绝，重登切换后正常放行写回。"""
+        nonlocal token_refresh_hits
+        if request.url.path == "/api/agent/gateway":
+            return httpx.Response(200, json={"bookId": "1", "book": dict(cloud)})
+        if request.url.path == "/api/skills/apikeyGet":
+            return httpx.Response(200, json={"apikey": "key"})
+        if request.url.path == "/web/login/renewal":
+            return httpx.Response(200, json={"succ": 1})
+        if request.method == "GET":
+            if session_expired and rejection_kind == "token-2054-session-expired":
+                token_refresh_hits += 1
+                if token_refresh_hits >= 2:
+                    return httpx.Response(401)
+            state = {
+                "reader": {
+                    "psvts": "state-1",
+                    "bookInfo": {"bookId": "1", "version": 3},
+                    "currentChapter": {"chapterUid": 2, "chapterIdx": 1},
+                    "token": "token-1",
+                }
+            }
+            return httpx.Response(
+                200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
+            )
+        if session_expired:
+            if rejection_kind == "http-302":
+                return httpx.Response(302, headers={"Location": "https://weread.qq.com/login"})
+            if rejection_kind == "http-401":
+                return httpx.Response(401)
+            if rejection_kind == "http-403":
+                return httpx.Response(403)
+            if rejection_kind == "err-2012":
+                return httpx.Response(200, json={"errCode": -2012})
+            return httpx.Response(200, json={"errCode": -2054})
+        body = json.loads(request.content)
+        cloud.update(chapterOffset=int(body["co"]), updateTime=time())
+        return httpx.Response(200, json={"succ": 1})
+
+    store = ProgressStore(tmp_path / "progress.sqlite3")
+    expired_provider = WereadProvider(
+        Credentials(vid="reader", skey="old-session", api_key="key"),
+        httpx.MockTransport(respond),
+    )
+    expired_sync = PositionSync(expired_provider, store, book)
+    saved = expired_sync.record(document, anchor, updated_at=stamp)
+    pending = store.pending_position("reader", "1")
+    assert pending is not None
+
+    # 1. 有待同步位置时遇认证失效拒绝 -> 标记会话失效，但绝不写入位置指纹阻塞。
+    if rejection_kind == "token-2054-session-expired":
+        store.time_checkpoint(
+            "s1",
+            TimeInterval("iv-exp-1", "reader", "1", "2", 60.0, json.dumps(asdict(anchor))),
+        )
+        first_expired = await expired_sync.settle_time("iv-exp-1", lambda: True)
+        assert first_expired.time_status == "local"
+    else:
+        first_expired = await expired_sync.sync()
+    assert first_expired.authentication_expired is True
+    assert first_expired.notice_level == "error"
+    assert store.pending_position("reader", "1", attempt=True) is None
+    assert store.sync_blocked(pending) is False
+    await expired_provider.aclose()
+
+    # 2. 用户重登后（全新会话，不手动按 s）：同位置自动位置同步与后续自动纯时长同步均直接成功。
+    session_expired = False
+    relogin_provider = WereadProvider(
+        Credentials(vid="reader", skey="fresh-session", api_key="key"),
+        httpx.MockTransport(respond),
+    )
+    relogin_sync = PositionSync(relogin_provider, store, book)
+    relogin_sync.attach(document)
+    auto_pos = await relogin_sync.sync()
+    assert auto_pos.status == "同步成功"
+    assert auto_pos.authentication_expired is False
+    assert store.pending_position("reader", "1") is None
+
+    store.time_checkpoint(
+        "s1",
+        TimeInterval("iv-relogin-1", "reader", "1", "2", 60.0, json.dumps(asdict(anchor))),
+    )
+    auto_time = await relogin_sync.settle_time("iv-relogin-1", lambda: True)
+    assert auto_time.time_status == "accepted"
+    assert auto_time.status == "同步成功"
+    await relogin_provider.aclose()
+
+    # 3. 无待同步位置的纯时长同步再遇认证失效拒绝 -> 同样不写阻塞，重登后同位置自动纯时长同步成功。
+    session_expired = True
+    token_refresh_hits = 0
+    expired_provider2 = WereadProvider(
+        Credentials(vid="reader", skey="expired-again", api_key="key"),
+        httpx.MockTransport(respond),
+    )
+    expired_sync2 = PositionSync(expired_provider2, store, book)
+    expired_sync2.attach(document)
+    store.time_checkpoint(
+        "s1",
+        TimeInterval("iv-exp-pure", "reader", "1", "2", 60.0, json.dumps(asdict(anchor))),
+    )
+    pure_expired = await expired_sync2.settle_time("iv-exp-pure", lambda: True)
+    assert pure_expired.authentication_expired is True
+    assert pure_expired.time_status == "local"
+    assert store.sync_blocked(PendingPosition("probe", saved, 3)) is False
+    await expired_provider2.aclose()
+
+    session_expired = False
+    relogin_provider2 = WereadProvider(
+        Credentials(vid="reader", skey="fresh-session-2", api_key="key"),
+        httpx.MockTransport(respond),
+    )
+    relogin_sync2 = PositionSync(relogin_provider2, store, book)
+    relogin_sync2.attach(document)
+    store.time_checkpoint(
+        "s1",
+        TimeInterval("iv-relogin-pure", "reader", "1", "2", 60.0, json.dumps(asdict(anchor))),
+    )
+    pure_recovered = await relogin_sync2.settle_time("iv-relogin-pure", lambda: True)
+    assert pure_recovered.time_status == "accepted"
+    assert pure_recovered.status == "同步成功"
+    await relogin_provider2.aclose()
