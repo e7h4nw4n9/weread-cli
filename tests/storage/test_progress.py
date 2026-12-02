@@ -1,10 +1,13 @@
 """通过真实 SQLite 文件验证本地阅读记录。"""
 
+import json
+import sqlite3
 from pathlib import Path
 
 from weread_tui.core.models import Book, Chapter, ChapterDocument
 from weread_tui.core.positions import ContentAnchor
 from weread_tui.storage.progress import ProgressStore
+from weread_tui.sync.models import PendingPosition, ReadingProgress
 
 
 def test_position_survives_reopening_database_and_accounts_are_isolated(tmp_path: Path) -> None:
@@ -37,3 +40,155 @@ def test_latest_chapter_and_previous_content_versions_remain_available(tmp_path:
     assert store.load("alice", "book", "first", first.revision) == old
     latest = store.load("alice", "book")
     assert latest is not None and latest.anchor.revision == changed.revision
+
+
+def test_block_sync_matches_by_position_fingerprint_ignoring_event_id_and_timestamp(
+    tmp_path: Path,
+) -> None:
+    """拒绝阻塞按账号、书籍、章节、源偏移与锚点持久化并匹配，忽略事件标识与时间戳。"""
+    path = tmp_path / "progress.sqlite3"
+    store = ProgressStore(path)
+    anchor = ContentAnchor("t0", 2, "rev-1")
+    blocked_event = PendingPosition(
+        "evt-1",
+        ReadingProgress("alice", "book-1", "ch-2", anchor, 100.0),
+        12,
+    )
+    store.block_sync(blocked_event)
+
+    reopened = ProgressStore(path)
+    same_position_other_event = PendingPosition(
+        "iv-random-99",
+        ReadingProgress("alice", "book-1", "ch-2", anchor, 999.5),
+        12,
+    )
+    assert reopened.sync_blocked(same_position_other_event) is True
+
+    # 持久化载荷不应包含随机事件标识或阅读时间戳。
+    with sqlite3.connect(path) as conn:
+        raw = conn.execute(
+            "SELECT payload FROM position_sync WHERE account_id=? AND book_id=? AND kind='blocked'",
+            ("alice", "book-1"),
+        ).fetchone()
+    assert raw is not None
+    payload = json.loads(str(raw[0]))
+    assert "event_id" not in payload
+    assert "updated_at" not in payload
+
+    # 任一位置指纹维度变化均不再命中旧阻塞记录。
+    variants = [
+        PendingPosition("evt-2", ReadingProgress("alice", "book-1", "ch-2", anchor, 100.0), 13),
+        PendingPosition(
+            "evt-2",
+            ReadingProgress("alice", "book-1", "ch-2", ContentAnchor("t0", 3, "rev-1"), 100.0),
+            12,
+        ),
+        PendingPosition(
+            "evt-2",
+            ReadingProgress("alice", "book-1", "ch-2", ContentAnchor("t1", 2, "rev-1"), 100.0),
+            12,
+        ),
+        PendingPosition(
+            "evt-2",
+            ReadingProgress("alice", "book-1", "ch-2", ContentAnchor("t0", 2, "rev-2"), 100.0),
+            12,
+        ),
+        PendingPosition("evt-2", ReadingProgress("alice", "book-1", "ch-3", anchor, 100.0), 12),
+        PendingPosition("evt-2", ReadingProgress("alice", "book-2", "ch-2", anchor, 100.0), 12),
+        PendingPosition("evt-2", ReadingProgress("bob", "book-1", "ch-2", anchor, 100.0), 12),
+    ]
+    for candidate in variants:
+        assert reopened.sync_blocked(candidate) is False
+
+
+def test_sync_blocked_is_backward_compatible_with_legacy_pending_position_payload(
+    tmp_path: Path,
+) -> None:
+    """旧库中直接写入 PendingPosition.encode() 的阻塞记录无需迁移即可按位置指纹匹配。"""
+    path = tmp_path / "legacy.sqlite3"
+    store = ProgressStore(path)
+    anchor = ContentAnchor("t0", 4, "rev-legacy")
+    legacy_event = PendingPosition(
+        "old-evt-id",
+        ReadingProgress("alice", "book-1", "ch-5", anchor, 500.0),
+        20,
+    )
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "INSERT INTO position_sync VALUES (?, ?, ?, ?)",
+            ("alice", "book-1", "blocked", legacy_event.encode()),
+        )
+        conn.commit()
+
+    same_pos = PendingPosition(
+        "new-interval-id",
+        ReadingProgress("alice", "book-1", "ch-5", anchor, 888.0),
+        20,
+    )
+    moved_pos = PendingPosition(
+        "new-interval-id",
+        ReadingProgress("alice", "book-1", "ch-5", ContentAnchor("t0", 5, "rev-legacy"), 888.0),
+        24,
+    )
+    assert store.sync_blocked(same_pos) is True
+    assert store.sync_blocked(moved_pos) is False
+
+    # 损坏载荷安全降级为未阻塞，不抛出异常。
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE position_sync SET payload=? WHERE account_id=? AND book_id=? AND kind='blocked'",
+            ("{not-json", "alice", "book-1"),
+        )
+        conn.commit()
+    assert store.sync_blocked(same_pos) is False
+
+
+def test_finish_attempt_with_receipt_and_adopt_cloud_clear_stale_blocked_record(
+    tmp_path: Path,
+) -> None:
+    """核实写入（带回执）或采用云端进度后清理陈旧阻塞记录；无回执清理意图不误删阻塞。"""
+    store = ProgressStore(tmp_path / "cleanup.sqlite3")
+    book = Book("alice", "book-1", "书")
+    doc = ChapterDocument(book, Chapter("ch-2", "二章"), "甲乙丙丁", "txt")
+    anchor = ContentAnchor("t0", 1, doc.revision)
+    store.save(doc, anchor, updated_at=100.0, sync_offset=1)
+    pending = store.pending_position("alice", "book-1")
+    assert pending is not None
+
+    # 1. 写入拒绝阻塞后，无回执的 finish_attempt 不得清理阻塞；带回执核实后原子清理。
+    store.block_sync(pending)
+    assert store.sync_blocked(pending) is True
+    store.start_attempt(pending)
+    store.finish_attempt(pending)
+    assert store.sync_blocked(pending) is True
+    store.start_attempt(pending)
+    store.finish_attempt(pending, "ch-2:1:100")
+    assert store.sync_blocked(pending) is False
+
+    # 2. 存在 pending 时采用云端进度，原子清理阻塞记录。
+    store.save(doc, anchor, updated_at=120.0, sync_offset=1)
+    pending2 = store.pending_position("alice", "book-1")
+    assert pending2 is not None
+    store.block_sync(pending2)
+    cloud_doc = ChapterDocument(book, Chapter("ch-3", "三章"), "戊己庚", "txt")
+    cloud_anchor = ContentAnchor("t0", 2, cloud_doc.revision)
+    assert store.adopt_cloud(pending2, cloud_doc, cloud_anchor, 200.0) is True
+    assert store.sync_blocked(pending2) is False
+
+    # 3. 无 pending 时采用云端进度（allow_no_pending=True），同样清理阻塞记录。
+    saved = store.load("alice", "book-1")
+    assert saved is not None
+    no_pending_event = PendingPosition("iv-1", saved, 2)
+    store.block_sync(no_pending_event)
+    assert store.sync_blocked(no_pending_event) is True
+    assert (
+        store.adopt_cloud(
+            no_pending_event,
+            cloud_doc,
+            ContentAnchor("t0", 3, cloud_doc.revision),
+            260.0,
+            allow_no_pending=True,
+        )
+        is True
+    )
+    assert store.sync_blocked(no_pending_event) is False

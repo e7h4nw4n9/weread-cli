@@ -1622,3 +1622,119 @@ async def test_unconfirmed_and_superseded_logs_carry_sanitized_diagnostics_witho
     assert unconfirmed[2]["expected_offset"] == 6
     assert unconfirmed[2]["cloud_chapter_uid"] == "2"
     assert unconfirmed[2]["cloud_offset"] == 1
+
+
+async def test_blocked_position_unblocks_on_page_flip_chapter_switch_and_clears_on_adopt(
+    tmp_path: Path,
+) -> None:
+    """翻页或切章产生新位置不再命中旧阻塞，核实成功或手动重试采用云端后清理陈旧阻塞记录。"""
+    import json
+    import time
+
+    import httpx
+
+    from weread_tui.account.credentials import Credentials
+    from weread_tui.sync.position_sync import PositionSync
+    from weread_tui.weread.chapter_protocol import encode_id
+    from weread_tui.weread.constants import GATEWAY
+    from weread_tui.weread.provider import WereadProvider
+
+    book = Book("reader", "1", "书")
+    doc2 = ChapterDocument(book, Chapter("2", "二章"), "甲乙丙丁戊", "txt")
+    doc3 = ChapterDocument(book, Chapter("3", "三章"), "己庚辛壬癸", "txt")
+    prep2 = prepare_document(doc2.source, "txt")
+    prep3 = prepare_document(doc3.source, "txt")
+    stamp = time.time() - 300
+    cloud: dict[str, int | float] = {
+        "chapterUid": 2,
+        "chapterOffset": 0,
+        "updateTime": stamp - 120,
+        "progress": 20,
+    }
+    reject_writes = True
+    writes: list[dict[str, object]] = []
+    encoded_ch3 = encode_id("3")
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """受控网关与写回桩，按阶段切换拒绝或云端领先。"""
+        if str(request.url) == GATEWAY:
+            return httpx.Response(200, json={"bookId": "1", "book": cloud})
+        if request.url.path == "/api/skills/apikeyGet":
+            return httpx.Response(200, json={"apikey": "key"})
+        if request.url.path == "/web/login/renewal":
+            return httpx.Response(200, json={"succ": 1})
+        if request.method == "GET":
+            uid = 3 if request.url.path.endswith(f"k{encoded_ch3}") else 2
+            state = {
+                "reader": {
+                    "psvts": f"state-{uid}",
+                    "bookInfo": {"bookId": "1", "version": 3},
+                    "currentChapter": {"chapterUid": uid, "chapterIdx": uid - 1},
+                }
+            }
+            return httpx.Response(
+                200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
+            )
+        body = json.loads(request.content)
+        writes.append(body)
+        if reject_writes:
+            return httpx.Response(200, json={"succ": 0})
+        cloud.update(
+            chapterUid=3 if body["c"] == encoded_ch3 else 2,
+            chapterOffset=int(body["co"]),
+            updateTime=time.time(),
+        )
+        return httpx.Response(200, json={"succ": 1})
+
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="session", api_key="key"),
+        httpx.MockTransport(respond),
+    )
+    store = ProgressStore(tmp_path / "progress.sqlite3")
+    sync = PositionSync(provider, store, book)
+    sync.attach(doc2)
+    sync.attach(doc3)
+
+    # 1. 第 2 章位置 1 触发拒绝阻塞；同位置自动重试不重打服务端。
+    sync.record(doc2, prep2.anchor_from_source(1), updated_at=stamp)
+    blocked_p1 = store.pending_position("reader", "1")
+    assert blocked_p1 is not None
+    assert "服务拒绝" in (await sync.sync()).status
+    assert store.sync_blocked(blocked_p1) is True
+    assert len(writes) == 1
+    assert "服务拒绝" in (await sync.sync()).status
+    assert len(writes) == 1
+
+    # 2. 同章翻页到位置 3 -> 不再命中旧阻塞，核实成功后清理陈旧阻塞记录。
+    reject_writes = False
+    sync.record(doc2, prep2.anchor_from_source(3), updated_at=stamp + 10)
+    assert (await sync.sync()).status == "同步成功"
+    assert len(writes) == 2
+    assert store.sync_blocked(blocked_p1) is False
+
+    # 3. 再次在位置 3 触发拒绝，随后切章到第 3 章位置 2 -> 不再命中旧阻塞并核实清理。
+    reject_writes = True
+    sync.record(doc2, prep2.anchor_from_source(3), updated_at=stamp + 20)
+    blocked_p3 = store.pending_position("reader", "1")
+    assert blocked_p3 is not None
+    await sync.sync()
+    assert store.sync_blocked(blocked_p3) is True
+    reject_writes = False
+    sync.record(doc3, prep3.anchor_from_source(2), updated_at=stamp + 30)
+    assert (await sync.sync()).status == "同步成功"
+    assert len(writes) == 4
+    assert store.sync_blocked(blocked_p3) is False
+
+    # 4. 第 3 章位置 2 再次触发拒绝，随后他端云端更晚 -> 手动按 s 越过阻塞并采用云端，清理陈旧阻塞记录。
+    reject_writes = True
+    sync.record(doc3, prep3.anchor_from_source(2), updated_at=stamp + 40)
+    blocked_ch3 = store.pending_position("reader", "1")
+    assert blocked_ch3 is not None
+    await sync.sync()
+    assert store.sync_blocked(blocked_ch3) is True
+    cloud.update(chapterUid=3, chapterOffset=4, updateTime=stamp + 200)
+    adopted = await sync.sync(manual=True)
+    assert adopted.remote is not None
+    assert adopted.status == "已采用较新云端位置"
+    assert store.sync_blocked(blocked_ch3) is False
+    await provider.aclose()

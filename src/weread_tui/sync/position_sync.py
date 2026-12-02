@@ -43,6 +43,7 @@ from weread_tui.weread.write_protocol import (
 )
 
 _LOCAL_FALLBACK_STATUS = "时长未上传：当前区间已本地保留"
+_BLOCKED_LOCAL_STATUS = "时长未上传：当前位置曾被服务拒绝，已转为本地保留，翻页或按 s 重试"
 _UPLOAD_FAILED_LOCAL_STATUS = "时长上传失败：本地记录保留"
 _ROLLED_BACK_STATUS = "时长暂未上传：已滚回本次累计，稍后重试"
 _READBACK_RECHECK_DELAY_SECONDS = 0.3
@@ -58,6 +59,7 @@ class _SyncState:
     authentication_expired: bool = False
     key_expired: bool = False
     time_status: TimeSettlementStatus | None = None
+    blocked: bool = False
 
     def to_outcome(self) -> SyncOutcome:
         """生成不可变同步结果对象，彻底隔离后续翻页或其他调用。"""
@@ -328,6 +330,7 @@ class PositionSync:
                 and state.remote is None
                 and not state.authentication_expired
                 and not state.key_expired
+                and not state.blocked
                 and self.store.delete_current_time_interval(interval_id)
             ):
                 on_rollback(saved.seconds)
@@ -415,6 +418,7 @@ class PositionSync:
     ) -> None:
         """读取回执、比较真实时间，再使用已验证的位置报文写入一次。"""
         account, book = self.book.account_id, self.book.book_id
+        is_time = interval is not None
         attempt = self.store.pending_position(account, book, attempt=True)
         if interval is not None:
             original, event = self._latest_book_event(interval)
@@ -426,7 +430,11 @@ class PositionSync:
                 state.status = "暂无待同步进度"
                 state.notice_level = "information"
             return
-        if attempt is None and event is not None and self._is_blocked(state, event, manual=manual):
+        if (
+            attempt is None
+            and event is not None
+            and self._is_blocked(state, event, manual=manual, is_time=is_time)
+        ):
             return
         require_timing_token = interval is not None
         prefetched_context: WriteContext | BaseException | None = None
@@ -480,7 +488,7 @@ class PositionSync:
                     original = event
                 if event is None:
                     return
-                if self._is_blocked(state, event, manual=manual):
+                if self._is_blocked(state, event, manual=manual, is_time=is_time):
                     return
             else:
                 compare_event, allow_no_pending = self._attempt_compare_event(
@@ -541,7 +549,7 @@ class PositionSync:
                             state.status = "暂无待同步进度"
                             state.notice_level = "information"
                         return
-                if self._is_blocked(state, event, manual=manual):
+                if self._is_blocked(state, event, manual=manual, is_time=is_time):
                     return
         assert event is not None
         if (
@@ -556,6 +564,8 @@ class PositionSync:
             )
             return
         send_event = await self._prepare_send_event(event)
+        if self._is_blocked(state, send_event, manual=manual, is_time=is_time):
+            return
         if cloud is None or cloud.percentage is None:
             raise ValueError("云端缺少可沿用的实际百分比，未猜测写入。")
         client = self.provider.web_client()
@@ -595,7 +605,7 @@ class PositionSync:
                     return
                 changed = latest_original != original or latest_event.position != event.position
                 if changed:
-                    if self._is_blocked(state, latest_event, manual=manual):
+                    if self._is_blocked(state, latest_event, manual=manual, is_time=True):
                         return
                     if (
                         choose_progress(
@@ -612,6 +622,8 @@ class PositionSync:
                         return
                     original, event = latest_original, latest_event
                     send_event = await self._prepare_send_event(event)
+                    if self._is_blocked(state, send_event, manual=manual, is_time=True):
+                        return
                 if context_ready is not None and not changed:
                     break
                 if (
@@ -717,14 +729,44 @@ class PositionSync:
             state.notice_level = "warning"
             state.status = "待确认：云端尚未匹配，未重发"
 
-    def _is_blocked(self, state: _SyncState, event: PendingPosition, *, manual: bool) -> bool:
+    def _is_blocked(
+        self,
+        state: _SyncState,
+        event: PendingPosition,
+        *,
+        manual: bool,
+        is_time: bool = False,
+    ) -> bool:
         """检查 event 是否命中上次拒绝阻塞标记；manual 为真时允许越过阻塞并重试。"""
         if not manual and self.store.sync_blocked(event):
-            warning("sync.position.blocked", book_id=self.book.book_id)
-            state.notice_level = "error"
-            state.status = "同步失败：服务拒绝，等待手动重试；本地记录保留"
+            state.blocked = True
+            warning(
+                "sync.reading_time.blocked" if is_time else "sync.position.blocked",
+                book_id=self.book.book_id,
+            )
+            if is_time:
+                state.notice_level = "warning"
+                state.status = _BLOCKED_LOCAL_STATUS
+            else:
+                state.notice_level = "error"
+                state.status = "同步失败：服务拒绝，等待手动重试；本地记录保留"
             return True
         return False
+
+    def _local_position_offset(self, position: ReadingProgress) -> int:
+        """优先用已附着或已缓存的同版本正文计算位置源偏移，避免无待同步位置时恒落为 0。"""
+        document = self.documents.get(position.chapter_uid)
+        if document is None and not self.provider.using_cache:
+            document = self.provider.load_cached_chapter(self.book, position.chapter_uid)
+        if document is None:
+            return 0
+        prepared = prepare_document(document.source, document.format)
+        if not prepared.accepts_revision(position.anchor.revision):
+            return 0
+        try:
+            return utf16_length(document.source[: prepared.source_offset(position.anchor)])
+        except PositionError:
+            return 0
 
     def _latest_book_event(
         self, interval: TimeInterval
@@ -737,7 +779,9 @@ class PositionSync:
         position = self.store.load(account, book)
         if position is None:
             return None, None
-        return None, PendingPosition(interval.interval_id, position, 0)
+        return None, PendingPosition(
+            interval.interval_id, position, self._local_position_offset(position)
+        )
 
     async def _prepare_send_event(self, event: PendingPosition) -> PendingPosition:
         """解析 event 对应正文并按当前实际原始正文重算 UTF-16 源偏移，避免动态图片地址长度变化导致漂移。"""

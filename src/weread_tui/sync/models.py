@@ -55,6 +55,78 @@ class PendingPosition:
 
 
 @dataclass(frozen=True)
+class PositionFingerprint:
+    """用于拒绝阻塞匹配的位置指纹，忽略随机事件标识与阅读时间戳。"""
+
+    account_id: str
+    book_id: str
+    chapter_uid: str
+    offset: int
+    anchor: ContentAnchor
+
+    @classmethod
+    def from_event(cls, event: PendingPosition) -> "PositionFingerprint":
+        """从待同步位置事件提取稳定位置指纹。"""
+        position = event.position
+        return cls(
+            position.account_id,
+            position.book_id,
+            position.chapter_uid,
+            event.offset,
+            position.anchor,
+        )
+
+    def encode(self) -> str:
+        """序列化位置指纹，不包含事件标识、时间戳或正文。"""
+        return json.dumps(asdict(self), sort_keys=True)
+
+    @classmethod
+    def decode(cls, value: str) -> "PositionFingerprint | None":
+        """解析新版位置指纹或旧版 PendingPosition 载荷；损坏记录返回 None。"""
+        try:
+            data = json.loads(value)
+        except ValueError:
+            return None
+        if not isinstance(data, dict):
+            return None
+        # 兼容既有本地库中直接写入 PendingPosition.encode() 的旧格式阻塞记录。
+        source = data.get("position") if "position" in data else data
+        if not isinstance(source, dict):
+            return None
+        anchor_data = source.get("anchor")
+        offset = data.get("offset")
+        if (
+            not isinstance(anchor_data, dict)
+            or not isinstance(offset, int)
+            or isinstance(offset, bool)
+        ):
+            return None
+        account_id = source.get("account_id")
+        book_id = source.get("book_id")
+        chapter_uid = source.get("chapter_uid")
+        run_id = anchor_data.get("run_id")
+        text_offset = anchor_data.get("text_offset")
+        revision = anchor_data.get("revision")
+        if (
+            not isinstance(account_id, str)
+            or not isinstance(book_id, str)
+            or not isinstance(chapter_uid, str)
+            or not isinstance(run_id, str)
+            or not isinstance(revision, str)
+            or not isinstance(text_offset, int)
+            or isinstance(text_offset, bool)
+        ):
+            return None
+        return cls(
+            account_id,
+            book_id,
+            chapter_uid,
+            offset,
+            ContentAnchor(run_id, text_offset, revision),
+        )
+
+
+@dataclass(frozen=True)
 class SyncOutcome:
     """单次位置同步或在线时长结算的不可变结果。
 

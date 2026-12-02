@@ -14,7 +14,7 @@ from weread_tui.core.positions import ContentAnchor
 from weread_tui.storage import reading_time
 from weread_tui.storage.reading_time import TimeInterval
 from weread_tui.storage.sync_records import get_record, put_record
-from weread_tui.sync.models import PendingPosition, ReadingProgress
+from weread_tui.sync.models import PendingPosition, PositionFingerprint, ReadingProgress
 
 
 class ProgressStore:
@@ -163,7 +163,7 @@ class ProgressStore:
             put_record(database, account, book, "attempt", encoded)
 
     def finish_attempt(self, event: PendingPosition, receipt: str | None = None) -> None:
-        """完成 event 核验；receipt 保存实际云端指纹，晚回执不能删去新阅读事件。"""
+        """完成 event 核验；receipt 保存实际云端指纹并清理陈旧阻塞记录，晚回执不能删去新阅读事件。"""
         account, book = event.position.account_id, event.position.book_id
         with self._connect() as database:
             if receipt is not None:
@@ -171,6 +171,10 @@ class ProgressStore:
                 database.execute(
                     "DELETE FROM position_sync WHERE account_id=? AND book_id=? AND kind='pending' AND payload=?",
                     (account, book, event.encode()),
+                )
+                database.execute(
+                    "DELETE FROM position_sync WHERE account_id=? AND book_id=? AND kind='blocked'",
+                    (account, book),
                 )
             database.execute(
                 "DELETE FROM position_sync WHERE account_id=? AND book_id=? AND kind='attempt' AND payload=?",
@@ -217,29 +221,30 @@ class ProgressStore:
             position = ReadingProgress(account, book, document.chapter.uid, anchor, updated_at)
             self._save_position(database, position)
             database.execute(
-                "DELETE FROM position_sync WHERE account_id=? AND book_id=? AND kind IN ('pending', 'attempt')",
+                "DELETE FROM position_sync WHERE account_id=? AND book_id=? AND kind IN ('pending', 'attempt', 'blocked')",
                 (account, book),
             )
         return True
 
     def block_sync(self, event: PendingPosition) -> None:
-        """持久化被服务明确拒绝的 event，只允许用户主动重试。"""
+        """按位置指纹持久化被服务明确拒绝的 event，忽略随机事件标识与时间戳。"""
+        fingerprint = PositionFingerprint.from_event(event)
         with self._connect() as database:
             put_record(
                 database,
-                event.position.account_id,
-                event.position.book_id,
+                fingerprint.account_id,
+                fingerprint.book_id,
                 "blocked",
-                event.encode(),
+                fingerprint.encode(),
             )
 
     def sync_blocked(self, event: PendingPosition) -> bool:
-        """判断 event 是否是上次明确拒绝的事件，不阻止后续新阅读。"""
+        """按位置指纹判断 event 是否命中上次明确拒绝阻塞，兼容既有旧格式阻塞记录。"""
         with self._connect() as database:
-            return (
-                get_record(database, event.position.account_id, event.position.book_id, "blocked")
-                == event.encode()
-            )
+            raw = get_record(database, event.position.account_id, event.position.book_id, "blocked")
+        if raw is None:
+            return False
+        return PositionFingerprint.decode(raw) == PositionFingerprint.from_event(event)
 
     def pending_books(self, account: str) -> list[str]:
         """枚举 account 持久队列中的书籍，不依赖当前书架是否仍包含它。"""

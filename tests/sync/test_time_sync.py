@@ -795,7 +795,7 @@ async def test_time_sync_rollback_on_pre_send_failure_and_guards_unknown_or_reje
 async def test_time_sync_manual_mode_bypasses_blocked_rejection_and_uploads_time(
     tmp_path: Path,
 ) -> None:
-    """被拒绝阻塞后自动时长同步不发请求并可滚回，显式 manual=True 越过阻塞标记携带时长重试成功。"""
+    """被拒绝阻塞后自动时长同步直接转为本地保留不滚回，显式 manual=True 越过阻塞并清理阻塞标记。"""
     book = Book("reader", "1", "书")
     document = ChapterDocument(book, Chapter("2", "章"), "甲😀乙", "txt")
     anchor = prepare_document(document.source, "txt").anchor_from_source(2)
@@ -851,21 +851,25 @@ async def test_time_sync_manual_mode_bypasses_blocked_rejection_and_uploads_time
     pending = store.pending_position("reader", "1")
     assert pending is not None and store.sync_blocked(pending)
 
-    # 2. 自动模式（manual=False）被阻塞，不发网络写回并无损滚回 25s
+    # 2. 自动模式（manual=False）命中拒绝阻塞：不发网络写回、直接转为本地保留且不触发在线桶滚回
     rolled_back: list[float] = []
     store.time_checkpoint(
         "s1", TimeInterval("iv-auto", "reader", "1", "2", 25.0, json.dumps(asdict(anchor)))
     )
-    assert (
-        await sync.settle_time(
-            "iv-auto", lambda: True, manual=False, on_rollback=rolled_back.append
-        )
-    ).time_status == "rolled_back"
+    auto_outcome = await sync.settle_time(
+        "iv-auto", lambda: True, manual=False, on_rollback=rolled_back.append
+    )
+    assert auto_outcome.time_status == "local"
+    assert auto_outcome.notice_level == "warning"
+    assert "本地保留" in auto_outcome.status
     assert len(writes) == 1
-    assert rolled_back == [25.0]
-    assert store.time_intervals("reader", "1") == []
+    assert rolled_back == []
+    assert (
+        next(i for i in store.time_intervals("reader", "1") if i.interval_id == "iv-auto").status
+        == "local"
+    )
 
-    # 3. 手动模式（manual=True）越过阻塞标记，成功携带 25s 提交并核实位置
+    # 3. 手动模式（manual=True）越过阻塞标记，成功携带 25s 提交核实位置并清理陈旧阻塞标记
     store.time_checkpoint(
         "s1", TimeInterval("iv-manual", "reader", "1", "2", 25.0, json.dumps(asdict(anchor)))
     )
@@ -877,6 +881,7 @@ async def test_time_sync_manual_mode_bypasses_blocked_rejection_and_uploads_time
     assert writes[1]["rt"] == 25 and writes[1]["co"] == 3
     assert manual_outcome.status == "同步成功"
     assert store.pending_position("reader", "1") is None
+    assert store.sync_blocked(pending) is False
     assert (
         next(i for i in store.time_intervals("reader", "1") if i.interval_id == "iv-manual").status
         == "accepted"
@@ -1617,3 +1622,172 @@ async def test_write_http_3xx_retries_once_after_renewal_and_expires_on_second_3
     assert rolled_back == []
     await provider.aclose()
     await provider2.aclose()
+
+
+async def test_no_pending_consecutive_pure_time_sync_blocked_falls_back_to_local_without_server_hit(
+    tmp_path: Path,
+) -> None:
+    """无待同步位置时连续两次纯时长同步命中同一被拒位置，第二次受阻塞不重打服务端且直接转本地保留。"""
+    import sqlite3
+
+    from weread_tui.sync.models import PendingPosition
+
+    book = Book("reader", "1", "书")
+    document = ChapterDocument(book, Chapter("2", "章"), "甲😀乙丙", "txt")
+    anchor = prepare_document(document.source, "txt").anchor_from_source(2)
+    stamp = time() - 30
+    cloud: dict[str, int | float] = {
+        "chapterUid": 2,
+        "chapterOffset": 3,
+        "updateTime": stamp - 60,
+        "progress": 17,
+    }
+    requests: list[str] = []
+    writes: list[dict[str, object]] = []
+    reject_writes = True
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """记录所有出站请求，前段拒绝纯时长写回以触发按位置指纹阻塞。"""
+        requests.append(f"{request.method} {request.url.path}")
+        if request.url.path == "/api/agent/gateway":
+            body = json.loads(request.content)
+            if body.get("action") == "get_book_chapters":
+                return httpx.Response(
+                    200,
+                    json={"data": [{"updated": [{"chapterUid": 2, "title": "章"}]}]},
+                )
+            return httpx.Response(200, json={"bookId": "1", "book": cloud})
+        if request.url.path == "/api/skills/apikeyGet":
+            return httpx.Response(200, json={"apikey": "key"})
+        if request.url.path == "/web/login/renewal":
+            return httpx.Response(200, json={"succ": 1})
+        if request.method == "GET":
+            state = {
+                "reader": {
+                    "psvts": "state-1",
+                    "bookInfo": {"bookId": "1", "version": 3},
+                    "currentChapter": {"chapterUid": 2, "chapterIdx": 1},
+                    "token": "token-1",
+                }
+            }
+            return httpx.Response(
+                200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
+            )
+        body = json.loads(request.content)
+        writes.append(body)
+        if reject_writes:
+            return httpx.Response(200, json={"succ": 0})
+        cloud.update(chapterOffset=int(body["co"]), updateTime=time())
+        return httpx.Response(200, json={"succ": 1})
+
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="test", api_key="key"), httpx.MockTransport(respond)
+    )
+    db_path = tmp_path / "progress.sqlite3"
+    store = ProgressStore(db_path)
+    # 仅保留本地阅读记录（无 pending），模拟位置已同步后的纯时长同步场景。
+    saved = store.save(document, anchor, updated_at=stamp)
+    assert store.pending_position("reader", "1") is None
+    sync = PositionSync(provider, store, book)
+    sync.attach(document)
+
+    # 1. 首次纯时长同步命中服务端拒绝 -> 区间转本地保留并写入位置指纹阻塞。
+    rolled_back: list[float] = []
+    store.time_checkpoint(
+        "s1", TimeInterval("iv-1", "reader", "1", "2", 60.0, json.dumps(asdict(anchor)))
+    )
+    first = await sync.settle_time("iv-1", lambda: True, on_rollback=rolled_back.append)
+    assert first.time_status == "local"
+    assert len(writes) == 1
+    assert rolled_back == []
+
+    # 2. 第二次纯时长同步更换了随机 interval_id（仍无 pending）-> 直接命中阻塞，零网络请求且不滚回。
+    requests.clear()
+    store.time_checkpoint(
+        "s1", TimeInterval("iv-2", "reader", "1", "2", 60.0, json.dumps(asdict(anchor)))
+    )
+    second = await sync.settle_time("iv-2", lambda: True, on_rollback=rolled_back.append)
+    assert second.time_status == "local"
+    assert second.notice_level == "warning"
+    assert "本地保留" in second.status
+    assert requests == []
+    assert len(writes) == 1
+    assert rolled_back == []
+    assert (
+        next(i for i in store.time_intervals("reader", "1") if i.interval_id == "iv-2").status
+        == "local"
+    )
+
+    # 3. 模拟本地旧库中遗留的旧格式 PendingPosition.encode() 阻塞记录 -> 自动纯时长同步同样受阻塞不重打服务端。
+    legacy_payload = PendingPosition("legacy-interval-id", saved, 3).encode()
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE position_sync SET payload=? WHERE account_id=? AND book_id=? AND kind='blocked'",
+            (legacy_payload, "reader", "1"),
+        )
+        conn.commit()
+    requests.clear()
+    store.time_checkpoint(
+        "s1", TimeInterval("iv-legacy", "reader", "1", "2", 60.0, json.dumps(asdict(anchor)))
+    )
+    legacy_outcome = await sync.settle_time(
+        "iv-legacy", lambda: True, on_rollback=rolled_back.append
+    )
+    assert legacy_outcome.time_status == "local"
+    assert legacy_outcome.notice_level == "warning"
+    assert requests == []
+    assert len(writes) == 1
+    assert rolled_back == []
+    assert (
+        next(i for i in store.time_intervals("reader", "1") if i.interval_id == "iv-legacy").status
+        == "local"
+    )
+
+    # 3b. 新建未附着正文的 PositionSync（无内存正文缓存）重算源偏移后同样受阻塞，绝不重发 /web/book/read。
+    class ChapterStubProvider(WereadProvider):
+        """在无本地正文缓存时提供受控在线目录与章节核实。"""
+
+        async def get_chapters(self, target_book: Book) -> list[Chapter]:
+            """返回包含当前章节的目录。"""
+            return [document.chapter]
+
+        async def get_chapter(
+            self, target_book: Book, target_chapter: Chapter, *, prefer_cache: bool = False
+        ) -> ChapterDocument:
+            """返回带在线核实标记的测试正文。"""
+            return document
+
+    fresh_provider = ChapterStubProvider(
+        Credentials(vid="reader", skey="test", api_key="key"), httpx.MockTransport(respond)
+    )
+    fresh_sync = PositionSync(fresh_provider, store, book)
+    store.time_checkpoint(
+        "s1", TimeInterval("iv-fresh", "reader", "1", "2", 60.0, json.dumps(asdict(anchor)))
+    )
+    fresh_outcome = await fresh_sync.settle_time(
+        "iv-fresh", lambda: True, on_rollback=rolled_back.append
+    )
+    assert fresh_outcome.time_status == "local"
+    assert fresh_outcome.notice_level == "warning"
+    assert len(writes) == 1
+    assert rolled_back == []
+    await fresh_provider.aclose()
+
+    # 4. 手动按 s（manual=True）越过同页阻塞并核实成功后，清理阻塞，后续自动纯时长同步恢复在线上报。
+    reject_writes = False
+    store.time_checkpoint(
+        "s1", TimeInterval("iv-manual", "reader", "1", "2", 30.0, json.dumps(asdict(anchor)))
+    )
+    manual_outcome = await sync.settle_time(
+        "iv-manual", lambda: True, manual=True, on_rollback=rolled_back.append
+    )
+    assert manual_outcome.time_status == "accepted"
+    assert len(writes) == 2
+
+    store.time_checkpoint(
+        "s1", TimeInterval("iv-resumed", "reader", "1", "2", 60.0, json.dumps(asdict(anchor)))
+    )
+    resumed = await sync.settle_time("iv-resumed", lambda: True, on_rollback=rolled_back.append)
+    assert resumed.time_status == "accepted"
+    assert len(writes) == 3
+    await provider.aclose()
