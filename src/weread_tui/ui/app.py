@@ -169,7 +169,7 @@ class WereadApp(App[None]):
         )
 
     def on_sync_notice(self, message: SyncNotice) -> None:
-        """按书籍去重后台故障；主动同步始终反馈，成功重置故障记录。"""
+        """按书籍去重后台故障；主动同步始终反馈，成功重置故障记录；停留在书架且凭据失效时触发书架修复流程。"""
         key = message.account, message.book
         fingerprint = message.level, message.text
         previous = self.sync_failures.get(key)
@@ -179,6 +179,15 @@ class WereadApp(App[None]):
             self.sync_failures[key] = fingerprint
         if message.manual or (message.level != "information" and previous != fingerprint):
             self.notify(message.text, severity=message.level)
+        if (
+            message.auth_expired
+            and message.account == self.account.credentials.vid
+            and "已失效" in (self.account.web_status, self.account.key_status)
+            and isinstance(self.screen, LibraryScreen)
+            and self.screen.home
+            and not self.recovery_loading
+        ):
+            self.screen.post_message(self.screen.KeyRequired())
 
     def compose(self) -> ComposeResult:
         """启动期间居中显示恢复 loading；恢复失败时居中提供重试入口，--debug 停靠底部。"""
@@ -288,7 +297,7 @@ class WereadApp(App[None]):
         await self._close_providers()
 
     async def on_library_screen_key_required(self) -> None:
-        """书架明确拒绝密钥时返回凭据修复流程，无需退出或再次扫码。"""
+        """书架收到凭据失效信号（网页会话或 API Key 失效）时返回凭据修复流程，无需退出应用。"""
         if self.recovery_loading:
             return
         if isinstance(self.screen, LibraryScreen):

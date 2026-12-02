@@ -45,6 +45,8 @@ class MultiBookExitServer(MultiChapterSyncServer):
         }
         self.book_read_gates: dict[str, tuple[asyncio.Event, asyncio.Event]] = {}
         self.book_progress_gates: dict[str, tuple[asyncio.Event, asyncio.Event]] = {}
+        self.expire_web_for_books: set[str] = set()
+        self.expire_key_for_books: set[str] = set()
         self.book_writes: list[tuple[str, dict[str, object]]] = []
         self.getprogress_books: list[str] = []
         self.chapter_fetches: list[tuple[str, str]] = []
@@ -98,6 +100,11 @@ class MultiBookExitServer(MultiChapterSyncServer):
             if name == "e_2":
                 return httpx.Response(200, json={})
             return httpx.Response(200, text=self.parts[uid][("e_0", "e_1", "e_3").index(name)])
+        if path == "/web/login/renewal":
+            self.requests.append((request.method, path))
+            if self.expire_web_for_books:
+                return httpx.Response(200, json={"errCode": -2012})
+            return httpx.Response(200, json={"succ": 1})
         if path == "/web/book/read":
             body = json.loads(request.content)
             bid = self._decode_book_id(body["b"])
@@ -108,6 +115,8 @@ class MultiBookExitServer(MultiChapterSyncServer):
             if gate is not None:
                 gate[0].set()
                 await gate[1].wait()
+            if bid in self.expire_web_for_books:
+                return httpx.Response(200, json={"errCode": -2012})
             uid = self.encoded_uids.get(str(body["c"]), str(body["c"]))
             self.clouds[bid].update(
                 chapterUid=int(uid), chapterOffset=int(body["co"]), updateTime=time()
@@ -147,6 +156,8 @@ class MultiBookExitServer(MultiChapterSyncServer):
                 if gate is not None:
                     gate[0].set()
                     await gate[1].wait()
+                if bid in self.expire_key_for_books:
+                    return httpx.Response(401)
                 return httpx.Response(200, json={"bookId": bid, "book": self.clouds[bid]})
             if api == "/_list":
                 return httpx.Response(200, json={})
@@ -560,3 +571,128 @@ async def test_escape_under_external_sqlite_lock_degrades_gracefully_without_cra
         assert not store.unsaved_time
         records = store.time_intervals("reader", "1")
         assert sum(item.seconds for item in records) == pytest.approx(5.4)
+
+
+@pytest.mark.parametrize("kind", ["web", "key"])
+async def test_background_exit_sync_auth_expiry_on_library_triggers_credential_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+) -> None:
+    """离书返回书架后，后台离书同步遇网页会话或 API Key 失效时更新状态、弹错并自动触发书架凭据修复流程。"""
+    from textual.widgets import Static
+
+    from weread_tui.ui.login import ApiKeyScreen
+
+    server = MultiBookExitServer()
+    async with exit_sync_app(tmp_path, monkeypatch, server) as (app, pilot, _store):
+        await pilot.press("enter")
+        page = await wait_for_chapter(app, pilot, "2")
+        reader = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
+        now = _attach_clock(reader, page, 100.0)
+        await pilot.press("l")
+        await pilot.pause(0.05)
+        now[0] += 4.2
+
+        gate_entered, gate_release = asyncio.Event(), asyncio.Event()
+        if kind == "web":
+            server.book_read_gates["1"] = (gate_entered, gate_release)
+        else:
+            server.book_progress_gates["1"] = (gate_entered, gate_release)
+
+        await pilot.press("escape")
+        await _wait_for_library(app, pilot, timeout=1.5)
+        await asyncio.wait_for(gate_entered.wait(), 5)
+        assert isinstance(app.screen, LibraryScreen)
+
+        if kind == "web":
+            server.expire_web_for_books.add("1")
+        else:
+            server.expire_key_for_books.add("1")
+        server.book_read_gates.pop("1", None)
+        server.book_progress_gates.pop("1", None)
+        gate_release.set()
+
+        async with asyncio.timeout(5):
+            if kind == "web":
+                while not (len(app.screen_stack) == 1 and app.query_one("#login").display):
+                    await pilot.pause(0.02)
+            else:
+                while not isinstance(app.screen, ApiKeyScreen):
+                    await pilot.pause(0.02)
+        await pilot.pause(0.05)
+
+        if kind == "web":
+            assert app.account.web_status == "已失效"
+            assert "需要扫码登录" in str(app.query_one("#account-status", Static).content)
+            assert any("登录已失效" in text for text in visible_messages(app))
+        else:
+            assert app.account.key_status == "已失效"
+            assert isinstance(app.screen, ApiKeyScreen)
+            assert any("API Key 已失效" in text for text in visible_messages(app))
+
+
+@pytest.mark.parametrize("kind", ["web", "key"])
+async def test_background_exit_sync_auth_expiry_does_not_interrupt_another_open_book(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+) -> None:
+    """后台离书同步遇认证失效时，若用户已打开另一本书阅读，仅更新账号状态并弹错，绝不打断当前阅读。"""
+    from weread_tui.ui.login import ApiKeyScreen
+
+    server = MultiBookExitServer()
+    async with exit_sync_app(tmp_path, monkeypatch, server) as (app, pilot, _store):
+        await pilot.press("enter")
+        page1 = await wait_for_chapter(app, pilot, "2")
+        reader1 = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
+        now = _attach_clock(reader1, page1, 100.0)
+        await pilot.press("l")
+        await pilot.pause(0.05)
+        now[0] += 4.2
+
+        gate_entered, gate_release = asyncio.Event(), asyncio.Event()
+        if kind == "web":
+            server.book_read_gates["1"] = (gate_entered, gate_release)
+        else:
+            server.book_progress_gates["1"] = (gate_entered, gate_release)
+
+        await pilot.press("escape")
+        await _wait_for_library(app, pilot, timeout=1.5)
+        await asyncio.wait_for(gate_entered.wait(), 5)
+
+        # 用户已切入书籍 2 阅读。
+        await pilot.press("down", "enter")
+        page2 = await wait_for_chapter(app, pilot, "2", exclude=page1)
+        assert page2.document.book.book_id == "2"
+
+        # 放行书籍 1 的后台离书认证失效结果：绝不打断书籍 2 阅读。
+        if kind == "web":
+            server.expire_web_for_books.add("1")
+        else:
+            server.expire_key_for_books.add("1")
+        server.book_read_gates.pop("1", None)
+        server.book_progress_gates.pop("1", None)
+        gate_release.set()
+        await asyncio.wait_for(app.exit_sync_queue.wait_for_book("reader", "1", timeout=5.0), 5)
+        await pilot.pause(0.05)
+
+        assert app.screen is page2
+        assert page2.is_attached and not page2.closing
+        if kind == "web":
+            assert app.account.web_status == "已失效"
+            assert any("登录已失效" in text for text in visible_messages(app))
+        else:
+            assert app.account.key_status == "已失效"
+            assert any("API Key 已失效" in text for text in visible_messages(app))
+
+        # 退出书籍 2 返回书架后，由书架恢复路径正常接管凭据修复。
+        await pilot.press("escape")
+        async with asyncio.timeout(5):
+            if kind == "web":
+                while not (len(app.screen_stack) == 1 and app.query_one("#login").display):
+                    await pilot.pause(0.02)
+            else:
+                while not isinstance(app.screen, ApiKeyScreen):
+                    await pilot.pause(0.02)
+        await pilot.pause(0.05)

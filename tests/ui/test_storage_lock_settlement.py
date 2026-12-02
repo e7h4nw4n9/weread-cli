@@ -92,12 +92,15 @@ async def test_external_writer_preserves_failed_interval_without_blocking_ui(
         writer = sqlite3.connect(store.path)
         writer.execute("BEGIN EXCLUSIVE")
         try:
+            assert not reader.refresh_reading_time_summary()
             assert "本地记录暂不可读" in reader.reading_time_status()
             await reader.synchronize()
             assert reader.sync_task is None and not reader.syncing
         finally:
             writer.rollback()
             writer.close()
+        assert reader.flush_reading_time()
+        assert "本地记录暂不可读" not in reader.reading_time_status()
 
 
 async def test_external_writer_during_cleanup_does_not_crash_or_claim_save(
