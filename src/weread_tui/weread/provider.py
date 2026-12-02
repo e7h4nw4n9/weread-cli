@@ -200,11 +200,12 @@ class WereadProvider:
     async def _call_write_auth(
         self, operation: Callable[[], Awaitable[ReadValue]], expired_message: str
     ) -> ReadValue:
-        """执行认证相关请求 operation，将 HTTP 401/403 转为带 expired_message 的 WebSessionExpired，其余错误原样抛出。"""
+        """执行认证相关请求 operation，将 HTTP 3xx/401/403 转为带 expired_message 的 WebSessionExpired，其余错误原样抛出。"""
         try:
             return await operation()
         except httpx.HTTPStatusError as error:
-            if error.response.status_code in (401, 403):
+            status_code = error.response.status_code
+            if status_code in (401, 403) or 300 <= status_code < 400:
                 raise WebSessionExpired(expired_message) from None
             raise
 

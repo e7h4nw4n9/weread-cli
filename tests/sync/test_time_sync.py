@@ -1338,3 +1338,282 @@ async def test_time_sync_marks_web_session_expired_on_http_401_and_403(
     assert "登录已失效" in http_outcome.status
     assert rolled_back == []
     await provider.aclose()
+
+
+async def test_response_account_mismatch_expires_web_session_on_write_and_keeps_readonly_compat(
+    tmp_path: Path,
+) -> None:
+    """写回响应下发跨账号 wr_vid 时穿透写回边界并标记网页会话失效，只读链路保持原 ChapterUnavailable 兼容。"""
+    from weread_tui.weread.web_reader import ChapterUnavailable
+
+    book = Book("reader", "1", "书")
+    chapter = Chapter("2", "章")
+    document = ChapterDocument(book, chapter, "甲😀乙", "txt", verified_online=True)
+    anchor = prepare_document(document.source, "txt").anchor_from_source(2)
+    stamp = time() - 30
+    cloud: dict[str, int | float] = {
+        "chapterUid": 2,
+        "chapterOffset": 0,
+        "updateTime": stamp - 60,
+        "progress": 17,
+    }
+    mismatch_target = "write"
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """按 mismatch_target 在写回响应或只读章节响应中注入跨账号 wr_vid Cookie。"""
+        if request.url.path == "/api/agent/gateway":
+            return httpx.Response(200, json={"bookId": "1", "book": cloud})
+        if request.url.path == "/api/skills/apikeyGet":
+            return httpx.Response(200, json={"apikey": "key"})
+        if request.url.path == "/web/login/renewal":
+            return httpx.Response(200, json={"succ": 1})
+        if request.method == "GET":
+            headers = (
+                {"Set-Cookie": "wr_vid=other-account; Domain=.weread.qq.com; Path=/"}
+                if mismatch_target == "readonly"
+                else {}
+            )
+            state = {
+                "reader": {
+                    "psvts": "state-1",
+                    "bookInfo": {"bookId": "1", "version": 3},
+                    "currentChapter": {"chapterUid": 2, "chapterIdx": 1},
+                    "token": "token-1",
+                }
+            }
+            return httpx.Response(
+                200,
+                text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>",
+                headers=headers,
+            )
+        return httpx.Response(
+            200,
+            json={"succ": 1},
+            headers={"Set-Cookie": "wr_vid=other-account; Domain=.weread.qq.com; Path=/"},
+        )
+
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="test", api_key="key"), httpx.MockTransport(respond)
+    )
+    store = ProgressStore(tmp_path / "progress.sqlite3")
+    sync = PositionSync(provider, store, book)
+    sync.record(document, anchor, updated_at=stamp)
+
+    # 1. 时长写回响应返回跨账号 wr_vid -> 标记网页会话失效，不降级成普通待确认，也不滚回
+    rolled_back: list[float] = []
+    store.time_checkpoint(
+        "s1", TimeInterval("iv-mismatch", "reader", "1", "2", 60.0, json.dumps(asdict(anchor)))
+    )
+    time_outcome = await sync.settle_time(
+        "iv-mismatch", lambda: True, on_rollback=rolled_back.append
+    )
+    assert time_outcome.authentication_expired is True
+    assert time_outcome.notice_level == "error"
+    assert "登录已失效" in time_outcome.status
+    assert time_outcome.time_status == "unknown"
+    assert rolled_back == []
+
+    # 2. 纯位置同步写回响应返回跨账号 wr_vid -> 同样标记网页会话失效
+    store2 = ProgressStore(tmp_path / "progress2.sqlite3")
+    sync2 = PositionSync(provider, store2, book)
+    sync2.record(document, anchor, updated_at=stamp)
+    pos_outcome = await sync2.sync()
+    assert pos_outcome.authentication_expired is True
+    assert pos_outcome.notice_level == "error"
+    assert "登录已失效" in pos_outcome.status
+
+    # 3. 只读链路遇跨账号 wr_vid -> 保持原 ChapterUnavailable 异常处理兼容
+    mismatch_target = "readonly"
+    with pytest.raises(ChapterUnavailable):
+        await provider.get_chapter(book, chapter)
+    await provider.aclose()
+
+
+async def test_time_sync_http_429_rolls_back_without_blocking(tmp_path: Path) -> None:
+    """写回遇 HTTP 429 归类为未发送：撤销意图、触发无损滚回、不写拒绝阻塞，后续自动重试可成功。"""
+    book = Book("reader", "1", "书")
+    document = ChapterDocument(book, Chapter("2", "章"), "甲😀乙", "txt", verified_online=True)
+    anchor = prepare_document(document.source, "txt").anchor_from_source(2)
+    stamp = time() - 30
+    cloud: dict[str, int | float] = {
+        "chapterUid": 2,
+        "chapterOffset": 0,
+        "updateTime": stamp - 60,
+        "progress": 17,
+    }
+    rate_limit = True
+    writes = 0
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """按 rate_limit 决定写回接口返回 HTTP 429 还是成功回执。"""
+        nonlocal writes
+        if request.url.path == "/api/agent/gateway":
+            return httpx.Response(200, json={"bookId": "1", "book": cloud})
+        if request.url.path == "/api/skills/apikeyGet":
+            return httpx.Response(200, json={"apikey": "key"})
+        if request.url.path == "/web/login/renewal":
+            return httpx.Response(200, json={"succ": 1})
+        if request.method == "GET":
+            state = {
+                "reader": {
+                    "psvts": "state-1",
+                    "bookInfo": {"bookId": "1", "version": 3},
+                    "currentChapter": {"chapterUid": 2, "chapterIdx": 1},
+                    "token": "token-1",
+                }
+            }
+            return httpx.Response(
+                200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
+            )
+        writes += 1
+        if rate_limit:
+            return httpx.Response(429, json={"errMsg": "too many requests"})
+        body = json.loads(request.content)
+        cloud.update(chapterOffset=int(body["co"]), updateTime=time())
+        return httpx.Response(200, json={"succ": 1})
+
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="test", api_key="key"), httpx.MockTransport(respond)
+    )
+    store = ProgressStore(tmp_path / "progress.sqlite3")
+    sync = PositionSync(provider, store, book)
+    sync.record(document, anchor, updated_at=stamp)
+    pending = store.pending_position("reader", "1")
+    assert pending is not None
+
+    # 1. 时长写回遇 HTTP 429 -> 撤回意图并无损滚回 60s，绝不写入拒绝阻塞标记
+    rolled_back: list[float] = []
+    store.time_checkpoint(
+        "s1", TimeInterval("iv-429", "reader", "1", "2", 60.0, json.dumps(asdict(anchor)))
+    )
+    outcome = await sync.settle_time("iv-429", lambda: True, on_rollback=rolled_back.append)
+    assert outcome.time_status == "rolled_back"
+    assert rolled_back == [60.0]
+    assert store.time_intervals("reader", "1") == []
+    assert store.pending_position("reader", "1", attempt=True) is None
+    assert store.sync_blocked(pending) is False
+
+    # 2. 纯位置同步遇 HTTP 429 同样不写拒绝阻塞标记，且限流解除后自动同步即可成功
+    pos_429 = await sync.sync()
+    assert "未发送" in pos_429.status
+    assert store.pending_position("reader", "1", attempt=True) is None
+    assert store.sync_blocked(pending) is False
+
+    rate_limit = False
+    store.time_checkpoint(
+        "s1", TimeInterval("iv-ok", "reader", "1", "2", 60.0, json.dumps(asdict(anchor)))
+    )
+    recovered = await sync.settle_time("iv-ok", lambda: True, on_rollback=rolled_back.append)
+    assert recovered.time_status == "accepted"
+    assert recovered.status == "同步成功"
+    assert writes == 3
+    await provider.aclose()
+
+
+async def test_write_http_3xx_retries_once_after_renewal_and_expires_on_second_3xx(
+    tmp_path: Path,
+) -> None:
+    """写回遇 HTTP 3xx 触发单次续期重试；再次 3xx 或续期本身 3xx 则标记网页会话失效且不滚回。"""
+    book = Book("reader", "1", "书")
+    document = ChapterDocument(book, Chapter("2", "章"), "甲😀乙丙丁", "txt", verified_online=True)
+    prepared = prepare_document(document.source, "txt")
+    stamp = time() - 30
+    cloud: dict[str, int | float] = {
+        "chapterUid": 2,
+        "chapterOffset": 0,
+        "updateTime": stamp - 60,
+        "progress": 17,
+    }
+    mode = "ok"
+    paths: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """按 mode 控制正常写回、单次 302、持续 302 与续期 302 场景。"""
+        nonlocal mode
+        if request.url.path == "/api/agent/gateway":
+            return httpx.Response(200, json={"bookId": "1", "book": cloud})
+        paths.append(request.url.path)
+        if request.url.path == "/api/skills/apikeyGet":
+            return httpx.Response(200, json={"apikey": "key"})
+        if request.url.path == "/web/login/renewal":
+            if mode == "renewal-302":
+                return httpx.Response(302, headers={"Location": "https://weread.qq.com/login"})
+            return httpx.Response(200, json={"succ": 1})
+        if request.method == "GET":
+            state = {
+                "reader": {
+                    "psvts": f"state-{len(paths)}",
+                    "bookInfo": {"bookId": "1", "version": 3},
+                    "currentChapter": {"chapterUid": 2, "chapterIdx": 1},
+                    "token": "token-1",
+                }
+            }
+            return httpx.Response(
+                200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
+            )
+        if mode == "302-once":
+            mode = "ok"
+            return httpx.Response(302, headers={"Location": "https://weread.qq.com/login"})
+        if mode == "always-302":
+            return httpx.Response(302, headers={"Location": "https://weread.qq.com/login"})
+        body = json.loads(request.content)
+        cloud.update(chapterOffset=int(body["co"]), updateTime=time())
+        return httpx.Response(200, json={"succ": 1})
+
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="test", api_key="key"), httpx.MockTransport(respond)
+    )
+    store = ProgressStore(tmp_path / "progress.sqlite3")
+    sync = PositionSync(provider, store, book)
+
+    # 先完成一次写回进入 10 分钟保鲜窗口
+    sync.record(document, prepared.anchor_from_source(1), updated_at=stamp)
+    assert (await sync.sync()).status == "同步成功"
+
+    # 1. 窗口内写回遇单次 302 -> 触发一次受控续期并重试成功
+    paths.clear()
+    mode = "302-once"
+    sync.record(document, prepared.anchor_from_source(2), updated_at=stamp + 5)
+    recovered = await sync.sync()
+    assert recovered.status == "同步成功"
+    assert recovered.authentication_expired is False
+    assert paths.count("/web/login/renewal") == 1
+    assert paths.count("/web/book/read") == 2
+
+    # 2. 窗口内写回持续 302 -> 续期重试一次仍 302 后标记网页会话失效、清理 attempt 且不滚回
+    paths.clear()
+    mode = "always-302"
+    rolled_back: list[float] = []
+    anchor3 = prepared.anchor_from_source(3)
+    sync.record(document, anchor3, updated_at=stamp + 10)
+    store.time_checkpoint(
+        "s1", TimeInterval("iv-302", "reader", "1", "2", 60.0, json.dumps(asdict(anchor3)))
+    )
+    expired = await sync.settle_time("iv-302", lambda: True, on_rollback=rolled_back.append)
+    assert expired.authentication_expired is True
+    assert expired.notice_level == "error"
+    assert expired.time_status == "local"
+    assert rolled_back == []
+    assert paths.count("/web/login/renewal") == 1
+    assert paths.count("/web/book/read") == 2
+    assert store.pending_position("reader", "1", attempt=True) is None
+
+    # 3. 续期接口本身返回 302 -> 直接标记网页会话失效且不滚回
+    provider2 = WereadProvider(
+        Credentials(vid="reader", skey="test", api_key="key"), httpx.MockTransport(respond)
+    )
+    sync2 = PositionSync(provider2, store, book)
+    mode = "renewal-302"
+    sync2.record(document, prepared.anchor_from_source(4), updated_at=stamp + 15)
+    store.time_checkpoint(
+        "s1", TimeInterval("iv-ren-302", "reader", "1", "2", 60.0, json.dumps(asdict(anchor3)))
+    )
+    ren_expired = await sync2.settle_time(
+        "iv-ren-302", lambda: True, manual=True, on_rollback=rolled_back.append
+    )
+    assert ren_expired.authentication_expired is True
+    assert ren_expired.notice_level == "error"
+    assert ren_expired.time_status == "local"
+    assert rolled_back == []
+    await provider.aclose()
+    await provider2.aclose()

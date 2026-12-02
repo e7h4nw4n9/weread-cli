@@ -16,6 +16,10 @@ from weread_tui.core.diagnostics import debug
 AUTH_COOKIE_NAMES = frozenset({"wr_vid", "wr_skey", "wr_rt", "wr_ql"})
 
 
+class ResponseAccountMismatch(httpx.RequestError):
+    """网页响应返回了其他账号的认证标识；继承 RequestError 以保持只读链路异常兼容。"""
+
+
 def cookie_record(cookie: Cookie) -> dict[str, Any]:
     """提取Cookie的实际作用域与有效期，令牌值仅用于Keychain和请求。"""
     return {
@@ -124,7 +128,7 @@ class WebSessionState:
             if cookie.name == "wr_vid" and cookie.value
         }
         if self.account_id and any(vid != self.account_id for vid in response_vids):
-            raise httpx.RequestError(
+            raise ResponseAccountMismatch(
                 "网页响应账号不匹配，已停止本次读取。", request=response.request
             )
         incoming = [cookie_record(cookie) for cookie in response.cookies.jar]

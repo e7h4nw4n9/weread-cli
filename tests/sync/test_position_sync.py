@@ -1068,3 +1068,557 @@ async def test_concurrent_first_writes_share_one_renewal_and_stale_retry_is_abor
     latest = store.pending_position("reader", "1")
     assert latest is not None and latest.offset == 3
     await provider.aclose()
+
+
+async def test_stale_attempt_without_pending_adopts_newer_cloud_after_online_verify(
+    tmp_path: Path,
+) -> None:
+    """无 pending 仅存旧 attempt 时，他端云端更晚仍应在线核实正文并采用远端、清理旧意图。"""
+    import time
+
+    import httpx
+
+    from weread_tui.account.credentials import Credentials
+    from weread_tui.sync.models import PendingPosition
+    from weread_tui.sync.position_sync import PositionSync
+    from weread_tui.weread.provider import WereadProvider
+
+    book = Book("reader", "1", "书")
+    local_doc = ChapterDocument(book, Chapter("2", "旧章"), "甲乙丙", "txt")
+    remote_doc = ChapterDocument(book, Chapter("3", "新章"), "天地玄黄", "txt")
+    stamp = time.time() - 60
+    writes = 0
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """只允许官方进度读回，绝不触发任何写入请求。"""
+        nonlocal writes
+        if request.url.path == "/web/book/read":
+            writes += 1
+        assert request.url.path == "/api/agent/gateway"
+        return httpx.Response(
+            200,
+            json={
+                "bookId": "1",
+                "book": {
+                    "chapterUid": 3,
+                    "chapterOffset": 2,
+                    "updateTime": stamp + 30,
+                    "progress": 40,
+                },
+            },
+        )
+
+    store = ProgressStore(tmp_path / "progress.sqlite3")
+    anchor = prepare_document(local_doc.source, "txt").anchor_from_source(1)
+    saved_local = store.save(local_doc, anchor, updated_at=stamp)
+    store.start_attempt(PendingPosition("old-attempt", saved_local, 1))
+    assert store.pending_position("reader", "1") is None
+    assert store.pending_position("reader", "1", attempt=True) is not None
+
+    provider = WereadProvider(
+        Credentials(vid="reader", api_key="key"), httpx.MockTransport(respond)
+    )
+    sync = PositionSync(provider, store, book)
+    sync.attach(remote_doc)
+    outcome = await sync.sync()
+
+    assert writes == 0
+    assert outcome.remote is not None
+    assert outcome.remote.chapter_uid == "3" and outcome.remote.chapter_offset == 2
+    assert outcome.status == "已采用较新云端位置"
+    assert store.pending_position("reader", "1", attempt=True) is None
+    assert store.pending_position("reader", "1") is None
+    adopted = store.load("reader", "1")
+    assert adopted is not None and adopted.chapter_uid == "3" and adopted.updated_at == stamp + 30
+    await provider.aclose()
+
+
+async def test_stale_attempt_superseded_by_newer_position_new_time_or_manual_without_replaying_old_time(
+    tmp_path: Path,
+) -> None:
+    """陈旧未匹配 attempt：同位置自动核实仍只读；新位置、全新在线时长或手动按 s 可放弃旧意图继续同步，旧待确认时长永不重放。"""
+    import json
+    import time
+    from dataclasses import asdict
+
+    import httpx
+
+    from weread_tui.account.credentials import Credentials
+    from weread_tui.storage.reading_time import TimeInterval
+    from weread_tui.sync.models import PendingPosition
+    from weread_tui.sync.position_sync import PositionSync
+    from weread_tui.weread.provider import WereadProvider
+
+    book = Book("reader", "1", "书")
+    doc1 = ChapterDocument(book, Chapter("2", "章2"), "甲乙丙丁戊己庚辛", "txt")
+    doc2 = ChapterDocument(book, Chapter("3", "章3"), "子丑寅卯辰巳午未", "txt")
+    prep1 = prepare_document(doc1.source, "txt")
+    prep2 = prepare_document(doc2.source, "txt")
+    stamp = time.time() - 300
+    cloud: dict[str, int | float] = {
+        "chapterUid": 2,
+        "chapterOffset": 0,
+        "updateTime": stamp - 60,
+        "progress": 25,
+    }
+    writes: list[dict[str, object]] = []
+    return_unknown_next = False
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """按 return_unknown_next 返回空对象 unknown 或确认写回并更新云端。"""
+        nonlocal return_unknown_next
+        if request.url.path == "/api/agent/gateway":
+            return httpx.Response(200, json={"bookId": "1", "book": dict(cloud)})
+        if request.url.path == "/api/skills/apikeyGet":
+            return httpx.Response(200, json={"apikey": "key"})
+        if request.url.path == "/web/login/renewal":
+            return httpx.Response(200, json={"succ": 1})
+        if request.url.path == "/web/getConfig":
+            return httpx.Response(200, json={"token": "timing-token"})
+        if request.method == "GET":
+            from weread_tui.weread.chapter_protocol import encode_id
+
+            uid = "3" if request.url.path.endswith(f"k{encode_id('3')}") else "2"
+            idx = 2 if uid == "3" else 1
+            state = {
+                "reader": {
+                    "psvts": "state-1",
+                    "bookInfo": {"bookId": "1", "version": 3},
+                    "currentChapter": {"chapterUid": int(uid), "chapterIdx": idx},
+                    "token": "timing-token",
+                }
+            }
+            return httpx.Response(
+                200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
+            )
+        body = json.loads(request.content)
+        writes.append(body)
+        if return_unknown_next:
+            return_unknown_next = False
+            return httpx.Response(200, json={})
+        cloud.update(
+            chapterUid=3 if body["ci"] == 2 else 2,
+            chapterOffset=int(body["co"]),
+            updateTime=time.time(),
+        )
+        return httpx.Response(200, json={"succ": 1})
+
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="session", api_key="key"), httpx.MockTransport(respond)
+    )
+    store = ProgressStore(tmp_path / "progress.sqlite3")
+    sync = PositionSync(provider, store, book)
+
+    # 1. 第 1 轮时长同步遇 unknown（{}）：iv-1 记为 unknown，attempt 残留
+    a1 = prep1.anchor_from_source(2)
+    sync.record(doc1, a1, updated_at=stamp)
+    store.time_checkpoint(
+        "s1", TimeInterval("iv-1", "reader", "1", "2", 60.0, json.dumps(asdict(a1)))
+    )
+    return_unknown_next = True
+    r1 = await sync.settle_time("iv-1", lambda: True)
+    assert r1.time_status == "unknown"
+    assert len(writes) == 1
+    assert store.pending_position("reader", "1", attempt=True) is not None
+
+    # 2. 同位置自动无时长纯核实：只读不重发，维持待确认，不伪造 receipt
+    r_auto = await sync.sync()
+    assert "待确认" in r_auto.status
+    assert len(writes) == 1
+    assert store.sync_receipt("reader", "1") is None
+    assert store.pending_position("reader", "1", attempt=True) is not None
+
+    # 3. 同位置携带全新在线时长区间 iv-2：放弃旧 attempt 并上传 iv-2；旧 iv-1 永不重放
+    store.time_checkpoint(
+        "s1", TimeInterval("iv-2", "reader", "1", "2", 60.0, json.dumps(asdict(a1)))
+    )
+    r2 = await sync.settle_time("iv-2", lambda: True)
+    assert r2.time_status == "accepted"
+    assert r2.status == "同步成功"
+    assert len(writes) == 2
+    assert writes[-1].get("rt") == 60
+    intervals = {item.interval_id: item.status for item in store.time_intervals("reader", "1")}
+    assert intervals["iv-1"] == "unknown"
+    assert intervals["iv-2"] == "accepted"
+
+    # 4. 再次构造陈旧未匹配 attempt 后翻页到新位置（自动同步，无新时长）：放弃旧 attempt 并同步新位置
+    a2 = prep1.anchor_from_source(4)
+    sync.record(doc1, a2, updated_at=stamp + 60)
+    return_unknown_next = True
+    r3 = await sync.sync()
+    assert "待确认" in r3.status
+    assert store.pending_position("reader", "1", attempt=True) is not None
+    a3 = prep2.anchor_from_source(3)
+    sync.record(doc2, a3, updated_at=stamp + 120)
+    r4 = await sync.sync()
+    assert r4.status == "同步成功"
+    assert cloud["chapterUid"] == 3 and cloud["chapterOffset"] == 3
+    assert store.pending_position("reader", "1", attempt=True) is None
+    assert store.pending_position("reader", "1") is None
+
+    # 5. 同位置未匹配 attempt，用户手动按 s（manual=True）放弃旧意图并继续同步成功
+    a4 = prep2.anchor_from_source(5)
+    sync.record(doc2, a4, updated_at=stamp + 180)
+    return_unknown_next = True
+    assert "待确认" in (await sync.sync()).status
+    r5 = await sync.sync(manual=True)
+    assert r5.status == "同步成功"
+    assert cloud["chapterOffset"] == 5
+    assert store.pending_position("reader", "1", attempt=True) is None
+
+    # 6. 无 pending 仅残留旧 attempt 时，用户手动按 s（manual=True）也能放弃旧意图并同步当前本地位置
+    a5 = prep2.anchor_from_source(6)
+    saved_no_pending = store.save(doc2, a5, updated_at=stamp + 240)
+    store.start_attempt(PendingPosition("orphan-manual", saved_no_pending, 6))
+    assert store.pending_position("reader", "1") is None
+    r6 = await sync.sync(manual=True)
+    assert r6.status == "同步成功"
+    assert cloud["chapterOffset"] == 6
+    assert store.pending_position("reader", "1", attempt=True) is None
+    await provider.aclose()
+
+
+async def test_legacy_database_stale_cross_chapter_attempt_self_heals_without_migration(
+    tmp_path: Path,
+) -> None:
+    """历史数据库残留跨章旧 attempt（未修库、未改表结构）在首次自动同步核实后无损自愈。"""
+    import json
+    import sqlite3
+    import time
+
+    import httpx
+
+    from weread_tui.account.credentials import Credentials
+    from weread_tui.sync.models import PendingPosition
+    from weread_tui.sync.position_sync import PositionSync
+    from weread_tui.weread.provider import WereadProvider
+
+    book = Book("reader", "3300083732", "书")
+    ch31 = ChapterDocument(book, Chapter("31", "章31"), "甲乙丙丁戊己庚辛", "txt")
+    ch32 = ChapterDocument(book, Chapter("32", "章32"), "子丑寅卯辰巳午未", "txt")
+    prep31 = prepare_document(ch31.source, "txt")
+    prep32 = prepare_document(ch32.source, "txt")
+    stamp = time.time() - 120
+    db_path = tmp_path / "legacy_progress.sqlite3"
+
+    # 模拟历史数据库已残留的跨章停滞现场：ch31 的未匹配 attempt + ch32 的新 pending
+    legacy_store = ProgressStore(db_path)
+    pos31 = legacy_store.save(ch31, prep31.anchor_from_source(3), updated_at=stamp - 60)
+    stale_attempt = PendingPosition("legacy-attempt-31", pos31, 3)
+    legacy_store.save(ch32, prep32.anchor_from_source(4), updated_at=stamp, sync_offset=4)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO position_sync VALUES (?, ?, 'attempt', ?)",
+            ("reader", "3300083732", stale_attempt.encode()),
+        )
+
+    cloud: dict[str, int | float] = {
+        "chapterUid": 31,
+        "chapterOffset": 1,
+        "updateTime": stamp - 180,
+        "progress": 50,
+    }
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """响应旧库恢复后的进度查询与 ch32 写回。"""
+        if request.url.path == "/api/agent/gateway":
+            return httpx.Response(200, json={"bookId": "3300083732", "book": dict(cloud)})
+        if request.url.path == "/api/skills/apikeyGet":
+            return httpx.Response(200, json={"apikey": "key"})
+        if request.url.path == "/web/login/renewal":
+            return httpx.Response(200, json={"succ": 1})
+        if request.method == "GET":
+            state = {
+                "reader": {
+                    "psvts": "state-32",
+                    "bookInfo": {"bookId": "3300083732", "version": 1},
+                    "currentChapter": {"chapterUid": 32, "chapterIdx": 2},
+                }
+            }
+            return httpx.Response(
+                200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
+            )
+        body = json.loads(request.content)
+        cloud.update(chapterUid=32, chapterOffset=int(body["co"]), updateTime=time.time())
+        return httpx.Response(200, json={"succ": 1})
+
+    # 以全新实例重开原库：不修库、不改表结构，首次自动同步直接自愈
+    reopened = ProgressStore(db_path)
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="session", api_key="key"), httpx.MockTransport(respond)
+    )
+    sync = PositionSync(provider, reopened, book)
+    sync.attach(ch32)
+    outcome = await sync.sync()
+    assert outcome.status == "同步成功"
+    assert cloud["chapterUid"] == 32 and cloud["chapterOffset"] == 4
+    assert reopened.pending_position("reader", "3300083732", attempt=True) is None
+    assert reopened.pending_position("reader", "3300083732") is None
+    assert reopened.sync_receipt("reader", "3300083732") is not None
+    await provider.aclose()
+
+
+async def test_confirmed_write_readback_lag_rechecks_once_after_300ms_and_unknown_skips_recheck(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """写回 confirmed 首次读回未匹配时延迟 300ms 仅只读复核 1 次；unknown 不执行额外延迟复核。"""
+    import asyncio
+    import json
+    import time
+
+    import httpx
+
+    from weread_tui.account.credentials import Credentials
+    from weread_tui.sync.position_sync import PositionSync
+    from weread_tui.weread.provider import WereadProvider
+
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        """记录实际延迟秒数，避免单测空等真实墙钟时间。"""
+        sleeps.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    book = Book("reader", "1", "书")
+    doc = ChapterDocument(book, Chapter("2", "章"), "甲乙丙丁戊己", "txt")
+    prep = prepare_document(doc.source, "txt")
+    stamp = time.time() - 120
+    cloud: dict[str, int | float] = {
+        "chapterUid": 2,
+        "chapterOffset": 0,
+        "updateTime": stamp - 60,
+        "progress": 20,
+    }
+    mode = "lag-match"
+    pending_cloud_update: dict[str, int | float] | None = None
+    readbacks_after_write = 0
+    writes = 0
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """按 mode 控制读回滞后第 2 次匹配、持续不匹配与 unknown 响应。"""
+        nonlocal pending_cloud_update, readbacks_after_write, writes
+        if request.url.path == "/api/agent/gateway":
+            if writes > 0:
+                readbacks_after_write += 1
+                if (
+                    mode == "lag-match"
+                    and pending_cloud_update is not None
+                    and readbacks_after_write >= 2
+                ):
+                    cloud.update(pending_cloud_update)
+                    pending_cloud_update = None
+            return httpx.Response(200, json={"bookId": "1", "book": dict(cloud)})
+        if request.url.path == "/api/skills/apikeyGet":
+            return httpx.Response(200, json={"apikey": "key"})
+        if request.url.path == "/web/login/renewal":
+            return httpx.Response(200, json={"succ": 1})
+        if request.method == "GET":
+            state = {
+                "reader": {
+                    "psvts": "state-1",
+                    "bookInfo": {"bookId": "1", "version": 3},
+                    "currentChapter": {"chapterUid": 2, "chapterIdx": 1},
+                }
+            }
+            return httpx.Response(
+                200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
+            )
+        writes += 1
+        body = json.loads(request.content)
+        if mode == "unknown":
+            return httpx.Response(200, json={})
+        if mode == "lag-match":
+            pending_cloud_update = {
+                "chapterUid": 2,
+                "chapterOffset": int(body["co"]),
+                "updateTime": time.time(),
+            }
+        return httpx.Response(200, json={"succ": 1})
+
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="session", api_key="key"), httpx.MockTransport(respond)
+    )
+    store = ProgressStore(tmp_path / "progress.sqlite3")
+    sync = PositionSync(provider, store, book)
+
+    # 1. confirmed 写回 + 首次读回未匹配 + 300ms 后第 2 次读回匹配 -> 当轮完成并保存回执，仅写 1 次
+    sync.record(doc, prep.anchor_from_source(2), updated_at=stamp)
+    outcome1 = await sync.sync()
+    assert outcome1.status == "同步成功"
+    assert writes == 1
+    assert readbacks_after_write == 2
+    assert sleeps == [0.3]
+    assert store.pending_position("reader", "1", attempt=True) is None
+    assert store.sync_receipt("reader", "1") is not None
+
+    # 2. confirmed 写回 + 两次读回均未匹配 -> 延迟 300ms 仅复核 1 次，不重发写请求
+    mode = "lag-still-mismatch"
+    writes = 0
+    readbacks_after_write = 0
+    sleeps.clear()
+    sync.record(doc, prep.anchor_from_source(4), updated_at=stamp + 30)
+    outcome2 = await sync.sync()
+    assert "待确认" in outcome2.status
+    assert writes == 1
+    assert readbacks_after_write == 2
+    assert sleeps == [0.3]
+    assert store.pending_position("reader", "1", attempt=True) is not None
+
+    # 3. unknown 写回 + 首次读回未匹配 -> 不执行额外延迟复核（仅读回 1 次）
+    mode = "unknown"
+    writes = 0
+    readbacks_after_write = 0
+    sleeps.clear()
+    sync.record(doc, prep.anchor_from_source(5), updated_at=stamp + 60)
+    outcome3 = await sync.sync()
+    assert "待确认" in outcome3.status
+    assert writes == 1
+    assert readbacks_after_write == 1
+    assert sleeps == []
+    assert asyncio.sleep is fake_sleep
+    await provider.aclose()
+
+
+async def test_unconfirmed_and_superseded_logs_carry_sanitized_diagnostics_without_leaking_secrets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """未核实与放弃意图告警均含完整结构化诊断字段，绝不泄露响应值、凭据、书名、章节名或正文。"""
+    import asyncio
+    import json
+    import time
+
+    import httpx
+
+    from weread_tui.account.credentials import Credentials
+    from weread_tui.core import diagnostics
+    from weread_tui.sync.position_sync import PositionSync
+    from weread_tui.weread.provider import WereadProvider
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    assert diagnostics.configure(level="warning")
+
+    async def fast_sleep(_delay: float) -> None:
+        """避免本用例等待真实 300ms 延迟。"""
+
+    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+
+    book = Book("reader", "b1", "隐私书名_SECRET")
+    doc = ChapterDocument(book, Chapter("2", "隐私章节_SECRET"), "隐私正文甲乙丙丁戊己", "txt")
+    prep = prepare_document(doc.source, "txt")
+    stamp = time.time() - 120
+    cloud: dict[str, int | float] = {
+        "chapterUid": 2,
+        "chapterOffset": 1,
+        "updateTime": stamp - 60,
+        "progress": 20,
+    }
+    write_response_mode = "unknown-dict"
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """按 write_response_mode 返回带敏感值的 unknown 或 confirmed 响应，且云端保持旧坐标。"""
+        if request.url.path == "/api/agent/gateway":
+            return httpx.Response(200, json={"bookId": "b1", "book": dict(cloud)})
+        if request.url.path == "/api/skills/apikeyGet":
+            return httpx.Response(200, json={"apikey": "SECRET_APIKEY"})
+        if request.url.path == "/web/login/renewal":
+            return httpx.Response(200, json={"succ": 1})
+        if request.method == "GET":
+            state = {
+                "reader": {
+                    "psvts": "SECRET_PSVTS",
+                    "bookInfo": {"bookId": "b1", "version": 3},
+                    "currentChapter": {"chapterUid": 2, "chapterIdx": 1},
+                }
+            }
+            return httpx.Response(
+                200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
+            )
+        if write_response_mode == "unknown-dict":
+            return httpx.Response(
+                200,
+                json={"zKey": "SECRET_RESP_VAL_Z", "aKey": "SECRET_RESP_VAL_A"},
+            )
+        return httpx.Response(200, json={"succ": 1, "extra": "SECRET_CONFIRMED_VAL"})
+
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="SECRET_SKEY", api_key="SECRET_APIKEY"),
+        httpx.MockTransport(respond),
+    )
+    store = ProgressStore(tmp_path / "progress.sqlite3")
+    sync = PositionSync(provider, store, book)
+
+    # 1. 写回 unknown（缺 succ 且含敏感值）-> sync.position.unconfirmed
+    sync.record(doc, prep.anchor_from_source(4), updated_at=stamp)
+    await sync.sync()
+
+    # 2. 同位置自动核实 -> sync.position.unconfirmed (attempt_unmatched)
+    await sync.sync()
+
+    # 3. 翻页到新位置 -> sync.position.attempt_superseded (newer_position) + 写回 confirmed 但读回未匹配 -> sync.position.unconfirmed (readback_mismatch)
+    write_response_mode = "confirmed-mismatch"
+    sync.record(doc, prep.anchor_from_source(6), updated_at=stamp + 30)
+    await sync.sync()
+    await provider.aclose()
+
+    content = (tmp_path / ".local/state/weread-tui/weread.log").read_text()
+    for sensitive in (
+        "隐私书名_SECRET",
+        "隐私章节_SECRET",
+        "隐私正文",
+        "SECRET_RESP_VAL_Z",
+        "SECRET_RESP_VAL_A",
+        "SECRET_CONFIRMED_VAL",
+        "SECRET_SKEY",
+        "SECRET_APIKEY",
+        "SECRET_PSVTS",
+    ):
+        assert sensitive not in content
+
+    records = [json.loads(line.split(" ", 3)[3]) for line in content.splitlines() if line.strip()]
+    unconfirmed = [rec for rec in records if rec.get("stage") == "sync.position.unconfirmed"]
+    superseded = [rec for rec in records if rec.get("stage") == "sync.position.attempt_superseded"]
+
+    assert len(unconfirmed) == 3
+    # 第 1 条：写回 unknown (missing_succ)
+    assert unconfirmed[0]["write_result"] == "unknown"
+    assert unconfirmed[0]["http_status"] == 200
+    assert unconfirmed[0]["reason"] == "missing_succ"
+    assert unconfirmed[0]["response_keys"] == ["aKey", "zKey"]
+    assert unconfirmed[0]["expected_chapter_uid"] == "2"
+    assert unconfirmed[0]["expected_offset"] == 4
+    assert unconfirmed[0]["cloud_chapter_uid"] == "2"
+    assert unconfirmed[0]["cloud_offset"] == 1
+
+    # 第 2 条：同位置自动核实未匹配
+    assert unconfirmed[1]["write_result"] is None
+    assert unconfirmed[1]["http_status"] is None
+    assert unconfirmed[1]["reason"] == "attempt_unmatched"
+    assert unconfirmed[1]["response_keys"] == []
+    assert unconfirmed[1]["expected_chapter_uid"] == "2"
+    assert unconfirmed[1]["expected_offset"] == 4
+    assert unconfirmed[1]["cloud_chapter_uid"] == "2"
+    assert unconfirmed[1]["cloud_offset"] == 1
+
+    # 放弃旧意图告警
+    assert len(superseded) == 1
+    assert superseded[0]["write_result"] is None
+    assert superseded[0]["http_status"] is None
+    assert superseded[0]["reason"] == "newer_position"
+    assert superseded[0]["response_keys"] == []
+    assert superseded[0]["expected_chapter_uid"] == "2"
+    assert superseded[0]["expected_offset"] == 4
+    assert superseded[0]["cloud_chapter_uid"] == "2"
+    assert superseded[0]["cloud_offset"] == 1
+
+    # 第 3 条：写回 confirmed 但复核后读回仍未匹配
+    assert unconfirmed[2]["write_result"] == "confirmed"
+    assert unconfirmed[2]["http_status"] == 200
+    assert unconfirmed[2]["reason"] == "readback_mismatch"
+    assert unconfirmed[2]["response_keys"] == ["extra", "succ"]
+    assert unconfirmed[2]["expected_chapter_uid"] == "2"
+    assert unconfirmed[2]["expected_offset"] == 6
+    assert unconfirmed[2]["cloud_chapter_uid"] == "2"
+    assert unconfirmed[2]["cloud_offset"] == 1

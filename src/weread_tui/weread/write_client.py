@@ -7,6 +7,7 @@ from urllib.parse import quote
 
 import httpx
 
+from weread_tui.account.web_session import ResponseAccountMismatch
 from weread_tui.weread.chapter_protocol import encode_id
 from weread_tui.weread.write_protocol import WriteContext
 
@@ -39,13 +40,52 @@ async def matching_account(client: httpx.AsyncClient, api_key: str) -> bool:
     )
 
 
+def _sorted_keys(data: dict[Any, Any]) -> tuple[str, ...]:
+    """返回字典顶层键的排序元组，仅保留脱敏键名不含任何值。"""
+    return tuple(sorted(str(key) for key in data))
+
+
+def _response_keys(response: httpx.Response) -> tuple[str, ...]:
+    """安全提取非 2xx 响应的 JSON 顶层键，解析失败或非对象时返回空元组。"""
+    try:
+        parsed = response.json()
+    except ValueError:
+        return ()
+    return _sorted_keys(parsed) if isinstance(parsed, dict) else ()
+
+
+def _not_sent_reason(error: httpx.RequestError) -> str:
+    """将发送前连接异常归类为固定脱敏原因标签。"""
+    if isinstance(error, httpx.ConnectTimeout):
+        return "connect_timeout"
+    if isinstance(error, httpx.PoolTimeout):
+        return "pool_timeout"
+    return "connect_error"
+
+
+def _unknown_request_reason(error: httpx.RequestError) -> str:
+    """将发送后结果不明的网络异常归类为固定脱敏原因标签。"""
+    if isinstance(error, httpx.ReadTimeout):
+        return "read_timeout"
+    if isinstance(error, httpx.WriteTimeout):
+        return "write_timeout"
+    if isinstance(error, httpx.TimeoutException):
+        return "timeout"
+    return "request_error"
+
+
 @dataclass(frozen=True)
 class WriteResult:
-    """status 区分回执、拒绝、未发送和结果不明；data 不参与日志表示。"""
+    """status 区分回执、拒绝、未发送和结果不明；data 不参与日志表示。
+
+    reason 为固定脱敏分类原因，response_keys 为排序后的响应顶层键元组，绝不包含字段值。
+    """
 
     status: Literal["confirmed", "rejected", "not_sent", "unknown"]
     data: dict[str, Any] = field(default_factory=dict, repr=False)
     http_status: int | None = None
+    reason: str = ""
+    response_keys: tuple[str, ...] = ()
 
 
 class WriteClient:
@@ -68,24 +108,73 @@ class WriteClient:
                 headers={"Referer": self.referer, "Origin": "https://weread.qq.com"},
                 follow_redirects=False,
             )
-        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
-            return WriteResult("not_sent")
-        except httpx.RequestError:
-            return WriteResult("unknown")
-        if 400 <= response.status_code < 500:
-            return WriteResult("rejected", http_status=response.status_code)
-        if not 200 <= response.status_code < 300:
-            return WriteResult("unknown", http_status=response.status_code)
+        except ResponseAccountMismatch:
+            raise
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as error:
+            return WriteResult("not_sent", reason=_not_sent_reason(error))
+        except httpx.RequestError as error:
+            return WriteResult("unknown", reason=_unknown_request_reason(error))
+        status_code = response.status_code
+        if status_code == 429:
+            return WriteResult(
+                "not_sent",
+                http_status=status_code,
+                reason="rate_limited",
+                response_keys=_response_keys(response),
+            )
+        if 300 <= status_code < 400:
+            return WriteResult(
+                "rejected",
+                http_status=status_code,
+                reason="auth_redirect",
+                response_keys=_response_keys(response),
+            )
+        if 400 <= status_code < 500:
+            return WriteResult(
+                "rejected",
+                http_status=status_code,
+                reason="http_auth_rejected"
+                if status_code in (401, 403)
+                else "http_client_rejected",
+                response_keys=_response_keys(response),
+            )
+        if not 200 <= status_code < 300:
+            return WriteResult(
+                "unknown",
+                http_status=status_code,
+                reason="http_server_error" if status_code >= 500 else "http_unexpected_status",
+                response_keys=_response_keys(response),
+            )
         try:
             data = response.json()
         except ValueError:
-            return WriteResult("unknown", http_status=response.status_code)
+            return WriteResult("unknown", http_status=status_code, reason="invalid_json")
         if not isinstance(data, dict):
-            return WriteResult("unknown", http_status=response.status_code)
-        if data.get("errCode", data.get("errcode", 0)) or data.get("succ") in (0, False):
-            return WriteResult("rejected", data, response.status_code)
+            return WriteResult("unknown", http_status=status_code, reason="non_object_json")
+        keys = _sorted_keys(data)
+        err_code = data.get("errCode", data.get("errcode", 0))
+        if err_code or data.get("succ") in (0, False):
+            if err_code in AUTH_ERROR_CODES:
+                reason = "auth_error_code"
+            elif err_code == TOKEN_EXPIRED_CODE:
+                reason = "token_expired"
+            elif err_code:
+                reason = "service_error_code"
+            else:
+                reason = "succ_false"
+            return WriteResult("rejected", data, status_code, reason=reason, response_keys=keys)
         accepted = bool(data.get(identifier)) if identifier else data.get("succ") == 1
-        return WriteResult("confirmed" if accepted else "unknown", data, response.status_code)
+        if accepted:
+            return WriteResult(
+                "confirmed", data, status_code, reason="confirmed", response_keys=keys
+            )
+        if not data:
+            unknown_reason = "empty_json_object"
+        elif identifier:
+            unknown_reason = "missing_identifier"
+        else:
+            unknown_reason = "missing_succ"
+        return WriteResult("unknown", data, status_code, reason=unknown_reason, response_keys=keys)
 
     def annotation_fields(self, range_value: str) -> dict[str, Any]:
         """按当前章节身份建立 range_value 的批注字段，不猜测章节序号或版本。"""

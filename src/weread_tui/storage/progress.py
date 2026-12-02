@@ -203,7 +203,10 @@ class ProgressStore:
                     (account, book),
                 ).fetchone()
                 position = event.position
-                if row != (
+                if row is None:
+                    if get_record(database, account, book, "attempt") != event.encode():
+                        return False
+                elif row != (
                     position.chapter_uid,
                     position.anchor.revision,
                     position.anchor.run_id,

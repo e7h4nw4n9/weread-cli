@@ -127,6 +127,135 @@ async def test_failed_writes_are_classified_without_automatic_retries(
     assert len(requests) == 1
 
 
+@pytest.mark.parametrize(
+    "response_factory,expected_status,expected_http,expected_reason,expected_keys",
+    [
+        (
+            lambda: httpx.Response(429, json={"z_secret": "SECRET_VAL", "a_info": "SECRET_2"}),
+            "not_sent",
+            429,
+            "rate_limited",
+            ("a_info", "z_secret"),
+        ),
+        (
+            lambda: httpx.Response(302, headers={"Location": "https://weread.qq.com/login"}),
+            "rejected",
+            302,
+            "auth_redirect",
+            (),
+        ),
+        (
+            lambda: httpx.Response(307),
+            "rejected",
+            307,
+            "auth_redirect",
+            (),
+        ),
+        (
+            lambda: httpx.Response(200, json={}),
+            "unknown",
+            200,
+            "empty_json_object",
+            (),
+        ),
+        (
+            lambda: httpx.Response(200, json={"zKey": "SECRET_VAL", "aKey": "TOKEN_VAL"}),
+            "unknown",
+            200,
+            "missing_succ",
+            ("aKey", "zKey"),
+        ),
+        (
+            lambda: httpx.Response(200, json={"succ": 1, "extra": "SECRET_VAL"}),
+            "confirmed",
+            200,
+            "confirmed",
+            ("extra", "succ"),
+        ),
+        (
+            lambda: httpx.Response(200, json={"errCode": -2012, "errMsg": "SECRET_MSG"}),
+            "rejected",
+            200,
+            "auth_error_code",
+            ("errCode", "errMsg"),
+        ),
+        (
+            lambda: httpx.Response(200, json={"errCode": -2054, "detail": "SECRET_TOKEN"}),
+            "rejected",
+            200,
+            "token_expired",
+            ("detail", "errCode"),
+        ),
+        (
+            lambda: httpx.Response(200, json={"errCode": -9999, "errMsg": "SECRET_ERR"}),
+            "rejected",
+            200,
+            "service_error_code",
+            ("errCode", "errMsg"),
+        ),
+        (
+            lambda: httpx.Response(200, json={"succ": 0, "msg": "SECRET_FAIL"}),
+            "rejected",
+            200,
+            "succ_false",
+            ("msg", "succ"),
+        ),
+    ],
+)
+async def test_write_result_classifies_429_3xx_and_exposes_sanitized_reason_and_sorted_keys(
+    response_factory: object,
+    expected_status: str,
+    expected_http: int,
+    expected_reason: str,
+    expected_keys: tuple[str, ...],
+) -> None:
+    """HTTP 429 归类为未发送，3xx 归类为认证失效拒绝，WriteResult 仅暴露脱敏原因与排序顶层键。"""
+    assert callable(response_factory)
+
+    def respond(_request: httpx.Request) -> httpx.Response:
+        """返回预设合成响应验证错误分类与脱敏字段。"""
+        response = response_factory()
+        assert isinstance(response, httpx.Response)
+        return response
+
+    async with create_web_client(Credentials(), httpx.MockTransport(respond)) as client:
+        result = await WriteClient(client, CONTEXT).write_position({"co": 1})
+    assert result.status == expected_status
+    assert result.http_status == expected_http
+    assert result.reason == expected_reason
+    assert result.response_keys == expected_keys
+    rendered = repr(result)
+    for secret in (
+        "SECRET_VAL",
+        "SECRET_2",
+        "TOKEN_VAL",
+        "SECRET_MSG",
+        "SECRET_TOKEN",
+        "SECRET_ERR",
+        "SECRET_FAIL",
+    ):
+        assert secret not in rendered
+
+
+async def test_write_client_propagates_response_account_mismatch() -> None:
+    """写回响应携带其他账号 wr_vid 时，专用异常穿透写回边界且兼容 httpx.RequestError。"""
+    from weread_tui.account.web_session import ResponseAccountMismatch
+
+    def respond(_request: httpx.Request) -> httpx.Response:
+        """模拟服务端写回响应下发跨账号 Cookie。"""
+        return httpx.Response(
+            200,
+            json={"succ": 1},
+            headers={"Set-Cookie": "wr_vid=other-account; Domain=.weread.qq.com; Path=/"},
+        )
+
+    credentials = Credentials(vid="reader", skey="secret")
+    async with create_web_client(credentials, httpx.MockTransport(respond)) as client:
+        with pytest.raises(ResponseAccountMismatch) as exc_info:
+            await WriteClient(client, CONTEXT).write_position({"co": 1})
+    assert isinstance(exc_info.value, httpx.RequestError)
+
+
 async def test_private_thought_uses_numeric_visibility_flag() -> None:
     """官网私密字段为数值 1，不能仅凭 Python True 等于 1 就忽略 JSON 类型。"""
 
