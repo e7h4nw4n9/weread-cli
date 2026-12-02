@@ -173,7 +173,7 @@ async def open_page(app: WereadApp, pilot: Pilot[None]) -> GraphicsScreen:
 async def test_idle_sync_and_reflow_do_not_create_additional_reading_events(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """实际移动后 5 秒同步；恢复及重排不增加写入，s 可核实当前状态。"""
+    """翻页仅本地落盘不自动回传，恢复及重排不增加写入，按 s 才手动同步并核实无待同步状态。"""
     server = CloudServer()
     async with sync_app(tmp_path, monkeypatch, server) as (app, pilot, store):
         screen = await open_page(app, pilot)
@@ -190,7 +190,8 @@ async def test_idle_sync_and_reflow_do_not_create_additional_reading_events(
         await asyncio.wait_for(app.workers.wait_for_complete(), 15)
         assert store.load("reader", "1") == saved
         assert not server.writes
-        await asyncio.wait_for(server.started.wait(), 7)
+        await pilot.press("s")
+        await asyncio.wait_for(server.started.wait(), 5)
         await asyncio.wait_for(app.workers.wait_for_complete(), 15)
         assert (
             len(server.writes) == 1 and screen.sync is not None and screen.sync.status == "同步成功"

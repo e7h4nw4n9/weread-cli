@@ -20,13 +20,13 @@ from weread_tui.ui.reader import ReaderScreen
 from weread_tui.weread.provider import WereadProvider
 
 
-@pytest.mark.parametrize("exit_reason", ["chapter", "leave", "quit", "local"])
+@pytest.mark.parametrize("exit_reason", ["leave", "quit", "local"])
 async def test_transition_cancels_old_sync_before_freezing_generation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     exit_reason: str,
 ) -> None:
-    """exit_reason 覆盖切章、离书、退出及本地收口；旧锁释放后才能切换正文。"""
+    """exit_reason 覆盖离书、退出及本地收口；旧锁释放后才能收口退出。"""
     async with reading_app(tmp_path, monkeypatch, cloud={}) as (app, pilot, store):
         page = await wait_for_page(app, pilot)
         reader = reader_for(app)
@@ -58,11 +58,7 @@ async def test_transition_cancels_old_sync_before_freezing_generation(
 
         monkeypatch.setattr(reader.sync, "sync", settled)
         reader.document = None if exit_reason == "quit" else reader.document
-        if exit_reason == "chapter":
-            await pilot.press("right_square_bracket")
-            next_page = await wait_for_page(app, pilot)
-            assert next_page.document.chapter.uid == "3"
-        elif exit_reason == "leave":
+        if exit_reason == "leave":
             page.action_back()
             await asyncio.wait_for(cancelled.wait(), 1)
             await app.workers.wait_for_complete()
@@ -79,6 +75,49 @@ async def test_transition_cancels_old_sync_before_freezing_generation(
             )
         assert cancelled.is_set() and old.done()
         await asyncio.gather(old, return_exceptions=True)
+
+
+async def test_chapter_switch_does_not_block_or_cancel_inflight_sync_and_preserves_time_interval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """切章不阻塞等待也不取消在途同步，且不重置书籍级活跃在线时长区间。"""
+    async with reading_app(tmp_path, monkeypatch, cloud={}) as (app, pilot, _store):
+        await wait_for_page(app, pilot)
+        reader = reader_for(app)
+        assert reader.sync is not None
+        entered, release = asyncio.Event(), asyncio.Event()
+        cancelled = False
+
+        async def blocked(*, manual: bool = False) -> None:
+            """manual 对齐同步接口；模拟持有真实书籍锁的在途后台同步。"""
+            nonlocal cancelled
+            assert reader.sync is not None
+            async with reader.sync.lock:
+                entered.set()
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    cancelled = True
+                    raise
+
+        monkeypatch.setattr(reader.sync, "sync", blocked)
+        inflight = asyncio.create_task(reader.synchronize())
+        await asyncio.wait_for(entered.wait(), 1)
+        reader.reading_clock.total += 12.5
+        reader.flush_reading_time()
+        interval_id = reader.time_interval
+        try:
+            await pilot.press("right_square_bracket")
+            next_page = await wait_for_page(app, pilot)
+            assert next_page.document.chapter.uid == "3"
+            assert not inflight.done() and not cancelled
+            assert reader.time_interval == interval_id
+            assert reader.time_ledger.online_seconds >= 12.5
+        finally:
+            release.set()
+            await asyncio.wait_for(inflight, 3)
+        assert not cancelled
 
 
 async def test_lock_wait_uses_three_second_total_budget_and_retains_time(

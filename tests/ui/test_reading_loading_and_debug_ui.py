@@ -117,11 +117,12 @@ async def test_app_restore_shows_centered_loading_without_top_right_toast() -> N
         )
 
 
-async def test_chapter_switch_shows_loading_immediately_before_settlement_finishes(
+async def test_chapter_switch_shows_loading_immediately_while_fetching_uncached_chapter(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """切上下章时在旧章结算阻塞期间立刻展示居中『正在切换章节…』，无空屏等待。"""
+    """切上下章加载未缓存目标章节时立刻展示居中『正在切换章节…』，无空屏等待。"""
+    monkeypatch.setattr(ReaderScreen, "PREFETCH_DELAY_SECONDS", 5.0)
     app = _build_reading_app(
         tmp_path,
         monkeypatch,
@@ -141,13 +142,18 @@ async def test_chapter_switch_shows_loading_immediately_before_settlement_finish
         reader = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
         entered = asyncio.Event()
         release = asyncio.Event()
+        original_get_chapter = reader.provider.get_chapter
 
-        async def slow_settle(*, local_only: bool = False) -> None:
-            """阻塞结算以验证切章首帧即显示 loading。"""
-            entered.set()
-            await release.wait()
+        async def slow_get_chapter(
+            book: Book, chapter: Chapter, *, prefer_cache: bool = False
+        ) -> ChapterDocument:
+            """阻塞目标章正文拉取以验证切章首帧即显示 loading。"""
+            if chapter.uid == "3":
+                entered.set()
+                await release.wait()
+            return await original_get_chapter(book, chapter, prefer_cache=prefer_cache)
 
-        monkeypatch.setattr(reader, "settle_before_transition", slow_settle)
+        monkeypatch.setattr(reader.provider, "get_chapter", slow_get_chapter)
         try:
             await pilot.press("]")
             await asyncio.wait_for(entered.wait(), timeout=3)

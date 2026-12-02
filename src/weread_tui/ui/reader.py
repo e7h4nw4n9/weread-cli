@@ -5,7 +5,6 @@ import json
 import sqlite3
 from dataclasses import replace
 from functools import partial
-from time import monotonic
 from typing import ClassVar
 from uuid import uuid4
 
@@ -26,6 +25,7 @@ from weread_tui.reading.source_positions import prepare_document
 from weread_tui.reading.time_ledger import BookTimeLedger
 from weread_tui.rendering.session_render_cache import SessionRenderWorkspace
 from weread_tui.storage.progress import ProgressStore
+from weread_tui.sync.models import PendingPosition
 from weread_tui.sync.position_sync import PositionSync
 from weread_tui.sync.time_sync import settle_online
 from weread_tui.terminal.terminal import terminal_capabilities
@@ -47,6 +47,7 @@ class ReaderScreen(Screen[None]):
 
     BINDINGS: ClassVar[list[BindingType]] = [*LOADING_BINDINGS]
     PREFETCH_DELAY_SECONDS = 0.8
+    AUTO_TIME_SYNC_BACKOFF_SECONDS = 60.0
     DEFAULT_CSS = """
     ReaderScreen #reading-status { display: none; }
     ReaderScreen #debug-status {
@@ -87,17 +88,13 @@ class ReaderScreen(Screen[None]):
         self.close_task: asyncio.Task[None] | None = None
         self.loading = False
         self.sync = PositionSync(provider, progress, book) if progress is not None else None
-        self.sync_timer: Timer | None = None
         self.syncing = False
         self.sync_task: asyncio.Task[object] | None = None
         self.settlement_lock = asyncio.Lock()
         self.transitioning = False
-        self.next_target: ChapterTarget | None = None
-        self._settlement_prefetch_task: asyncio.Task[bool] | None = None
-        self._settlement_prefetch_uid: str | None = None
         self.sync_notice_version = 0
         self.manual_notice_requested = False
-        self.last_reading_event = 0.0
+        self.manual_followup_requested = False
         self.record_start = resume_plan is None
         self.graphic_screen: GraphicsScreen | None = None
         self._render_workspace: SessionRenderWorkspace | None = None
@@ -107,6 +104,7 @@ class ReaderScreen(Screen[None]):
         self.time_ledger = BookTimeLedger(book.account_id, book.book_id)
         self.time_anchor = ""
         self.time_saved_at = self.reading_clock.last
+        self.auto_time_sync_retry_at = 0.0
         if progress is not None:
             try:
                 progress.recover_reading_time(book.account_id, book.book_id, self.time_session)
@@ -178,13 +176,6 @@ class ReaderScreen(Screen[None]):
         self.run_worker(workspace.warm_up(), group="render-warmup", exclusive=True)
         self.start_load()
         self.set_interval(1, self.tick_reading_time)
-        self.set_interval(30, self.retry_sync)
-        if (
-            self.sync is not None
-            and self.progress is not None
-            and self.progress.pending_position(self.book.account_id, self.book.book_id)
-        ):
-            self.sync_timer = self.set_timer(5, self.retry_sync)
 
     def adjacent_chapter(self, offset: int) -> Chapter | None:
         """返回当前章节偏移 offset 处的相邻章节，越界或缺失时返回 None。"""
@@ -290,36 +281,11 @@ class ReaderScreen(Screen[None]):
             foreground=foreground,
         )
 
-    def _cancel_settlement_prefetch(self) -> None:
-        """立即取消切章结算期间启动的目标新章只读预热任务并清理追踪句柄。"""
-        task = self._settlement_prefetch_task
-        self._settlement_prefetch_task = None
-        self._settlement_prefetch_uid = None
-        if task is not None and not task.done():
-            task.cancel()
-
-    def _start_settlement_prefetch(self, chapter: Chapter) -> None:
-        """在等待旧章结算期间并行只读预热 chapter 的原始阅读缓存，改选新章时立即终止旧预热。"""
-        if self.closing or self.close_task is not None or self.provider.read_cache is None:
-            self._cancel_settlement_prefetch()
-            return
-        if (
-            self._settlement_prefetch_uid == chapter.uid
-            and self._settlement_prefetch_task is not None
-            and not self._settlement_prefetch_task.done()
-        ):
-            return
-        self._cancel_settlement_prefetch()
-        self._settlement_prefetch_uid = chapter.uid
-        self._settlement_prefetch_task = asyncio.create_task(
-            self.provider.prefetch_chapter(self.book, chapter)
-        )
-
-    def start_load(self, *, force_refresh: bool = False) -> None:
-        """按 force_refresh 启动当前章节加载，取消旧请求及挂起预取；强刷时失效当前章会话渲染缓存。"""
+    def start_load(
+        self, *, force_refresh: bool = False, loading_message: str | None = None
+    ) -> None:
+        """按 force_refresh 与可选 loading_message 启动当前章节加载，取消旧请求及挂起预取；强刷时失效当前章会话渲染缓存。"""
         self.cancel_prefetch()
-        if force_refresh or self._settlement_prefetch_uid != self.chapter.uid:
-            self._cancel_settlement_prefetch()
         if force_refresh and self._render_workspace is not None:
             self._render_workspace.invalidate_chapter(self.book.book_id, self.chapter.uid)
         self.reading_clock.pause("加载")
@@ -332,7 +298,9 @@ class ReaderScreen(Screen[None]):
                 monotonic_ns(),
             )
         self.loading = True
-        self.show_loading("正在刷新章节…" if force_refresh else "正在加载章节…")
+        self.show_loading(
+            loading_message or ("正在刷新章节…" if force_refresh else "正在加载章节…")
+        )
         self.run_worker(
             self.load_chapter(self.load_version, force_refresh=force_refresh),
             group="chapter",
@@ -354,20 +322,6 @@ class ReaderScreen(Screen[None]):
                     self.provider, self.book, self.chapters, plan, prefer_cache=prefer_cache
                 )
             else:
-                if (
-                    prefer_cache
-                    and self._settlement_prefetch_task is not None
-                    and self._settlement_prefetch_uid == self.chapter.uid
-                ):
-                    warm_task = self._settlement_prefetch_task
-                    try:
-                        await warm_task
-                    finally:
-                        if self._settlement_prefetch_task is warm_task:
-                            self._settlement_prefetch_task = None
-                            self._settlement_prefetch_uid = None
-                    if version != self.load_version or self.closing or self.transitioning:
-                        return
                 document = await self.provider.get_chapter(
                     self.book, self.chapter, prefer_cache=prefer_cache
                 )
@@ -425,7 +379,7 @@ class ReaderScreen(Screen[None]):
                 reading_changed=self.reading_changed,
                 reading_clock=self.reading_clock,
                 reading_time_status=self.reading_time_status,
-                retry_sync=partial(self.retry_sync, manual=True),
+                retry_sync=self.retry_sync,
                 session_expired=self.session_expired,
                 catalogue_closed=self.apply_cloud_resume,
                 prefer_cache=prefer_cache,
@@ -494,15 +448,14 @@ class ReaderScreen(Screen[None]):
                     self.recovery_point = ResumePoint(anchor, stamp, "local", "")
             self.resume_plan = None
             self.record_start = False
-            self.close_time_interval()
+            self.flush_reading_time()
             self.graphic_screen = None
             self.start_load(force_refresh=True)
             return
         if reason == "sync-cloud":
-            self.show_loading("正在切换章节…")
             self.close_time_interval()
             self.graphic_screen = None
-            self.start_load()
+            self.start_load(loading_message="正在切换章节…")
             return
         if reason is None:
             self.cancel_prefetch()
@@ -513,9 +466,8 @@ class ReaderScreen(Screen[None]):
         self.close_time_interval()
         self.graphic_screen = None
         if fallback is not None:
-            self.show_loading("正在切换章节…")
             self.resume_plan = fallback
-            self.start_load()
+            self.start_load(loading_message="正在切换章节…")
         else:
             self.resume_plan = None
             self.hide_loading("定位失败")
@@ -533,59 +485,31 @@ class ReaderScreen(Screen[None]):
     def chapter_selected(
         self, chapter: Chapter | None, *, target: ChapterTarget | None = None
     ) -> None:
-        """chapter 为明确选择；target 携带连续翻章落点，默认章首，结算期间改选时立即切换并行预热目标。"""
+        """chapter 为明确选择；target 携带连续翻章落点，默认章首，直接加载新章不等待云端结算。"""
         if chapter is not None and self.close_task is None and not self.closing:
             self.cancel_prefetch()
+            self.reading_clock.pause("加载")
+            self.flush_reading_time()
             chosen = target or ChapterTarget(chapter)
-            self.next_target = chosen
-            # 在进入结算锁前立即显示切章 loading，消除旧章 1.5-3 秒同步结算造成的空屏。
-            self.show_loading("正在切换章节…")
             info(
                 "reader.chapter_change",
                 book_id=self.book.book_id,
                 chapter_uid=chosen.chapter.uid,
                 landing=chosen.landing,
             )
-            if self.transitioning:
-                self._start_settlement_prefetch(chosen.chapter)
-            elif not self.closing:
-                self.transitioning = True
-                self.run_worker(self.select_after_settlement(), group="transition")
-
-    async def select_after_settlement(self) -> None:
-        """先结算旧正文（期间并行只读预热目标新章原始缓存），再消费等待期间最后一次明确选章。"""
-        handed_off = False
-        try:
-            if self.next_target is not None and not self.closing:
-                self._start_settlement_prefetch(self.next_target.chapter)
-            await self.settle_before_transition()
-            target = self.next_target
-            if target is None or self.closing or self.close_task is not None:
-                return
-            if self._settlement_prefetch_uid != target.chapter.uid:
-                self._cancel_settlement_prefetch()
-            self.next_target = None
-            self.chapter_target = target
+            self.chapter_target = chosen
             self.pending_cloud_resume = None
             self.recovery_point = None
-            self.chapter = target.chapter
+            self.chapter = chosen.chapter
             self.record_start = True
             self.document = None
             self.graphic_screen = None
             self.resume_plan = None
-            # 必须在 start_load() 前复位 transitioning，避免 eager_task_factory 下命中缓存的协程同步早退。
-            self.transitioning = False
-            handed_off = True
-            self.start_load()
-        finally:
-            if not handed_off:
-                self._cancel_settlement_prefetch()
-            self.transitioning = self.close_task is not None
+            self.start_load(loading_message="正在切换章节…")
 
     def change_chapter(self, offset: int) -> None:
         """按 offset 更新目标章节，快速输入通过独占任务和版本保留最后目标。"""
-        chapter = self.next_target.chapter if self.next_target else self.chapter
-        index = self.chapters.index(chapter) + offset
+        index = self.chapters.index(self.chapter) + offset
         if 0 <= index < len(self.chapters):
             self.chapter_selected(self.chapters[index])
         else:
@@ -604,28 +528,108 @@ class ReaderScreen(Screen[None]):
         self.app.push_screen(HelpScreen(current_module="graphics"))
 
     def reading_changed(self) -> None:
-        """真实阅读已落盘，重新计算 5 秒停稳窗口。"""
+        """真实阅读已落盘；清除挂起的云端恢复目标，不触发翻页自动联网回传。"""
         self.pending_cloud_resume = None
-        self.last_reading_event = monotonic()
-        if self.sync_timer is not None:
-            self.sync_timer.stop()
-        self.sync_timer = self.set_timer(5, self.retry_sync)
 
-    def retry_sync(self, *, manual: bool = False) -> None:
-        """停稳或定期重连后安排一次同步；manual 表示明确的 s 重试。"""
-        if manual and self.syncing:
+    def _is_offline_reading(self) -> bool:
+        """判断当前是否处于断网降级离线阅读状态；离线期间不触发在线时长上报。"""
+        if self.document is not None:
+            return self.document.from_cache
+        return self.provider.using_cache
+
+    def _has_uploadable_online_time(self, *, has_position: bool) -> bool:
+        """判断当前是否存在可上报的在线整数有效时长（非离线降级、满 1 秒且存在本书位置）。"""
+        return (
+            not self._is_offline_reading()
+            and int(self.time_ledger.online_seconds) >= 1
+            and has_position
+        )
+
+    def _is_sync_current(self, *, allow_rollback: bool) -> bool:
+        """核实当前同步是否仍属于有效阅读期，allow_rollback 控制退场阶段是否允许滚回。"""
+        return not self.closing and (not allow_rollback or not self.transitioning)
+
+    def _inspect_sync_readiness(
+        self,
+    ) -> tuple[PendingPosition | None, PendingPosition | None, bool]:
+        """结算阅读时钟并查询本书待同步位置、未核实意图以及是否存在可上报在线整数秒。"""
+        self._absorb_reading_time()
+        assert self.progress is not None
+        account, book = self.book.account_id, self.book.book_id
+        pending = self.progress.pending_position(account, book)
+        attempt = self.progress.pending_position(account, book, attempt=True)
+        has_position = pending is not None or self.progress.load(account, book) is not None
+        return pending, attempt, self._has_uploadable_online_time(has_position=has_position)
+
+    def _post_sync_notice(self) -> None:
+        """将当前同步结果以 SyncNotice 转发给应用统一去重通知。"""
+        if self.sync is None:
+            return
+        self.app.post_message(
+            SyncNotice(
+                self.book.account_id,
+                self.book.book_id,
+                self.sync.status,
+                self.sync.notice_level,
+                False,
+            )
+        )
+
+    def _prepare_manual_followup(
+        self, *, started: PendingPosition | None, was_manual: bool
+    ) -> tuple[bool, str | None]:
+        """前序同步结束后消费排队中的手动跟进请求；started/was_manual 用于判定是否仍有新进度或 ≥1 秒在线时长。"""
+        self.manual_followup_requested = False
+        if self.progress is None:
+            return False, None
+        pending, _, has_time = self._inspect_sync_readiness()
+        has_new_pending = pending is not None and (
+            pending != started or (not was_manual and self.progress.sync_blocked(pending))
+        )
+        if not has_new_pending and not has_time:
+            return False, None
+        if has_time:
+            saved, next_interval = self._close_time_interval_checked(local_only=False)
+            if not saved:
+                return False, None
+            return True, next_interval
+        return True, None
+
+    def retry_sync(self) -> None:
+        """响应按 s 手动合并回传最新进度与已累计在线整数秒；有同步在途时提示并排队跟进一次。"""
+        if self.sync is None or self.progress is None or self.closing or self.transitioning:
+            return
+        if self.syncing:
             self.manual_notice_requested = True
+            self.manual_followup_requested = True
             report(self, "sync", self.sync_notice_version, "正在同步…")
             return
-        if (
-            self.sync is not None
-            and not self.closing
-            and not self.transitioning
-            and not self.syncing
-        ):
-            if not manual and monotonic() - self.last_reading_event < 5:
-                return
-            self.run_worker(self.synchronize(manual=manual), group="sync")
+        try:
+            pending, attempt, has_time = self._inspect_sync_readiness()
+        except sqlite3.Error as error:
+            self.time_storage_failed(error)
+            return
+        if pending is None and attempt is None and not has_time:
+            self.sync_notice_version += 1
+            self.sync.notice_level = "information"
+            self.sync.status = (
+                "暂无待同步进度，离线阅读时长仅本地保留"
+                if self._is_offline_reading() and self.time_ledger.offline_seconds >= 1
+                else "暂无待同步进度，有效阅读时长不足 1 秒"
+            )
+            report(
+                self,
+                "sync",
+                self.sync_notice_version,
+                self.sync.status,
+                finished=True,
+                level="information",
+            )
+            return
+        self.run_worker(
+            self.synchronize(manual=True, include_online_time=has_time),
+            group="sync",
+        )
 
     async def synchronize(
         self,
@@ -633,119 +637,123 @@ class ReaderScreen(Screen[None]):
         manual: bool = False,
         time_interval: str | None = None,
         allow_rollback: bool = False,
+        include_online_time: bool = False,
     ) -> None:
-        """同步状态传回图形页，manual 允许明确重试；allow_rollback 仅在仍继续阅读本书时启用无损滚回。"""
+        """同步状态传回图形页；manual 允许明确重试，time_interval 指定已冻结区间，allow_rollback 控制滚回，include_online_time 在占位后按需冻结在线整数秒。"""
         if self.sync is None or self.syncing:
             return
         self.syncing = True
         self.sync_task = asyncio.current_task()
-        version, graphic = self.load_version, self.graphic_screen
         self.sync_notice_version += 1
         if manual:
             report(self, "sync", self.sync_notice_version, "正在同步…")
-        started = None
+        current_manual = manual
+        current_interval = time_interval
+        current_allow_rollback = allow_rollback
         try:
-            started = (
-                self.progress.pending_position(self.book.account_id, self.book.book_id)
-                if self.progress
-                else None
-            )
-            if time_interval is None:
-                await self.sync.sync(manual=manual)
-            else:
-                await settle_online(
-                    self.sync,
-                    time_interval,
-                    lambda: not self.closing and (not allow_rollback or not self.transitioning),
-                    manual=manual,
-                    on_rollback=self.rollback_reading_time if allow_rollback else None,
-                )
-            if self.closing or self.transitioning:
-                self.sync.remote = None
-                if self.sync.notice_level != "information":
-                    self.app.post_message(
-                        SyncNotice(
-                            self.book.account_id,
-                            self.book.book_id,
-                            self.sync.status,
-                            self.sync.notice_level,
-                            False,
+            if current_interval is None and include_online_time:
+                saved, frozen_id = self._close_time_interval_checked(local_only=False)
+                if not saved:
+                    if current_manual or self.manual_notice_requested:
+                        report(
+                            self,
+                            "sync",
+                            self.sync_notice_version,
+                            "本地阅读记录保存或读取失败；同步未完成",
+                            finished=True,
+                            level="error",
                         )
-                    )
-                return
-            if manual or self.manual_notice_requested:
-                report(
-                    self,
-                    "sync",
-                    self.sync_notice_version,
-                    self.sync.status,
-                    finished=True,
-                    level=self.sync.notice_level,
-                )
-                if self.sync.notice_level == "information":
-                    self.app.post_message(
-                        SyncNotice(
-                            self.book.account_id,
-                            self.book.book_id,
-                            self.sync.status,
-                            self.sync.notice_level,
-                            False,
-                        )
-                    )
-            else:
-                self.app.post_message(
-                    SyncNotice(
-                        self.book.account_id,
-                        self.book.book_id,
-                        self.sync.status,
-                        self.sync.notice_level,
-                        False,
-                    )
-                )
-            self.manual_notice_requested = False
-            if self.sync.authentication_expired:
-                self.account.web_status = "已失效"
-            if self.sync.key_expired:
-                self.account.key_status = "已失效"
-            remote = self.sync.remote
-            self.sync.remote = None
-            if (
-                remote is not None
-                and not self.closing
-                and version == self.load_version
-                and graphic is not None
-                and graphic is self.graphic_screen
-                and graphic.is_attached
-                and not graphic.closing
-            ):
-                # 目录遮挡期间保留恢复目标，不依赖下轮同步会重置的 remote。
-                self.pending_cloud_resume = ResumePlan(remote, None, "采用较新云端阅读位置。")
-                self.apply_cloud_resume()
-        except sqlite3.Error as error:
-            self.time_storage_failed(error)
-        finally:
-            self.syncing = False
-            self.sync_task = None
-            try:
-                pending = (
+                    return
+                current_interval = frozen_id
+                current_allow_rollback = frozen_id is not None
+            while True:
+                version, graphic = self.load_version, self.graphic_screen
+                started = (
                     self.progress.pending_position(self.book.account_id, self.book.book_id)
                     if self.progress
                     else None
                 )
-            except sqlite3.Error as error:
-                self.time_storage_failed(error)
-                pending = None
-            if (
-                pending is not None
-                and pending != started
-                and not self.closing
-                and not self.transitioning
-            ):
-                if self.sync_timer is not None:
-                    self.sync_timer.stop()
-                self.sync_timer = self.set_timer(
-                    max(0.01, 5 - (monotonic() - self.last_reading_event)), self.retry_sync
+                if current_interval is None:
+                    await self.sync.sync(manual=current_manual)
+                else:
+                    outcome = await settle_online(
+                        self.sync,
+                        current_interval,
+                        partial(self._is_sync_current, allow_rollback=current_allow_rollback),
+                        manual=current_manual,
+                        on_rollback=self.rollback_reading_time if current_allow_rollback else None,
+                    )
+                    if outcome == "accepted":
+                        self.auto_time_sync_retry_at = 0.0
+                if self.closing or self.transitioning:
+                    self.sync.remote = None
+                    if self.sync.notice_level != "information":
+                        self._post_sync_notice()
+                    return
+                if self.sync.authentication_expired:
+                    self.account.web_status = "已失效"
+                if self.sync.key_expired:
+                    self.account.key_status = "已失效"
+                remote = self.sync.remote
+                self.sync.remote = None
+                if (
+                    self.manual_followup_requested
+                    and remote is None
+                    and not self.sync.authentication_expired
+                    and not self.sync.key_expired
+                ):
+                    should_follow, next_interval = self._prepare_manual_followup(
+                        started=started, was_manual=current_manual
+                    )
+                    if should_follow:
+                        current_manual = True
+                        current_interval = next_interval
+                        current_allow_rollback = next_interval is not None
+                        continue
+                if current_manual or self.manual_notice_requested:
+                    report(
+                        self,
+                        "sync",
+                        self.sync_notice_version,
+                        self.sync.status,
+                        finished=True,
+                        level=self.sync.notice_level,
+                    )
+                    if self.sync.notice_level == "information":
+                        self._post_sync_notice()
+                else:
+                    self._post_sync_notice()
+                self.manual_notice_requested = False
+                self.manual_followup_requested = False
+                if (
+                    remote is not None
+                    and not self.closing
+                    and version == self.load_version
+                    and graphic is not None
+                    and graphic is self.graphic_screen
+                    and graphic.is_attached
+                    and not graphic.closing
+                ):
+                    # 目录遮挡期间保留恢复目标，不依赖下轮同步会重置的 remote。
+                    self.pending_cloud_resume = ResumePlan(remote, None, "采用较新云端阅读位置。")
+                    self.apply_cloud_resume()
+                return
+        except sqlite3.Error as error:
+            self.time_storage_failed(error)
+            if current_manual or self.manual_notice_requested:
+                report(
+                    self,
+                    "sync",
+                    self.sync_notice_version,
+                    "本地阅读记录保存或读取失败；同步未完成",
+                    finished=True,
+                    level="error",
                 )
+        finally:
+            self.syncing = False
+            self.sync_task = None
+            self.manual_notice_requested = False
+            self.manual_followup_requested = False
 
     def apply_cloud_resume(self) -> None:
         """仅在原书页重新可见时消费待恢复目标；目录取消会调用此方法。"""
@@ -769,8 +777,6 @@ class ReaderScreen(Screen[None]):
         """local_only 禁止联网；在线结算从等锁前开始共用三秒预算。"""
         deadline = asyncio.get_running_loop().time() + 3
         self.reading_clock.pause("加载")
-        if self.sync_timer is not None:
-            self.sync_timer.stop()
         interval_id = None
         try:
             async with asyncio.timeout_at(deadline):
@@ -839,10 +845,9 @@ class ReaderScreen(Screen[None]):
     async def finish_close(self, *, local_only: bool) -> None:
         """local_only 决定是否仅本地结算，完成前禁止新的阅读、预热和同步任务。"""
         self.cancel_prefetch()
-        self._cancel_settlement_prefetch()
+        self.workers.cancel_group(self, "chapter")
         self.workers.cancel_group(self, "render-warmup")
         self.transitioning = True
-        self.next_target = None
         self.pending_cloud_resume = None
         await self.settle_before_transition(local_only=local_only)
         self.closing = True
@@ -864,7 +869,7 @@ class ReaderScreen(Screen[None]):
     async def on_unmount(self) -> None:
         """使取消后仍返回的旧任务无法打开新页面，并彻底销毁会话渲染工作区与渲染子进程。"""
         self.cancel_prefetch()
-        self._cancel_settlement_prefetch()
+        self.workers.cancel_group(self, "chapter")
         self.reading_clock.pause("离书")
         self.flush_reading_time(local_only=True)
         self.closing = True
@@ -877,8 +882,7 @@ class ReaderScreen(Screen[None]):
     @property
     def time_interval(self) -> str:
         """返回当前在线或离线桶的活跃时长区间标识。"""
-        offline = self.document is not None and self.document.from_cache
-        return self.time_ledger.active_interval_id(offline=offline)
+        return self.time_ledger.active_interval_id(offline=self._is_offline_reading())
 
     def _current_time_anchor(self) -> str:
         """同步并序列化当前图形页阅读锚点，未挂载时沿用最近一次缓存锚点。"""
@@ -928,19 +932,23 @@ class ReaderScreen(Screen[None]):
         return True
 
     def rollback_reading_time(self, seconds: float) -> None:
-        """发送前失败时将未发出的在线整数秒无损滚回当前在线桶并刷新持久化检查点。"""
+        """发送前失败时将未发出的在线整数秒无损滚回当前在线桶，设置 60 秒自动重试退避并刷新检查点。"""
         self.time_ledger.rollback_online(seconds)
+        self.auto_time_sync_retry_at = (
+            self.reading_clock.now() + self.AUTO_TIME_SYNC_BACKOFF_SECONDS
+        )
         self.flush_reading_time()
 
     def tick_reading_time(self) -> None:
-        """每秒刷新调试信息，每五秒持久化真实阅读余量，仅在线纯累计满 60 秒触发自动上报。"""
+        """每秒刷新调试信息，每五秒持久化真实阅读余量，仅在线纯累计满 60 秒且不在退避期时触发自动上报。"""
         self._absorb_reading_time()
         if self.reading_clock.last - self.time_saved_at >= 5:
             self.flush_reading_time()
         if (
             self.document is not None
-            and not self.document.from_cache
+            and not self._is_offline_reading()
             and self.time_ledger.online_seconds >= 60
+            and self.reading_clock.last >= self.auto_time_sync_retry_at
             and self.sync is not None
             and not self.syncing
             and not self.closing
@@ -989,7 +997,7 @@ class ReaderScreen(Screen[None]):
             ]
             online_interval = (
                 None
-                if self.document is not None and self.document.from_cache
+                if self._is_offline_reading()
                 else self.time_ledger.freeze_online(chapter_uid=chapter_uid, anchor=anchor)
             )
             if online_interval is not None:

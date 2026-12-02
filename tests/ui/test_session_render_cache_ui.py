@@ -570,55 +570,31 @@ async def test_background_prerender_failure_stays_silent_and_logs_sanitized_warn
         assert "secret-prerender-payload" not in content
 
 
-async def test_settlement_warms_target_chapter_raw_cache_in_parallel_without_writing_new_position(
+async def test_chapter_switch_loads_target_without_settlement_and_reuses_session_cache(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """切章等待旧章结算期间并行只读预热目标章原始缓存；结算完成前不写新章进度，结算后直接命中不重复拉正文。"""
+    """切章不触发阻塞结算，直接加载目标章并落盘新章位置；切回已访章零网络且零重排命中会话缓存。"""
+    _, sent_jobs = _track_worker_jobs(monkeypatch)
     scenario = SessionCacheScenario(tmp_path)
-    ch3_warmed = asyncio.Event()
-    original_respond = scenario.respond
-
-    async def tracked_respond(request: httpx.Request) -> httpx.Response:
-        """在原始场景响应上记录第 3 章插图归档完成信号，验证结算期并行只读预热。"""
-        response = await original_respond(request)
-        if request.url.host == "res.weread.qq.com":
-            ch3_warmed.set()
-        return response
-
-    monkeypatch.setattr(scenario, "respond", tracked_respond)
 
     async with open_reading_session(tmp_path, monkeypatch, scenario, delay=5.0) as (app, pilot):
         ch2 = await wait_for_settled_page(app, pilot, chapter_uid="2")
         reader = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
-        before_position = scenario.store.load("reader", "1")
-        assert before_position is not None and before_position.chapter_uid == "2"
+        settle_called = False
 
-        settle_entered = asyncio.Event()
-        settle_release = asyncio.Event()
-        original_settle = reader.settle_before_transition
+        async def forbid_settle(*, local_only: bool = False) -> None:
+            """切章不得再触发同步阻塞结算。"""
+            nonlocal settle_called
+            settle_called = True
+            raise AssertionError("切章不应触发 settle_before_transition")
 
-        async def gated_settle(*, local_only: bool = False) -> None:
-            """阻塞旧章结算窗口，验证并行预热与旧章先于新章落盘的安全边界。"""
-            settle_entered.set()
-            await settle_release.wait()
-            await original_settle(local_only=local_only)
-
-        monkeypatch.setattr(reader, "settle_before_transition", gated_settle)
+        monkeypatch.setattr(reader, "settle_before_transition", forbid_settle)
         scenario.requests.clear()
 
-        try:
-            await pilot.press("]")
-            await asyncio.wait_for(settle_entered.wait(), 3)
-            # 旧章结算尚未放行期间，第 3 章原始正文、样式与插图已在后台并行预热完成。
-            await asyncio.wait_for(ch3_warmed.wait(), 5)
-            assert not settle_release.is_set()
-            assert reader.chapter.uid == "2"
-            assert scenario.store.load("reader", "1") == before_position
-        finally:
-            settle_release.set()
-
+        await pilot.press("]")
         ch3 = await wait_for_settled_page(app, pilot, chapter_uid="3", exclude=ch2)
+        assert not settle_called
         assert ch3.document.chapter.uid == "3"
         after_position = scenario.store.load("reader", "1")
         assert after_position is not None and after_position.chapter_uid == "3"
@@ -627,22 +603,31 @@ async def test_settlement_warms_target_chapter_raw_cache_in_parallel_without_wri
         ]
         assert ch3_body_requests == ["e_0"]
 
+        # 切回第 2 章：直接命中会话渲染缓存与原始阅读缓存，零正文请求、零重新排版。
+        scenario.requests.clear()
+        sent_jobs.clear()
+        await pilot.press("[")
+        ch2_again = await wait_for_settled_page(app, pilot, chapter_uid="2", exclude=ch3)
+        assert not settle_called
+        assert ch2_again.document.chapter.uid == "2"
+        assert scenario.requests == []
+        assert not any(job == "paginate" for job, _ in sent_jobs)
+
 
 @pytest.mark.parametrize("interruption", ["reselect", "leave"])
-async def test_reselect_or_leave_during_settlement_immediately_cancels_old_target_warmup(
+async def test_reselect_or_leave_during_chapter_load_cancels_old_target_request(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     interruption: str,
 ) -> None:
-    """等待旧章结算期间改选其他章节或取消离书时，必须立即终止旧目标章预热任务。"""
+    """加载目标新章期间改选其他章节或按 Esc 离书时，必须立即取消旧目标章加载请求。"""
     scenario = SessionCacheScenario(tmp_path)
     ch3_started = asyncio.Event()
     ch3_cancelled = asyncio.Event()
-    ch4_warmed = asyncio.Event()
     original_respond = scenario.respond
 
     async def controlled_respond(request: httpx.Request) -> httpx.Response:
-        """挂起第 3 章只读请求以验证改选/离书立即取消，同时观测第 4 章改选预热。"""
+        """挂起第 3 章只读请求以验证改选/离书立即取消。"""
         path = request.url.path
         if path.startswith("/web/reader/") and scenario.uids[path.rsplit("k", 1)[1]] == "3":
             ch3_started.set()
@@ -651,63 +636,36 @@ async def test_reselect_or_leave_during_settlement_immediately_cancels_old_targe
             except asyncio.CancelledError:
                 ch3_cancelled.set()
                 raise
-        response = await original_respond(request)
-        if path.endswith("/e_3") and scenario.uids[json.loads(request.content)["c"]] == "4":
-            ch4_warmed.set()
-        return response
+        return await original_respond(request)
 
     monkeypatch.setattr(scenario, "respond", controlled_respond)
 
     async with open_reading_session(tmp_path, monkeypatch, scenario, delay=5.0) as (app, pilot):
         ch2 = await wait_for_settled_page(app, pilot, chapter_uid="2")
-        reader = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
         before_position = scenario.store.load("reader", "1")
         assert before_position is not None and before_position.chapter_uid == "2"
 
-        settle_entered = asyncio.Event()
-        settle_release = asyncio.Event()
-        original_settle = reader.settle_before_transition
+        await pilot.press("]")
+        await asyncio.wait_for(ch3_started.wait(), 3)
+        assert not ch3_cancelled.is_set()
 
-        async def gated_settle(*, local_only: bool = False) -> None:
-            """阻塞旧章结算窗口，便于测试结算途中的改选与离书取消。"""
-            if not local_only:
-                settle_entered.set()
-                await settle_release.wait()
-            await original_settle(local_only=local_only)
-
-        monkeypatch.setattr(reader, "settle_before_transition", gated_settle)
-
-        try:
+        if interruption == "reselect":
+            # 加载第 3 章期间改选第 4 章：立即取消第 3 章加载并直接切入第 4 章。
             await pilot.press("]")
-            await asyncio.wait_for(settle_entered.wait(), 3)
-            await asyncio.wait_for(ch3_started.wait(), 3)
-            assert not ch3_cancelled.is_set()
-
-            if interruption == "reselect":
-                # 结算期间改选第 4 章：立即终止第 3 章预热并改为并行预热第 4 章，且不提前写新章位置。
-                await pilot.press("]")
-                await asyncio.wait_for(ch3_cancelled.wait(), 3)
-                await asyncio.wait_for(ch4_warmed.wait(), 5)
-                assert not settle_release.is_set()
-                assert scenario.store.load("reader", "1") == before_position
-                settle_release.set()
-                ch4 = await wait_for_settled_page(app, pilot, chapter_uid="4", exclude=ch2)
-                assert ch4.document.chapter.uid == "4"
-                saved = scenario.store.load("reader", "1")
-                assert saved is not None and saved.chapter_uid == "4"
-            else:
-                # 结算期间按 Esc 离书：立即终止第 3 章预热，释放结算后返回书架且磁盘零渲染残留。
-                app.simulate_key("escape")
-                await asyncio.wait_for(ch3_cancelled.wait(), 3)
-                assert not settle_release.is_set()
-                settle_release.set()
-                await pilot.pause()
-                await asyncio.wait_for(app.workers.wait_for_complete(), 5)
-                assert isinstance(app.screen, LibraryScreen)
-                assert scenario.store.load("reader", "1") == before_position
-                _assert_disk_has_only_raw_cache(tmp_path)
-        finally:
-            settle_release.set()
+            await asyncio.wait_for(ch3_cancelled.wait(), 3)
+            ch4 = await wait_for_settled_page(app, pilot, chapter_uid="4", exclude=ch2)
+            assert ch4.document.chapter.uid == "4"
+            saved = scenario.store.load("reader", "1")
+            assert saved is not None and saved.chapter_uid == "4"
+        else:
+            # 加载第 3 章期间按 Esc 离书：立即取消第 3 章请求，返回书架、保留旧章位置且磁盘零渲染残留。
+            app.simulate_key("escape")
+            await asyncio.wait_for(ch3_cancelled.wait(), 3)
+            await pilot.pause()
+            await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+            assert isinstance(app.screen, LibraryScreen)
+            assert scenario.store.load("reader", "1") == before_position
+            _assert_disk_has_only_raw_cache(tmp_path)
 
 
 async def test_custom_font_scale_persists_across_chapter_switch_and_hits_prerendered_cache(
