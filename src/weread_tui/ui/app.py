@@ -2,7 +2,7 @@
 
 import asyncio
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Coroutine, Iterable
 from typing import ClassVar
 from uuid import uuid4
 
@@ -20,6 +20,7 @@ from weread_tui.account.credentials import Credentials, CredentialStore
 from weread_tui.core.diagnostics import failure, info, warning
 from weread_tui.reading.reading_resume import ResumePoint
 from weread_tui.storage.progress import ProgressStore
+from weread_tui.sync.exit_queue import BookExitSyncQueue
 from weread_tui.terminal.terminal import refresh_terminal_capabilities
 from weread_tui.ui.catalogue import CatalogueScreen
 from weread_tui.ui.graphics_screen import GraphicsScreen
@@ -39,6 +40,7 @@ class WereadApp(App[None]):
     """启动后直接显示扫码或书架；凭据补充失败时保留明确的重试入口。"""
 
     TITLE = "微信读书终端阅读器"
+    QUIT_SYNC_TIMEOUT_SECONDS = 5.0
     BINDINGS: ClassVar[list[BindingType]] = [Binding("q", "quit", "退出")]
     CSS = """
     #app-center { width: 100%; height: 1fr; display: none; }
@@ -77,6 +79,22 @@ class WereadApp(App[None]):
         self.task_tokens: dict[str, int] = {}
         self.task_expiry: dict[str, int] = {}
         self.sync_failures: dict[tuple[str, str], tuple[str, str]] = {}
+        self.exit_sync_queue = BookExitSyncQueue(
+            spawn=self._spawn_exit_sync,
+            quit_timeout=self.QUIT_SYNC_TIMEOUT_SECONDS,
+        )
+
+    def _spawn_exit_sync(self, coro: Coroutine[object, object, None]) -> asyncio.Task[None]:
+        """在应用级调度离书回传后台任务 coro，使其不被阅读页弹出取消且受应用 worker 跟踪。"""
+        task: asyncio.Task[None] = asyncio.create_task(coro)
+        if self.is_running and not task.done():
+
+            async def _track() -> None:
+                """屏蔽取消仅等待 task 收口，让 wait_for_complete 能观测离书后台任务。"""
+                await asyncio.gather(asyncio.shield(task), return_exceptions=True)
+
+            self.run_worker(_track(), group="exit-sync", exit_on_error=False)
+        return task
 
     def _handle_exception(self, error: Exception) -> None:
         """先记录脱敏故障，再保留框架的失败退出行为。"""
@@ -265,7 +283,8 @@ class WereadApp(App[None]):
                     await provider.aclose()
 
     async def on_unmount(self) -> None:
-        """应用卸载时兜底关闭尚未释放的数据提供者连接池。"""
+        """应用卸载时取消残留离书任务并兜底关闭尚未释放的数据提供者连接池。"""
+        await self.exit_sync_queue.cancel_all()
         await self._close_providers()
 
     async def on_library_screen_key_required(self) -> None:
@@ -274,6 +293,7 @@ class WereadApp(App[None]):
             return
         if isinstance(self.screen, LibraryScreen):
             library = self.screen
+            await self.exit_sync_queue.cancel_all()
             await self.pop_screen()
             await library.provider.aclose()
             self.route_account()
@@ -354,6 +374,7 @@ class WereadApp(App[None]):
         self.account.web_status = "已失效"
         self.recovery_loading = True
         await reader.close_reader(local_only=True)
+        await self.exit_sync_queue.cancel_all()
         closing_screens = list(self.screen_stack[1:])
         for screen in closing_screens:
             self.workers.cancel_node(screen)
@@ -430,10 +451,11 @@ class WereadApp(App[None]):
             yield SystemCommand("退出登录", "清除全部本地授权并重新扫码，保留阅读记录", self.logout)
 
     async def action_quit(self) -> None:
-        """正常退出先结算当前阅读并释放数据连接池，位置和时长共用生命周期预算。"""
-        for screen in self.screen_stack:
+        """正常退出先冻结当前阅读，在 5 秒总预算内等待全部在途离书任务收口后再释放连接池。"""
+        for screen in list(self.screen_stack):
             if isinstance(screen, ReaderScreen):
                 await screen.close_reader()
+        await self.exit_sync_queue.drain(timeout=self.QUIT_SYNC_TIMEOUT_SECONDS)
         await self._close_providers()
         exit_warning = None
         if self.progress is not None and self.progress.unsaved_time:
@@ -445,7 +467,7 @@ class WereadApp(App[None]):
         self.exit(message=exit_warning)
 
     async def logout(self) -> None:
-        """停止旧任务、关闭连接池、清除授权并开始新的扫码，不执行离书补传。"""
+        """停止旧任务与在途离书队列、关闭连接池、清除授权并开始新的扫码，不执行离书补传。"""
         self.recovery_loading = True
         self.recovery = None
         self.stay_on_login_cancel = True
@@ -454,6 +476,7 @@ class WereadApp(App[None]):
             if isinstance(screen, ReaderScreen):
                 await screen.close_reader(local_only=True)
             self.workers.cancel_node(screen)
+        await self.exit_sync_queue.cancel_all()
         while len(self.screen_stack) > 1:
             await self.pop_screen()
         await self._close_providers(closing_screens)

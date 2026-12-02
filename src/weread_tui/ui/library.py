@@ -16,6 +16,7 @@ from weread_tui.account.account import AccountService
 from weread_tui.core.diagnostics import failure, info, warning
 from weread_tui.reading.reading_resume import ResumePlan, select_resume
 from weread_tui.storage.progress import ProgressStore
+from weread_tui.sync.exit_queue import BookExitSyncQueue
 from weread_tui.sync.position_sync import PositionSync
 from weread_tui.ui.help_screen import HelpScreen
 from weread_tui.ui.loading import LoadingState
@@ -328,8 +329,13 @@ class LibraryScreen(Screen[None]):
                 self.load_chapters(self.books[event.index]), group="catalogue", exclusive=True
             )
 
+    def _exit_sync_queue(self) -> BookExitSyncQueue | None:
+        """返回宿主应用提供的应用级离书串行队列；独立测试宿主无此队列时返回 None。"""
+        queue = getattr(self.app, "exit_sync_queue", None)
+        return queue if isinstance(queue, BookExitSyncQueue) else None
+
     async def load_chapters(self, book: Book) -> None:
-        """并发获取 book 目录与续读决策后直接阅读；后一次选书取消前次请求，不在首页渲染章节。"""
+        """并发获取 book 目录与续读决策后直接阅读；同书在途离书任务先有界衔接，后一次选书取消前次请求。"""
         self.chapters = []
         self.selected_book = None
         version = self.notice_version
@@ -337,15 +343,24 @@ class LibraryScreen(Screen[None]):
         self.show_catalogue_loading()
         self.show_status()
         try:
+            queue = self._exit_sync_queue()
             resume_result: ResumePlan | BaseException | None = None
             if (
                 self.progress is not None
                 and book.kind == "book"
                 and book.account_id == self.provider.account_id
             ):
+                progress = self.progress
+
+                async def _select_after_exit_sync() -> ResumePlan | None:
+                    """先有界等待本书在途离书回传完成，再拉取云端进度与续读决策。"""
+                    if queue is not None:
+                        await queue.wait_for_book(book.account_id, book.book_id)
+                    return await select_resume(self.provider, progress, book)
+
                 chapters_result, resume_result = await asyncio.gather(
                     self.provider.get_chapters(book),
-                    select_resume(self.provider, self.progress, book),
+                    _select_after_exit_sync(),
                     return_exceptions=True,
                 )
                 if isinstance(chapters_result, BaseException):
@@ -413,6 +428,9 @@ class LibraryScreen(Screen[None]):
                             chapters=len(self.chapters),
                         )
                         self._refresh_on_resume = True
+                        still_exiting = queue is not None and queue.is_active(
+                            book.account_id, book.book_id
+                        )
                         self.app.push_screen(
                             ReaderScreen(
                                 self.provider,
@@ -423,6 +441,7 @@ class LibraryScreen(Screen[None]):
                                 progress=self.progress,
                                 resume_plan=plan,
                                 load_notice=self.load_notice,
+                                recover_time=not still_exiting,
                             )
                         )
                         return
@@ -433,6 +452,7 @@ class LibraryScreen(Screen[None]):
                 chapters=len(self.chapters),
             )
             self._refresh_on_resume = True
+            still_exiting = queue is not None and queue.is_active(book.account_id, book.book_id)
             self.app.push_screen(
                 ReaderScreen(
                     self.provider,
@@ -442,6 +462,7 @@ class LibraryScreen(Screen[None]):
                     self.chapters,
                     progress=self.progress,
                     load_notice=self.load_notice,
+                    recover_time=not still_exiting,
                 )
             )
         except sqlite3.Error as error:
@@ -486,9 +507,12 @@ class LibraryScreen(Screen[None]):
             return
         try:
             books = {book.book_id: book for book in self.source_books}
+            queue = self._exit_sync_queue()
             for book_id in self.progress.pending_books(self.provider.account_id):
                 if self.app.screen is not self:
                     return
+                if queue is not None and queue.is_active(self.provider.account_id, book_id):
+                    continue
                 book = books.get(book_id, Book(self.provider.account_id, book_id, "待同步书籍"))
                 sync = PositionSync(self.provider, self.progress, book)
                 await sync.sync()
@@ -552,8 +576,11 @@ class LibraryScreen(Screen[None]):
                 self.query_one("#books", ListView).focus()
             return
         if self.home:
-            await self.provider.aclose()
-            self.app.exit()
+            if self._exit_sync_queue() is not None:
+                await self.app.action_quit()
+            else:
+                await self.provider.aclose()
+                self.app.exit()
         else:
             self.app.pop_screen()
 

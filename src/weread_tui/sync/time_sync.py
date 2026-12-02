@@ -26,11 +26,12 @@ async def settle_online(
     *,
     manual: bool = False,
     on_rollback: Callable[[float], None] | None = None,
+    allow_rollback: Callable[[], bool] | None = None,
 ) -> TimeSettlementStatus:
     """借用 sync 的书籍锁结算单次在线时长区间 interval_id，返回本次结算终态。
 
-    current 核实调用方是否仍在阅读本书；manual 允许越过此前拒绝阻塞标记重试；
-    on_rollback 非空且发生发送前失败（尚未进入写入意图或明确未发送）且仍在阅读本书时，
+    current 核实本次同步是否仍有效（未被登出或会话失效终止）；manual 允许越过此前拒绝阻塞标记重试；
+    on_rollback 非空且发生发送前失败（尚未进入写入意图或明确未发送）且 allow_rollback（默认同 current）为真时，
     先删除临时 current 记录再回调无损滚回秒数。
     """
     store, book = sync.store, sync.book
@@ -94,9 +95,10 @@ async def settle_online(
                 store.set_time_status(interval_id, "unknown")
                 final_status = "unknown"
             elif saved.status == "current":
+                can_rollback = current if allow_rollback is None else allow_rollback
                 if (
                     on_rollback is not None
-                    and current()
+                    and can_rollback()
                     and sync.remote is None
                     and store.delete_current_time_interval(interval_id)
                 ):
