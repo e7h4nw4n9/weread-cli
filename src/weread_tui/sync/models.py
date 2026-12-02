@@ -2,8 +2,12 @@
 
 import json
 from dataclasses import asdict, dataclass, field
+from typing import Literal
 
 from weread_tui.core.positions import ContentAnchor
+
+NoticeLevel = Literal["information", "warning", "error"]
+TimeSettlementStatus = Literal["accepted", "unknown", "local", "rolled_back", "skipped"]
 
 
 @dataclass(frozen=True)
@@ -48,3 +52,20 @@ class PendingPosition:
         position = data["position"]
         position["anchor"] = ContentAnchor(**position["anchor"])
         return cls(data["event_id"], ReadingProgress(**position), data["offset"])
+
+
+@dataclass(frozen=True)
+class SyncOutcome:
+    """单次位置同步或在线时长结算的不可变结果。
+
+    status 为界面展示提示文案，notice_level 为通知级别，remote 为本轮采用的较新云端进度，
+    authentication_expired 与 key_expired 分别标记网页会话与官方 API Key 是否已失效，
+    time_status 为时长结算终态（纯位置同步为 None）。
+    """
+
+    status: str
+    notice_level: NoticeLevel = "information"
+    remote: CloudProgress | None = None
+    authentication_expired: bool = False
+    key_expired: bool = False
+    time_status: TimeSettlementStatus | None = None

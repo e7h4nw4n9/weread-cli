@@ -193,10 +193,9 @@ async def test_idle_sync_and_reflow_do_not_create_additional_reading_events(
         await pilot.press("s")
         await asyncio.wait_for(server.started.wait(), 5)
         await asyncio.wait_for(app.workers.wait_for_complete(), 15)
-        assert (
-            len(server.writes) == 1 and screen.sync is not None and screen.sync.status == "同步成功"
-        )
+        assert len(server.writes) == 1 and screen.sync is not None
         assert store.pending_position("reader", "1") is None
+        assert store.sync_receipt("reader", "1") is not None
         await pilot.press("s")
         await asyncio.wait_for(app.workers.wait_for_complete(), 5)
         assert len(server.writes) == 1

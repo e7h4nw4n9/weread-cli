@@ -16,6 +16,7 @@ from weread_tui.account.credentials import Credentials, CredentialStore
 from weread_tui.core.models import Book, Chapter, ChapterDocument
 from weread_tui.reading.source_positions import prepare_document
 from weread_tui.storage.progress import ProgressStore
+from weread_tui.sync.models import SyncOutcome
 from weread_tui.ui.reader import ReaderScreen
 from weread_tui.weread.provider import WereadProvider
 
@@ -32,7 +33,7 @@ async def test_local_close_cancels_old_sync_before_freezing_generation(
         entered, cancelled = asyncio.Event(), asyncio.Event()
         old_version = reader.load_version
 
-        async def blocked(*, manual: bool = False) -> None:
+        async def blocked(*, manual: bool = False) -> SyncOutcome:
             """manual 保留同步接口；模拟已经持有真实书籍锁的后台请求。"""
             assert reader.sync is not None
             async with reader.sync.lock:
@@ -42,6 +43,7 @@ async def test_local_close_cancels_old_sync_before_freezing_generation(
                 finally:
                     assert reader.load_version == old_version
                     cancelled.set()
+            return SyncOutcome("同步成功")
 
         monkeypatch.setattr(reader.sync, "sync", blocked)
         old = asyncio.create_task(reader.synchronize())
@@ -71,7 +73,7 @@ async def test_leave_preserves_inflight_sync_and_serializes_exit_in_app_queue(
         exit_called = asyncio.Event()
         cancelled = False
 
-        async def blocked(*, manual: bool = False) -> None:
+        async def blocked(*, manual: bool = False) -> SyncOutcome:
             """manual 保留同步接口；模拟已经持有真实书籍锁的在途同步。"""
             nonlocal cancelled
             assert reader.sync is not None
@@ -84,6 +86,7 @@ async def test_leave_preserves_inflight_sync_and_serializes_exit_in_app_queue(
                     raise
                 finally:
                     old_finished.set()
+            return SyncOutcome("同步成功")
 
         monkeypatch.setattr(reader.sync, "sync", blocked)
         old = asyncio.create_task(reader.synchronize())
@@ -91,10 +94,11 @@ async def test_leave_preserves_inflight_sync_and_serializes_exit_in_app_queue(
         assert reader.sync is not None and page.reading_anchor is not None
         reader.sync.record(page.document, page.reading_anchor)
 
-        async def settled(*, manual: bool = False) -> None:
+        async def settled(*, manual: bool = False) -> SyncOutcome:
             """manual 对齐接口；确认前序在途同步自然完成后才执行离书同步。"""
             assert old_finished.is_set() and not cancelled
             exit_called.set()
+            return SyncOutcome("同步成功")
 
         monkeypatch.setattr(reader.sync, "sync", settled)
         page.action_back()
@@ -122,7 +126,7 @@ async def test_chapter_switch_does_not_block_or_cancel_inflight_sync_and_preserv
         entered, release = asyncio.Event(), asyncio.Event()
         cancelled = False
 
-        async def blocked(*, manual: bool = False) -> None:
+        async def blocked(*, manual: bool = False) -> SyncOutcome:
             """manual 对齐同步接口；模拟持有真实书籍锁的在途后台同步。"""
             nonlocal cancelled
             assert reader.sync is not None
@@ -133,6 +137,7 @@ async def test_chapter_switch_does_not_block_or_cancel_inflight_sync_and_preserv
                 except asyncio.CancelledError:
                     cancelled = True
                     raise
+            return SyncOutcome("同步成功")
 
         monkeypatch.setattr(reader.sync, "sync", blocked)
         inflight = asyncio.create_task(reader.synchronize())

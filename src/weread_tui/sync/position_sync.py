@@ -1,11 +1,10 @@
-"""当前书籍的位置同步；写入意图先落盘，未知结果只读回，不重放旧报文。"""
+"""当前书籍的位置同步与在线时长结算；写入意图先落盘，未知结果只读回，不重放旧报文。"""
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from secrets import randbelow
 from time import time
-from typing import Literal
 
 import httpx
 
@@ -16,7 +15,14 @@ from weread_tui.reading.cloud_positions import cloud_anchor
 from weread_tui.reading.source_positions import prepare_document
 from weread_tui.storage.progress import ProgressStore
 from weread_tui.storage.reading_time import TimeInterval
-from weread_tui.sync.models import CloudProgress, PendingPosition, ReadingProgress
+from weread_tui.sync.models import (
+    CloudProgress,
+    NoticeLevel,
+    PendingPosition,
+    ReadingProgress,
+    SyncOutcome,
+    TimeSettlementStatus,
+)
 from weread_tui.sync.policy import choose_progress, cloud_fingerprint, matches_position
 from weread_tui.weread.chapter_protocol import ContentError, encode_id
 from weread_tui.weread.provider import AuthenticationExpired, ProviderError, WereadProvider
@@ -34,6 +40,33 @@ from weread_tui.weread.write_protocol import (
     reading_payload,
     utf16_length,
 )
+
+_LOCAL_FALLBACK_STATUS = "时长未上传：当前区间已本地保留"
+_UPLOAD_FAILED_LOCAL_STATUS = "时长上传失败：本地记录保留"
+_ROLLED_BACK_STATUS = "时长暂未上传：已滚回本次累计，稍后重试"
+
+
+@dataclass
+class _SyncState:
+    """单次位置同步或在线时长结算内部的局部可变草稿，结束后冻结为 SyncOutcome。"""
+
+    status: str
+    notice_level: NoticeLevel = "information"
+    remote: CloudProgress | None = None
+    authentication_expired: bool = False
+    key_expired: bool = False
+    time_status: TimeSettlementStatus | None = None
+
+    def to_outcome(self) -> SyncOutcome:
+        """生成不可变同步结果对象，彻底隔离后续翻页或其他调用。"""
+        return SyncOutcome(
+            status=self.status,
+            notice_level=self.notice_level,
+            remote=self.remote,
+            authentication_expired=self.authentication_expired,
+            key_expired=self.key_expired,
+            time_status=self.time_status,
+        )
 
 
 def _write_error_code(result: WriteResult) -> object:
@@ -77,23 +110,13 @@ def _build_write_payload(
 
 
 class PositionSync:
-    """按书籍串行同步，调用者决定停稳计时、生命周期和界面更新。"""
+    """按书籍串行收口位置同步与在线时长结算，每次同步均返回不可变 SyncOutcome。"""
 
     def __init__(self, provider: WereadProvider, store: ProgressStore, book: Book) -> None:
         """provider/store 为真实 HTTP 与持久存储边界，book 固定当前账号和书籍。"""
         self.provider, self.store, self.book = provider, store, book
         self.documents: dict[str, ChapterDocument] = {}
         self.lock = asyncio.Lock()
-        self.notice_level: Literal["information", "warning", "error"] = "information"
-        self.status = (
-            "待同步" if store.pending_position(book.account_id, book.book_id) else "本地已保存"
-        )
-        if store.pending_position(book.account_id, book.book_id, attempt=True) is not None:
-            self.notice_level = "warning"
-            self.status = "待确认：上次写入需要读回核实"
-        self.remote: CloudProgress | None = None
-        self.authentication_expired = False
-        self.key_expired = False
 
     def attach(self, document: ChapterDocument) -> None:
         """注册已读取的 document 以核对版本，不产生新的阅读事件。"""
@@ -118,8 +141,6 @@ class PositionSync:
             updated_at=updated_at,
             sync_offset=utf16_length(document.source[:offset]),
         )
-        self.notice_level = "information"
-        self.status = "本地已保存 · 待同步"
         debug(
             "sync.position.recorded",
             book_id=document.book.book_id,
@@ -127,60 +148,222 @@ class PositionSync:
         )
         return saved
 
-    async def sync(self, *, manual: bool = False) -> None:
-        """单次有界同步；不可确定的写入先读回核对，不自动重复业务请求。"""
+    async def sync(self, *, manual: bool = False) -> SyncOutcome:
+        """单次有界位置同步并返回不可变结果；不可确定的写入先读回核对，不自动重复业务请求。"""
         async with self.lock:
-            try:
-                async with asyncio.timeout(8):
-                    self.remote = None
-                    self.authentication_expired = False
-                    self.key_expired = False
-                    await self._sync(manual=manual)
-            except AuthenticationExpired as error:
-                failure("sync.position.authentication", error, book_id=self.book.book_id)
-                self.key_expired = True
-                self.notice_level = "error"
-                self.status = "同步失败：官方 API Key 已失效，请返回首页补充；本地记录保留"
-            except WebSessionExpired as error:
-                failure("sync.position.session", error, book_id=self.book.book_id)
-                self.authentication_expired = True
-                self.notice_level = "error"
-                self.status = "同步失败：登录已失效，请返回首页重新登录；本地记录保留"
-            except httpx.HTTPStatusError as error:
-                failure(
-                    "sync.position.http",
-                    error,
-                    book_id=self.book.book_id,
-                    status_code=error.response.status_code,
+            account, book = self.book.account_id, self.book.book_id
+            initial_status = (
+                "本地已保存 · 待同步"
+                if self.store.pending_position(account, book) is not None
+                else "暂无待同步进度"
+            )
+            state = _SyncState(status=initial_status)
+            await self._run_guarded(state, manual=manual)
+            return state.to_outcome()
+
+    def _find_time_interval(
+        self, interval_id: str, *, status: str | None = None
+    ) -> TimeInterval | None:
+        """按 interval_id（及可选 status）查询当前书籍的时长区间记录。"""
+        return next(
+            (
+                item
+                for item in self.store.time_intervals(self.book.account_id, self.book.book_id)
+                if item.interval_id == interval_id and (status is None or item.status == status)
+            ),
+            None,
+        )
+
+    @staticmethod
+    def _mark_web_session_expired(state: _SyncState, *, is_time: bool) -> None:
+        """统一标记网页会话失效及对应的错误提示文案。"""
+        state.authentication_expired = True
+        state.notice_level = "error"
+        state.status = (
+            "时长上传失败：登录已失效；本地记录保留"
+            if is_time
+            else "同步失败：登录已失效，请返回首页重新登录；本地记录保留"
+        )
+
+    async def settle_time(
+        self,
+        interval_id: str,
+        current: Callable[[], bool],
+        *,
+        manual: bool = False,
+        on_rollback: Callable[[float], None] | None = None,
+        allow_rollback: Callable[[], bool] | None = None,
+    ) -> SyncOutcome:
+        """持锁读取并结算单次在线时长区间 interval_id，返回不可变同步结果。
+
+        current 核实本次同步是否仍有效（未被登出或会话失效终止）；manual 允许越过此前拒绝阻塞标记重试；
+        on_rollback 非空且发生发送前失败（尚未进入写入意图或明确未发送）且 allow_rollback（默认同 current）为真时，
+        先删除临时 current 记录再回调无损滚回秒数。
+        """
+        async with self.lock:
+            interval = self._find_time_interval(interval_id, status="current")
+            if interval is None:
+                return SyncOutcome(
+                    status="暂无待结算时长",
+                    notice_level="information",
+                    time_status="skipped",
                 )
-                self.authentication_expired = error.response.status_code in (401, 403)
-                self.notice_level = "error"
-                self.status = (
-                    "同步失败：登录已失效，请返回首页重新登录；本地记录保留"
-                    if self.authentication_expired
+            state = _SyncState(status=_LOCAL_FALLBACK_STATUS, notice_level="warning")
+            try:
+                if current() and interval.seconds >= 1:
+                    await self._run_guarded(
+                        state,
+                        manual=manual,
+                        interval=interval,
+                        current=current,
+                    )
+            finally:
+                self._finalize_time_settlement(
+                    state,
+                    interval_id,
+                    current=current,
+                    on_rollback=on_rollback,
+                    allow_rollback=allow_rollback,
+                )
+            return state.to_outcome()
+
+    async def _run_guarded(
+        self,
+        state: _SyncState,
+        *,
+        manual: bool,
+        interval: TimeInterval | None = None,
+        current: Callable[[], bool] = lambda: True,
+    ) -> None:
+        """在 8 秒有界超时内执行核心同步，并对位置同步与时长结算共用统一异常分类。"""
+        is_time = interval is not None
+        prefix = "sync.reading_time" if is_time else "sync.position"
+        try:
+            async with asyncio.timeout(8):
+                await self._sync(state, manual=manual, interval=interval, current=current)
+        except AuthenticationExpired as error:
+            failure(f"{prefix}.authentication", error, book_id=self.book.book_id)
+            state.key_expired = True
+            state.notice_level = "error"
+            state.status = (
+                "时长上传失败：官方 API Key 已失效；本地记录保留"
+                if is_time
+                else "同步失败：官方 API Key 已失效，请返回首页补充；本地记录保留"
+            )
+        except WebSessionExpired as error:
+            failure(f"{prefix}.session", error, book_id=self.book.book_id)
+            self._mark_web_session_expired(state, is_time=is_time)
+        except httpx.HTTPStatusError as error:
+            status_code = error.response.status_code
+            failure(
+                f"{prefix}.http",
+                error,
+                book_id=self.book.book_id,
+                status_code=status_code,
+            )
+            if status_code in (401, 403):
+                self._mark_web_session_expired(state, is_time=is_time)
+            else:
+                state.notice_level = "warning" if is_time else "error"
+                state.status = (
+                    _UPLOAD_FAILED_LOCAL_STATUS
+                    if is_time
                     else "同步失败：服务暂不可用；本地记录保留"
                 )
-            except (ContentError, PositionError, ValueError) as error:
-                failure("sync.position.content", error, book_id=self.book.book_id)
-                self.notice_level = "error"
-                self.status = f"同步失败：{error}；本地记录保留"
-            except (TimeoutError, httpx.RequestError, ProviderError) as error:
-                attempt = self.store.pending_position(
-                    self.book.account_id, self.book.book_id, attempt=True
-                )
-                warning(
-                    "sync.position.deferred",
-                    book_id=self.book.book_id,
-                    exception=type(error).__name__,
-                    has_attempt=attempt is not None,
-                )
-                self.notice_level = "warning" if attempt else "error"
-                self.status = (
+        except (ContentError, PositionError, ValueError) as error:
+            failure(f"{prefix}.content", error, book_id=self.book.book_id)
+            state.notice_level = "warning" if is_time else "error"
+            state.status = (
+                _UPLOAD_FAILED_LOCAL_STATUS if is_time else f"同步失败：{error}；本地记录保留"
+            )
+        except (TimeoutError, httpx.RequestError, ProviderError) as error:
+            attempt = self.store.pending_position(
+                self.book.account_id, self.book.book_id, attempt=True
+            )
+            warning(
+                f"{prefix}.deferred",
+                book_id=self.book.book_id,
+                exception=type(error).__name__,
+                has_attempt=attempt is not None,
+            )
+            if is_time:
+                state.notice_level = "warning"
+                state.status = _UPLOAD_FAILED_LOCAL_STATUS
+            else:
+                state.notice_level = "warning" if attempt else "error"
+                state.status = (
                     "待确认：稍后读回核实，未重发" if attempt else "同步失败：本地已保存，等待重试"
                 )
 
+    def _finalize_time_settlement(
+        self,
+        state: _SyncState,
+        interval_id: str,
+        *,
+        current: Callable[[], bool],
+        on_rollback: Callable[[float], None] | None,
+        allow_rollback: Callable[[], bool] | None,
+    ) -> None:
+        """在持锁 finally 中落定时长区间终态、按需执行发送前无损滚回并收口提示文案。"""
+        book = self.book.book_id
+        saved = self._find_time_interval(interval_id)
+        if saved is None:
+            state.time_status = "local"
+            return
+        final_status: TimeSettlementStatus
+        if saved.status == "intent":
+            self.store.set_time_status(interval_id, "unknown")
+            final_status = "unknown"
+        elif saved.status == "current":
+            can_rollback = current if allow_rollback is None else allow_rollback
+            if (
+                on_rollback is not None
+                and can_rollback()
+                and state.remote is None
+                and not state.authentication_expired
+                and not state.key_expired
+                and self.store.delete_current_time_interval(interval_id)
+            ):
+                on_rollback(saved.seconds)
+                final_status = "rolled_back"
+                info(
+                    "sync.reading_time.rolled_back",
+                    book_id=book,
+                    seconds=int(saved.seconds),
+                )
+                if state.status in (_LOCAL_FALLBACK_STATUS, _UPLOAD_FAILED_LOCAL_STATUS):
+                    state.status = _ROLLED_BACK_STATUS
+            else:
+                self.store.set_time_status(interval_id, "local")
+                final_status = "local"
+        elif saved.status == "accepted":
+            final_status = "accepted"
+        elif saved.status == "unknown":
+            final_status = "unknown"
+        else:
+            final_status = "local"
+        state.time_status = final_status
+        if final_status == "accepted":
+            info(
+                "sync.reading_time.completed",
+                book_id=book,
+                status=final_status,
+                seconds=int(saved.seconds),
+            )
+            if state.notice_level != "information":
+                state.status = "时长报告已接收；阅读位置暂未核实，请稍后重试位置同步"
+        elif final_status == "unknown":
+            warning(
+                "sync.reading_time.unknown",
+                book_id=book,
+                seconds=int(saved.seconds),
+            )
+            state.notice_level = "warning"
+            state.status = "时长待确认：未重发；位置读回不代表时长已接收"
+
     async def _sync(
         self,
+        state: _SyncState,
         *,
         manual: bool,
         interval: TimeInterval | None = None,
@@ -203,18 +386,18 @@ class PositionSync:
                 )
             else:
                 warning("sync.position.unconfirmed", book_id=book)
-                self.notice_level = "warning"
-                self.status = "待确认：上次写入尚未核实，未重发"
+                state.notice_level = "warning"
+                state.status = "待确认：上次写入尚未核实，未重发"
                 return
         if interval is not None:
             original, event = self._latest_book_event(interval)
             if event is None:
                 return
         if event is None:
-            self.status = "暂无待同步进度"
-            self.notice_level = "information"
+            state.status = "暂无待同步进度"
+            state.notice_level = "information"
             return
-        if self._is_blocked(event, manual=manual):
+        if self._is_blocked(state, event, manual=manual):
             return
         require_timing_token = interval is not None
         attempt = self.store.pending_position(account, book, attempt=True)
@@ -259,8 +442,8 @@ class PositionSync:
                     book_id=book,
                     chapter_uid=attempt.position.chapter_uid,
                 )
-                self.notice_level = "information"
-                self.status = "同步成功"
+                state.notice_level = "information"
+                state.status = "同步成功"
                 if interval is not None:
                     original, event = self._latest_book_event(interval)
                     if event is None:
@@ -270,7 +453,7 @@ class PositionSync:
                     original = event
                     if event is None:
                         return
-                if self._is_blocked(event, manual=manual):
+                if self._is_blocked(state, event, manual=manual):
                     return
             else:
                 if (
@@ -283,13 +466,16 @@ class PositionSync:
                     )
                     == "cloud"
                 ):
-                    await self.adopt_remote(
-                        event, cloud, allow_no_pending=interval is not None and original is None
+                    await self._adopt_remote(
+                        state,
+                        event,
+                        cloud,
+                        allow_no_pending=interval is not None and original is None,
                     )
                 else:
                     warning("sync.position.unconfirmed", book_id=book)
-                    self.notice_level = "warning"
-                    self.status = "待确认：上次写入尚未核实，未重发"
+                    state.notice_level = "warning"
+                    state.status = "待确认：上次写入尚未核实，未重发"
                 return
         if (
             cloud is not None
@@ -298,8 +484,8 @@ class PositionSync:
             )
             == "cloud"
         ):
-            await self.adopt_remote(
-                event, cloud, allow_no_pending=interval is not None and original is None
+            await self._adopt_remote(
+                state, event, cloud, allow_no_pending=interval is not None and original is None
             )
             return
         send_event = await self._prepare_send_event(event)
@@ -342,7 +528,7 @@ class PositionSync:
                     return
                 changed = latest_original != original or latest_event.position != event.position
                 if changed:
-                    if self._is_blocked(latest_event, manual=manual):
+                    if self._is_blocked(state, latest_event, manual=manual):
                         return
                     if (
                         choose_progress(
@@ -353,8 +539,8 @@ class PositionSync:
                         )
                         == "cloud"
                     ):
-                        await self.adopt_remote(
-                            latest_event, cloud, allow_no_pending=latest_original is None
+                        await self._adopt_remote(
+                            state, latest_event, cloud, allow_no_pending=latest_original is None
                         )
                         return
                     original, event = latest_original, latest_event
@@ -406,8 +592,8 @@ class PositionSync:
                 result=result.status,
                 http_status=result.http_status,
             )
-            self.notice_level = "error"
-            self.status = "同步失败：确定未发送，稍后重试"
+            state.notice_level = "error"
+            state.status = "同步失败：确定未发送，稍后重试"
             return
         if interval is not None:
             self.store.set_time_status(
@@ -429,8 +615,8 @@ class PositionSync:
                 result=result.status,
                 http_status=result.http_status,
             )
-            self.notice_level = "error"
-            self.status = "同步失败：服务拒绝，等待手动重试"
+            state.notice_level = "error"
+            state.status = "同步失败：服务拒绝，等待手动重试"
             return
         returned = await self.provider.get_cloud_progress(self.book)
         if matches_position(send_event, returned):
@@ -439,23 +625,23 @@ class PositionSync:
             info(
                 "sync.position.completed", book_id=book, chapter_uid=send_event.position.chapter_uid
             )
-            self.notice_level = "information"
-            self.status = (
+            state.notice_level = "information"
+            state.status = (
                 "同步成功"
                 if self.store.pending_position(account, book) is None
                 else "本地已保存 · 待同步"
             )
         else:
             warning("sync.position.unconfirmed", book_id=book)
-            self.notice_level = "warning"
-            self.status = "待确认：云端尚未匹配，未重发"
+            state.notice_level = "warning"
+            state.status = "待确认：云端尚未匹配，未重发"
 
-    def _is_blocked(self, event: PendingPosition, *, manual: bool) -> bool:
+    def _is_blocked(self, state: _SyncState, event: PendingPosition, *, manual: bool) -> bool:
         """检查 event 是否命中上次拒绝阻塞标记；manual 为真时允许越过阻塞并重试。"""
         if not manual and self.store.sync_blocked(event):
             warning("sync.position.blocked", book_id=self.book.book_id)
-            self.notice_level = "error"
-            self.status = "同步失败：服务拒绝，等待手动重试；本地记录保留"
+            state.notice_level = "error"
+            state.status = "同步失败：服务拒绝，等待手动重试；本地记录保留"
             return True
         return False
 
@@ -718,8 +904,13 @@ class PositionSync:
                 self._abort_rejected_attempt(send_event, interval)
                 raise
 
-    async def adopt_remote(
-        self, event: PendingPosition, cloud: CloudProgress, *, allow_no_pending: bool = False
+    async def _adopt_remote(
+        self,
+        state: _SyncState,
+        event: PendingPosition,
+        cloud: CloudProgress,
+        *,
+        allow_no_pending: bool = False,
     ) -> None:
         """核实 cloud 正文后恢复，event 在网络等待后已过期则不修改本地。"""
         document = self.documents.get(cloud.chapter_uid)
@@ -736,6 +927,6 @@ class PositionSync:
             event, document, anchor, cloud.updated_at, allow_no_pending=allow_no_pending
         ):
             info("sync.position.adopted", book_id=self.book.book_id, chapter_uid=cloud.chapter_uid)
-            self.remote = cloud
-            self.notice_level = "information"
-            self.status = "已采用较新云端位置"
+            state.remote = cloud
+            state.notice_level = "information"
+            state.status = "已采用较新云端位置"

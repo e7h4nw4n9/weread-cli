@@ -16,7 +16,7 @@ class ReadingClock:
         self.total = 0.0
         self.focused = True
         self.readable = False
-        self.threshold = 60
+        self.threshold = 300
         self.paused = "加载"
         self.reason = "加载"
 
@@ -48,7 +48,7 @@ class ReadingClock:
         self.advance()
         first_readable = not self.readable and (characters > 0 or images)
         self.readable = characters > 0 or images
-        self.threshold = max(60, ceil(characters / 5)) if characters else 120
+        self.threshold = max(300, ceil(characters / 5)) if characters else 600
         self.paused = ""
         if activity or first_readable:
             self.active_at = self.last

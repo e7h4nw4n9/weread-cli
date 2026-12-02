@@ -526,8 +526,7 @@ async def test_position_sync_verifies_online_after_prefer_cache_hit(
     upload_sync.record(cached_doc, anchor, updated_at=time() - 10)
     requests.clear()
     get_chapter_calls.clear()
-    await upload_sync.sync()
-    assert upload_sync.status == "同步成功"
+    assert (await upload_sync.sync()).status == "同步成功"
     assert get_chapter_calls == []
     assert "/web/book/chapter/e_0" not in requests
 
@@ -543,8 +542,7 @@ async def test_position_sync_verifies_online_after_prefer_cache_hit(
     shelf_sync = PositionSync(provider, shelf_store, book)
     requests.clear()
     get_chapter_calls.clear()
-    await shelf_sync.sync()
-    assert shelf_sync.status == "同步成功"
+    assert (await shelf_sync.sync()).status == "同步成功"
     assert get_chapter_calls == []
     assert "/web/book/chapter/e_0" not in requests
 
@@ -577,8 +575,7 @@ async def test_position_sync_verifies_online_after_prefer_cache_hit(
     offline_store = ProgressStore(tmp_path / "offline.sqlite3")
     offline_sync = PositionSync(offline_provider, offline_store, book)
     offline_sync.record(offline_doc, anchor, updated_at=time() - 5)
-    await offline_sync.sync()
-    assert "正文版本未确认" in offline_sync.status
+    assert "正文版本未确认" in (await offline_sync.sync()).status
     assert offline_store.pending_position("reader", "1") is not None
 
     # 4. 采纳较新云端位置时，同样不得信任未在线核实的缓存正文，必须走 prefer_cache=False
@@ -592,9 +589,9 @@ async def test_position_sync_verifies_online_after_prefer_cache_hit(
     adopt_sync.record(cached_doc, prepared.anchor_from_source(0), updated_at=time() - 200)
     requests.clear()
     get_chapter_calls.clear()
-    await adopt_sync.sync()
-    assert adopt_sync.remote is not None
-    assert adopt_sync.status == "已采用较新云端位置"
+    adopt_outcome = await adopt_sync.sync()
+    assert adopt_outcome.remote is not None
+    assert adopt_outcome.status == "已采用较新云端位置"
     assert ("2", False) in get_chapter_calls
     assert "/web/book/chapter/e_0" in requests
 

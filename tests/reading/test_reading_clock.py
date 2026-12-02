@@ -16,56 +16,71 @@ class ControlledTime:
 
 
 def test_text_idle_focus_and_fractional_seconds() -> None:
-    """加载及失焦不计时，文字按可见内容量截止并保留余量。"""
+    """默认阈值300秒，加载及失焦不计时，重新获焦不刷新活动，文字按可见内容量截止并保留余量。"""
     now = ControlledTime()
     clock = ReadingClock(now)
+    assert clock.threshold == 300
     now.seconds = 200
-    clock.frame(601, False)
+    # 1500 字以内维持下限 300 秒；1501 字按 ceil(1501 / 5) = 301 秒换算。
+    clock.frame(1500, False)
+    assert clock.threshold == 300
+    clock.frame(1501, False)
+    assert clock.threshold == 301
     now.seconds = 200.25
     assert clock.advance() == 0.25
     clock.focus(False)
     now.seconds = 210.5
     clock.focus(True)
-    now.seconds = 400
-    assert clock.advance() == 110.75  # 121秒窗口扣除10.25秒失焦。
+    # 200 + 301 = 501 处进入空闲；重新获焦不刷新 active_at。
+    now.seconds = 600
+    assert clock.advance() == 290.75  # 301秒窗口扣除10.25秒失焦。
     assert clock.reason == "空闲"
     clock.activity()
-    now.seconds = 400.5
-    assert clock.advance() == 111.25
+    now.seconds = 600.5
+    assert clock.advance() == 291.25
 
 
 def test_real_images_placeholder_and_reflow() -> None:
-    """纯图片120秒，缺图与重排均暂停，重排本身不刷新活动。"""
+    """纯图片600秒，缺图与加载/重排/离书均暂停，重排本身不刷新活动。"""
     now = ControlledTime()
     clock = ReadingClock(now)
     clock.frame(0, False)
+    assert clock.threshold == 600
     now.seconds = 20
     assert clock.advance() == 0
+    assert clock.reason == "不可读"
     clock.frame(0, True)
-    now.seconds = 150
-    assert clock.advance() == 120
+    now.seconds = 650
+    assert clock.advance() == 600
+    assert clock.reason == "空闲"
     clock.activity()
-    now.seconds = 151
+    now.seconds = 651
     clock.pause("重排")
-    now.seconds = 160
-    assert clock.advance() == 121
+    now.seconds = 660
+    assert clock.advance() == 601
     assert clock.reason == "重排"
     clock.frame(0, True)
-    now.seconds = 161
-    assert clock.advance() == 122
+    now.seconds = 661
+    assert clock.advance() == 602
+    clock.pause("离书")
+    now.seconds = 670
+    assert clock.advance() == 602
+    assert clock.reason == "离书"
 
 
 def test_catalogue_activity_retains_previous_content_threshold() -> None:
-    """目录活动延续打开前内容量，空闲后阅读操作恢复。"""
+    """目录活动延续打开前内容量（超1500字按每秒5字），空闲后阅读操作恢复。"""
     now = ControlledTime()
     clock = ReadingClock(now)
-    clock.frame(900, False)
-    now.seconds = 170
+    clock.frame(2000, False)  # ceil(2000 / 5) = 400 秒
+    assert clock.threshold == 400
+    now.seconds = 390
     clock.activity()
-    now.seconds = 340
-    assert clock.advance() == 340
-    now.seconds = 400
-    assert clock.advance() == 350
+    now.seconds = 780
+    assert clock.advance() == 780
+    now.seconds = 850
+    assert clock.advance() == 790
+    assert clock.reason == "空闲"
     clock.activity()
-    now.seconds = 401
-    assert clock.advance() == 351
+    now.seconds = 851
+    assert clock.advance() == 791

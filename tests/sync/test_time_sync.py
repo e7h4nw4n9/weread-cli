@@ -15,7 +15,6 @@ from weread_tui.reading.source_positions import prepare_document
 from weread_tui.storage.progress import ProgressStore
 from weread_tui.storage.reading_time import TimeInterval
 from weread_tui.sync.position_sync import PositionSync
-from weread_tui.sync.time_sync import settle_online
 from weread_tui.weread.provider import WereadProvider
 
 
@@ -105,11 +104,12 @@ async def test_current_interval_single_http_attempt(
     store.time_checkpoint(
         "session", TimeInterval("current", "reader", "1", "2", 60.9, json.dumps(asdict(anchor)))
     )
+    sync_outcome = None
     if outcome == "interrupt":
         with pytest.raises(asyncio.CancelledError):
-            await settle_online(sync, "current", lambda: valid)
+            await sync.settle_time("current", lambda: valid)
     else:
-        await settle_online(sync, "current", lambda: valid)
+        sync_outcome = await sync.settle_time("current", lambda: valid)
     records = store.time_intervals("reader", "1")
     assert records[0].status == status
     assert sum(item.seconds for item in records) == pytest.approx(60.9)
@@ -117,7 +117,8 @@ async def test_current_interval_single_http_attempt(
         assert records[0].seconds == 60
         assert records[1].status == "local"
     if outcome == "readback_failure":
-        assert "已接收" in sync.status and "上传失败" not in sync.status
+        assert sync_outcome is not None
+        assert "已接收" in sync_outcome.status and "上传失败" not in sync_outcome.status
     if outcome == "late":
         pending = store.pending_position("reader", "1")
         assert pending is not None and pending.offset == 0
@@ -125,7 +126,8 @@ async def test_current_interval_single_http_attempt(
         # 坐标核实只能结束位置意图，不能将未知时长标成已接收。
         await sync.sync()
         assert store.time_intervals("reader", "1")[0].status == "unknown"
-    await settle_online(sync, "current", lambda: True)
+    skipped = await sync.settle_time("current", lambda: True)
+    assert skipped.time_status == "skipped"
     assert len(writes) == (0 if outcome in ("generation", "token") else 1)
 
 
@@ -187,7 +189,7 @@ async def test_time_sync_logs_transient_network_as_warning_and_http_error_as_err
     store.time_checkpoint(
         "s1", TimeInterval("i-net", "reader", "b1", "2", 60.0, json.dumps(asdict(anchor)))
     )
-    await settle_online(sync, "i-net", lambda: True)
+    await sync.settle_time("i-net", lambda: True)
 
     log = tmp_path / ".local/state/weread-tui/weread.log"
     first_entries = [
@@ -200,7 +202,7 @@ async def test_time_sync_logs_transient_network_as_warning_and_http_error_as_err
     }
     assert all(level != "ERROR" for level, _ in first_entries)
 
-    # 2. HTTP 500 协议错误（/web/login/renewal 返回 500）-> ERROR sync.reading_time
+    # 2. HTTP 500 协议错误（/web/login/renewal 返回 500）-> ERROR sync.reading_time.http
     def fail_renewal(request: httpx.Request) -> httpx.Response:
         """按 request 放行网关与校验，对续期返回 HTTP 500 触发 HTTPStatusError。"""
         if request.url.path == "/api/agent/gateway":
@@ -229,7 +231,7 @@ async def test_time_sync_logs_transient_network_as_warning_and_http_error_as_err
     store.time_checkpoint(
         "s2", TimeInterval("i-http", "reader", "b1", "2", 60.0, json.dumps(asdict(anchor)))
     )
-    await settle_online(sync2, "i-http", lambda: True)
+    await sync2.settle_time("i-http", lambda: True)
 
     content = log.read_text()
     assert "secret-500" not in content
@@ -239,7 +241,9 @@ async def test_time_sync_logs_transient_network_as_warning_and_http_error_as_err
         if line.strip()
     ]
     assert any(
-        level == "ERROR" and rec["stage"] == "sync.reading_time" and rec.get("status_code") == 500
+        level == "ERROR"
+        and rec["stage"] == "sync.reading_time.http"
+        and rec.get("status_code") == 500
         for level, rec in all_entries
     )
 
@@ -310,8 +314,8 @@ async def test_time_sync_refreshes_expired_token_once_on_2054_without_replaying_
     store.time_checkpoint(
         "s1", TimeInterval("iv-1", "reader", "1", "2", 60.0, json.dumps(asdict(anchor)))
     )
-    await settle_online(sync, "iv-1", lambda: True)
-    assert sync.status == "同步成功"
+    outcome1 = await sync.settle_time("iv-1", lambda: True)
+    assert outcome1.status == "同步成功"
     assert len(writes) == 2
     assert writes[0]["ps"] == "state-1" and writes[1]["ps"] == "state-2"
     assert renewals == 1
@@ -335,7 +339,7 @@ async def test_time_sync_refreshes_expired_token_once_on_2054_without_replaying_
             json.dumps(asdict(prepared.anchor_from_source(3))),
         ),
     )
-    await settle_online(sync, "iv-2", lambda: True)
+    await sync.settle_time("iv-2", lambda: True)
     assert len(writes) == 2
     assert (
         next(i for i in store.time_intervals("reader", "1") if i.interval_id == "iv-2").status
@@ -358,7 +362,7 @@ async def test_time_sync_refreshes_expired_token_once_on_2054_without_replaying_
             json.dumps(asdict(prepared.anchor_from_source(1))),
         ),
     )
-    await settle_online(sync, "iv-3", lambda: True)
+    await sync.settle_time("iv-3", lambda: True)
     assert len(writes) == 1
     assert (
         next(i for i in store.time_intervals("reader", "1") if i.interval_id == "iv-3").status
@@ -418,8 +422,7 @@ async def test_time_sync_upgrades_cached_context_without_token_and_reuses_timing
     # 1. 先做一次无时长写回（缓存的上下文不含 token）
     anchor1 = prepared.anchor_from_source(1)
     sync.record(document, anchor1, updated_at=stamp)
-    await sync.sync()
-    assert sync.status == "同步成功"
+    assert (await sync.sync()).status == "同步成功"
     assert "/web/getConfig" not in paths
 
     # 2. 同章时长写回：不能误用无 token 的缓存，需拉取含 token 的上下文
@@ -429,8 +432,7 @@ async def test_time_sync_upgrades_cached_context_without_token_and_reuses_timing
     store.time_checkpoint(
         "s1", TimeInterval("iv-1", "reader", "1", "2", 60.0, json.dumps(asdict(anchor2)))
     )
-    await settle_online(sync, "iv-1", lambda: True)
-    assert sync.status == "同步成功"
+    assert (await sync.settle_time("iv-1", lambda: True)).status == "同步成功"
     assert paths.count("/web/getConfig") == 1
     assert "/web/login/renewal" not in paths
 
@@ -441,8 +443,7 @@ async def test_time_sync_upgrades_cached_context_without_token_and_reuses_timing
     store.time_checkpoint(
         "s1", TimeInterval("iv-2", "reader", "1", "2", 60.0, json.dumps(asdict(anchor3)))
     )
-    await settle_online(sync, "iv-2", lambda: True)
-    assert sync.status == "同步成功"
+    assert (await sync.settle_time("iv-2", lambda: True)).status == "同步成功"
     assert paths == ["/api/agent/gateway", "/web/book/read", "/api/agent/gateway"]
     await provider.aclose()
 
@@ -512,7 +513,7 @@ async def test_time_sync_2054_refresh_recovers_from_401_via_single_renewal(
     store.time_checkpoint(
         "s1", TimeInterval("iv-init", "reader", "1", "2", 60.0, json.dumps(asdict(anchor1)))
     )
-    await settle_online(sync, "iv-init", lambda: True)
+    await sync.settle_time("iv-init", lambda: True)
     assert renewals == 1
 
     # 第二轮：写回遇 -2054 -> 刷新上下文遇 401 -> 触发单次续期 -> 重拉上下文 -> 重试写回成功
@@ -523,8 +524,8 @@ async def test_time_sync_2054_refresh_recovers_from_401_via_single_renewal(
     store.time_checkpoint(
         "s1", TimeInterval("iv-2054", "reader", "1", "2", 60.0, json.dumps(asdict(anchor2)))
     )
-    await settle_online(sync, "iv-2054", lambda: True)
-    assert sync.status == "同步成功"
+    outcome_2054 = await sync.settle_time("iv-2054", lambda: True)
+    assert outcome_2054.status == "同步成功"
     assert renewals == 2
     assert writes == 2
     assert (
@@ -607,8 +608,8 @@ async def test_time_sync_rebinds_latest_position_on_page_turn_and_chapter_switch
     store.time_checkpoint(
         "s1", TimeInterval("iv-page", "reader", "1", "2", 60.0, json.dumps(asdict(anchor2_old)))
     )
-    outcome1 = await settle_online(sync, "iv-page", lambda: True)
-    assert outcome1 == "accepted"
+    outcome1 = await sync.settle_time("iv-page", lambda: True)
+    assert outcome1.time_status == "accepted"
     assert len(writes) == 1
     first_write = writes[0]
     assert (
@@ -630,8 +631,8 @@ async def test_time_sync_rebinds_latest_position_on_page_turn_and_chapter_switch
     store.time_checkpoint(
         "s1", TimeInterval("iv-ch", "reader", "1", "2", 60.0, json.dumps(asdict(anchor2_new)))
     )
-    outcome2 = await settle_online(sync, "iv-ch", lambda: True)
-    assert outcome2 == "accepted"
+    outcome2 = await sync.settle_time("iv-ch", lambda: True)
+    assert outcome2.time_status == "accepted"
     assert len(writes) == 1
     second_write = writes[0]
     assert (
@@ -711,9 +712,8 @@ async def test_time_sync_rollback_on_pre_send_failure_and_guards_unknown_or_reje
         "s1", TimeInterval("iv-prep", "reader", "1", "2", 60.0, json.dumps(asdict(anchor)))
     )
     assert (
-        await settle_online(sync, "iv-prep", lambda: True, on_rollback=rolled_back.append)
-        == "rolled_back"
-    )
+        await sync.settle_time("iv-prep", lambda: True, on_rollback=rolled_back.append)
+    ).time_status == "rolled_back"
     assert rolled_back == [60.0]
     assert store.time_intervals("reader", "1") == []
 
@@ -724,9 +724,8 @@ async def test_time_sync_rollback_on_pre_send_failure_and_guards_unknown_or_reje
         "s1", TimeInterval("iv-ns", "reader", "1", "2", 60.0, json.dumps(asdict(anchor)))
     )
     assert (
-        await settle_online(sync, "iv-ns", lambda: True, on_rollback=rolled_back.append)
-        == "rolled_back"
-    )
+        await sync.settle_time("iv-ns", lambda: True, on_rollback=rolled_back.append)
+    ).time_status == "rolled_back"
     assert rolled_back == [60.0]
     assert store.time_intervals("reader", "1") == []
     assert store.pending_position("reader", "1", attempt=True) is None
@@ -738,9 +737,8 @@ async def test_time_sync_rollback_on_pre_send_failure_and_guards_unknown_or_reje
         "s1", TimeInterval("iv-left", "reader", "1", "2", 60.0, json.dumps(asdict(anchor)))
     )
     assert (
-        await settle_online(sync, "iv-left", lambda: False, on_rollback=rolled_back.append)
-        == "local"
-    )
+        await sync.settle_time("iv-left", lambda: False, on_rollback=rolled_back.append)
+    ).time_status == "local"
     assert rolled_back == []
     assert (
         next(i for i in store.time_intervals("reader", "1") if i.interval_id == "iv-left").status
@@ -754,8 +752,8 @@ async def test_time_sync_rollback_on_pre_send_failure_and_guards_unknown_or_reje
         "s1", TimeInterval("iv-rej", "reader", "1", "2", 60.0, json.dumps(asdict(anchor)))
     )
     assert (
-        await settle_online(sync, "iv-rej", lambda: True, on_rollback=rolled_back.append) == "local"
-    )
+        await sync.settle_time("iv-rej", lambda: True, on_rollback=rolled_back.append)
+    ).time_status == "local"
     assert rolled_back == []
     assert (
         next(i for i in store.time_intervals("reader", "1") if i.interval_id == "iv-rej").status
@@ -779,16 +777,17 @@ async def test_time_sync_rollback_on_pre_send_failure_and_guards_unknown_or_reje
         ),
     )
     assert (
-        await settle_online(sync, "iv-unk", lambda: True, on_rollback=rolled_back.append)
-        == "unknown"
-    )
+        await sync.settle_time("iv-unk", lambda: True, on_rollback=rolled_back.append)
+    ).time_status == "unknown"
     assert rolled_back == []
     assert writes == 1
     assert (
         next(i for i in store.time_intervals("reader", "1") if i.interval_id == "iv-unk").status
         == "unknown"
     )
-    await settle_online(sync, "iv-unk", lambda: True, manual=True, on_rollback=rolled_back.append)
+    assert (
+        await sync.settle_time("iv-unk", lambda: True, manual=True, on_rollback=rolled_back.append)
+    ).time_status == "skipped"
     assert writes == 1
     await provider.aclose()
 
@@ -858,11 +857,10 @@ async def test_time_sync_manual_mode_bypasses_blocked_rejection_and_uploads_time
         "s1", TimeInterval("iv-auto", "reader", "1", "2", 25.0, json.dumps(asdict(anchor)))
     )
     assert (
-        await settle_online(
-            sync, "iv-auto", lambda: True, manual=False, on_rollback=rolled_back.append
+        await sync.settle_time(
+            "iv-auto", lambda: True, manual=False, on_rollback=rolled_back.append
         )
-        == "rolled_back"
-    )
+    ).time_status == "rolled_back"
     assert len(writes) == 1
     assert rolled_back == [25.0]
     assert store.time_intervals("reader", "1") == []
@@ -871,15 +869,13 @@ async def test_time_sync_manual_mode_bypasses_blocked_rejection_and_uploads_time
     store.time_checkpoint(
         "s1", TimeInterval("iv-manual", "reader", "1", "2", 25.0, json.dumps(asdict(anchor)))
     )
-    assert (
-        await settle_online(
-            sync, "iv-manual", lambda: True, manual=True, on_rollback=rolled_back.append
-        )
-        == "accepted"
+    manual_outcome = await sync.settle_time(
+        "iv-manual", lambda: True, manual=True, on_rollback=rolled_back.append
     )
+    assert manual_outcome.time_status == "accepted"
     assert len(writes) == 2
     assert writes[1]["rt"] == 25 and writes[1]["co"] == 3
-    assert sync.status == "同步成功"
+    assert manual_outcome.status == "同步成功"
     assert store.pending_position("reader", "1") is None
     assert (
         next(i for i in store.time_intervals("reader", "1") if i.interval_id == "iv-manual").status
@@ -953,7 +949,7 @@ async def test_time_sync_2054_retry_rebinds_to_new_chapter_on_switch(tmp_path: P
     store.time_checkpoint(
         "s1", TimeInterval("iv-rebind", "reader", "1", "2", 60.0, json.dumps(asdict(anchor2)))
     )
-    assert await settle_online(sync, "iv-rebind", lambda: True) == "accepted"
+    assert (await sync.settle_time("iv-rebind", lambda: True)).time_status == "accepted"
     assert len(writes) == 2
     assert writes[0]["c"] == encode_id("2")
     assert writes[1]["c"] == encode_id("3") and writes[1]["ci"] == 2 and writes[1]["co"] == 1
@@ -1020,11 +1016,11 @@ async def test_time_sync_isolates_on_adopt_remote_and_distinguishes_cancel_befor
     store.time_checkpoint(
         "s1", TimeInterval("iv-remote", "reader", "1", "2", 60.0, json.dumps(asdict(anchor_local)))
     )
-    assert (
-        await settle_online(sync, "iv-remote", lambda: True, on_rollback=rolled_back.append)
-        == "local"
+    remote_outcome = await sync.settle_time(
+        "iv-remote", lambda: True, on_rollback=rolled_back.append
     )
-    assert sync.remote is not None
+    assert remote_outcome.time_status == "local"
+    assert remote_outcome.remote is not None
     assert rolled_back == []
     assert (
         next(i for i in store.time_intervals("reader", "1") if i.interval_id == "iv-remote").status
@@ -1040,7 +1036,7 @@ async def test_time_sync_isolates_on_adopt_remote_and_distinguishes_cancel_befor
         TimeInterval("iv-cancel-pre", "reader", "1", "2", 60.0, json.dumps(asdict(anchor_local))),
     )
     with pytest.raises(asyncio.CancelledError):
-        await settle_online(sync, "iv-cancel-pre", lambda: True, on_rollback=rolled_back.append)
+        await sync.settle_time("iv-cancel-pre", lambda: True, on_rollback=rolled_back.append)
     assert rolled_back == [60.0]
     assert all(i.interval_id != "iv-cancel-pre" for i in store.time_intervals("reader", "1"))
 
@@ -1052,7 +1048,7 @@ async def test_time_sync_isolates_on_adopt_remote_and_distinguishes_cancel_befor
         TimeInterval("iv-cancel-post", "reader", "1", "2", 60.0, json.dumps(asdict(anchor_local))),
     )
     with pytest.raises(asyncio.CancelledError):
-        await settle_online(sync, "iv-cancel-post", lambda: True, on_rollback=rolled_back.append)
+        await sync.settle_time("iv-cancel-post", lambda: True, on_rollback=rolled_back.append)
     assert rolled_back == []
     assert (
         next(
@@ -1060,4 +1056,285 @@ async def test_time_sync_isolates_on_adopt_remote_and_distinguishes_cancel_befor
         ).status
         == "unknown"
     )
+    await provider.aclose()
+
+
+async def test_unified_sync_has_no_mutable_fields_no_time_sync_module_and_reads_interval_under_lock(
+    tmp_path: Path,
+) -> None:
+    """外部 time_sync 已删除，PositionSync 不暴露共享可变结果字段，并发 settle_time 持锁后读区间避免陈旧快照。"""
+    import importlib.util
+    from dataclasses import FrozenInstanceError
+
+    assert importlib.util.find_spec("weread_tui.sync.time_sync") is None
+
+    book = Book("reader", "1", "书")
+    document = ChapterDocument(book, Chapter("2", "章"), "甲😀乙丙", "txt", verified_online=True)
+    anchor = prepare_document(document.source, "txt").anchor_from_source(2)
+    stamp = time() - 30
+    cloud: dict[str, int | float] = {
+        "chapterUid": 2,
+        "chapterOffset": 0,
+        "updateTime": stamp - 60,
+        "progress": 17,
+    }
+    first_entered = asyncio.Event()
+    release_first = asyncio.Event()
+    writes = 0
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        """首次网关请求挂起，验证第二个并发 settle_time 持锁后再读账本直接 skipped。"""
+        nonlocal writes
+        if request.url.path == "/api/agent/gateway":
+            if not first_entered.is_set():
+                first_entered.set()
+                await release_first.wait()
+            return httpx.Response(200, json={"bookId": "1", "book": cloud})
+        if request.url.path == "/api/skills/apikeyGet":
+            return httpx.Response(200, json={"apikey": "key"})
+        if request.url.path == "/web/login/renewal":
+            return httpx.Response(200, json={"succ": 1})
+        if request.method == "GET":
+            state = {
+                "reader": {
+                    "psvts": "state-1",
+                    "bookInfo": {"bookId": "1", "version": 3},
+                    "currentChapter": {"chapterUid": 2, "chapterIdx": 1},
+                    "token": "token-1",
+                }
+            }
+            return httpx.Response(
+                200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
+            )
+        writes += 1
+        body = json.loads(request.content)
+        cloud.update(chapterOffset=int(body["co"]), updateTime=time())
+        return httpx.Response(200, json={"succ": 1})
+
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="test", api_key="key"), httpx.MockTransport(respond)
+    )
+    store = ProgressStore(tmp_path / "progress.sqlite3")
+    sync = PositionSync(provider, store, book)
+    for forbidden in ("status", "notice_level", "remote", "authentication_expired", "key_expired"):
+        assert not hasattr(sync, forbidden)
+
+    sync.record(document, anchor, updated_at=stamp)
+    store.time_checkpoint(
+        "s1", TimeInterval("iv-lock", "reader", "1", "2", 60.0, json.dumps(asdict(anchor)))
+    )
+    first_task = asyncio.create_task(sync.settle_time("iv-lock", lambda: True))
+    await asyncio.wait_for(first_entered.wait(), 3)
+    second_task = asyncio.create_task(sync.settle_time("iv-lock", lambda: True))
+    await asyncio.sleep(0)
+    release_first.set()
+    first_outcome, second_outcome = await asyncio.gather(first_task, second_task)
+
+    assert first_outcome.time_status == "accepted"
+    assert first_outcome.status == "同步成功"
+    assert second_outcome.time_status == "skipped"
+    assert writes == 1
+    with pytest.raises(FrozenInstanceError):
+        first_outcome.status = "tampered"  # type: ignore[misc]
+    await provider.aclose()
+
+
+async def test_time_sync_concurrent_record_does_not_overwrite_rollback_unverified_or_adopt_outcome(
+    tmp_path: Path,
+) -> None:
+    """在途时长结算等待网络期间并发翻页 record，不会覆写本轮滚回提示、位置未核实告警或云端采用结果。"""
+    book = Book("reader", "1", "书")
+    document = ChapterDocument(book, Chapter("2", "章"), "甲😀乙丙丁", "txt", verified_online=True)
+    prepared = prepare_document(document.source, "txt")
+    anchor1 = prepared.anchor_from_source(1)
+    anchor2 = prepared.anchor_from_source(2)
+    anchor3 = prepared.anchor_from_source(3)
+    stamp = time() - 120
+    cloud: dict[str, int | float] = {
+        "chapterUid": 2,
+        "chapterOffset": 0,
+        "updateTime": stamp - 30,
+        "progress": 17,
+    }
+    mode = "rollback"
+    writes = 0
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """按 mode 在网络边界并发触发 sync.record，模拟阅读中翻页与在途同步交错。"""
+        nonlocal writes
+        if request.url.path == "/api/agent/gateway":
+            if mode == "rollback":
+                sync.record(document, anchor2, updated_at=stamp + 10)
+                raise httpx.ConnectError("offline", request=request)
+            if mode == "unverified_readback" and writes > 0:
+                sync.record(document, anchor3, updated_at=stamp + 20)
+                raise httpx.ConnectError("readback-lost", request=request)
+            return httpx.Response(200, json={"bookId": "1", "book": cloud})
+        if request.url.path == "/api/skills/apikeyGet":
+            return httpx.Response(200, json={"apikey": "key"})
+        if request.url.path == "/web/login/renewal":
+            return httpx.Response(200, json={"succ": 1})
+        if request.method == "GET":
+            state = {
+                "reader": {
+                    "psvts": "state-1",
+                    "bookInfo": {"bookId": "1", "version": 3},
+                    "currentChapter": {"chapterUid": 2, "chapterIdx": 1},
+                    "token": "token-1",
+                }
+            }
+            return httpx.Response(
+                200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
+            )
+        writes += 1
+        return httpx.Response(200, json={"succ": 1})
+
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="test", api_key="key"), httpx.MockTransport(respond)
+    )
+    store = ProgressStore(tmp_path / "progress.sqlite3")
+    sync = PositionSync(provider, store, book)
+    sync.record(document, anchor1, updated_at=stamp)
+
+    # 1. 发送前网络失败期间并发翻页 -> 仍保留滚回终态与滚回提示文案
+    rolled_back: list[float] = []
+    store.time_checkpoint(
+        "s1", TimeInterval("iv-rb", "reader", "1", "2", 60.0, json.dumps(asdict(anchor1)))
+    )
+    rb_outcome = await sync.settle_time("iv-rb", lambda: True, on_rollback=rolled_back.append)
+    assert rolled_back == [60.0]
+    assert rb_outcome.time_status == "rolled_back"
+    assert rb_outcome.notice_level == "warning"
+    assert "滚回" in rb_outcome.status
+
+    # 2. 时长已接收但写后读回期间并发翻页且读回失败 -> 仍保留位置未核实告警与已接收提示
+    mode = "unverified_readback"
+    store.time_checkpoint(
+        "s1", TimeInterval("iv-unv", "reader", "1", "2", 60.0, json.dumps(asdict(anchor2)))
+    )
+    unv_outcome = await sync.settle_time("iv-unv", lambda: True)
+    assert unv_outcome.time_status == "accepted"
+    assert unv_outcome.notice_level == "warning"
+    assert "时长报告已接收" in unv_outcome.status
+    assert "未核实" in unv_outcome.status
+
+    # 3. 较新云端位置胜出后随后翻页 -> 返回值仍不可变地携带采用的云端进度与提示
+    mode = "adopt"
+    cloud.update(chapterOffset=3, updateTime=stamp + 60)
+    # 清理上一轮未核实的写后意图以进入正常比较分支
+    attempt = store.pending_position("reader", "1", attempt=True)
+    if attempt is not None:
+        store.finish_attempt(attempt)
+    sync.record(document, anchor2, updated_at=stamp + 30)
+    store.time_checkpoint(
+        "s1", TimeInterval("iv-adopt", "reader", "1", "2", 60.0, json.dumps(asdict(anchor2)))
+    )
+    adopt_outcome = await sync.settle_time("iv-adopt", lambda: True)
+    sync.record(document, anchor3, updated_at=stamp + 70)
+    assert adopt_outcome.remote is not None
+    assert adopt_outcome.remote.chapter_offset == 3
+    assert adopt_outcome.status == "已采用较新云端位置"
+    assert adopt_outcome.notice_level == "information"
+    assert adopt_outcome.time_status == "local"
+    await provider.aclose()
+
+
+@pytest.mark.parametrize("status_code", [401, 403])
+async def test_time_sync_marks_web_session_expired_on_http_401_and_403(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status_code: int,
+) -> None:
+    """时长结算阶段遇 HTTP 401/403（无论来自写回拒绝还是 HTTPStatusError）均正确标记网页会话失效且不滚回。"""
+    book = Book("reader", "1", "书")
+    document = ChapterDocument(book, Chapter("2", "章"), "甲😀乙", "txt", verified_online=True)
+    anchor = prepare_document(document.source, "txt").anchor_from_source(2)
+    stamp = time() - 30
+    cloud: dict[str, int | float] = {
+        "chapterUid": 2,
+        "chapterOffset": 0,
+        "updateTime": stamp - 60,
+        "progress": 17,
+    }
+
+    fail_renewal = True
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """按 fail_renewal 分别覆盖续期 401/403 与写回持续 401/403 两条真实 HTTP 接缝。"""
+        if request.url.path == "/api/agent/gateway":
+            return httpx.Response(200, json={"bookId": "1", "book": cloud})
+        if request.url.path == "/api/skills/apikeyGet":
+            return httpx.Response(200, json={"apikey": "key"})
+        if request.url.path == "/web/login/renewal":
+            return httpx.Response(status_code if fail_renewal else 200, json={"succ": 1})
+        if request.method == "GET":
+            state = {
+                "reader": {
+                    "psvts": "state-1",
+                    "bookInfo": {"bookId": "1", "version": 3},
+                    "currentChapter": {"chapterUid": 2, "chapterIdx": 1},
+                    "token": "token-1",
+                }
+            }
+            return httpx.Response(
+                200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
+            )
+        return httpx.Response(status_code)
+
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="test", api_key="key"), httpx.MockTransport(respond)
+    )
+    store = ProgressStore(tmp_path / "progress.sqlite3")
+    sync = PositionSync(provider, store, book)
+    sync.record(document, anchor, updated_at=stamp)
+
+    # 1. 续期接口返回 HTTP 401/403 -> authentication_expired=True，不滚回
+    rolled_back: list[float] = []
+    store.time_checkpoint(
+        "s1", TimeInterval("iv-renew-auth", "reader", "1", "2", 60.0, json.dumps(asdict(anchor)))
+    )
+    renew_outcome = await sync.settle_time(
+        "iv-renew-auth", lambda: True, on_rollback=rolled_back.append
+    )
+    assert renew_outcome.authentication_expired is True
+    assert renew_outcome.key_expired is False
+    assert renew_outcome.notice_level == "error"
+    assert renew_outcome.time_status == "local"
+    assert "登录已失效" in renew_outcome.status
+    assert rolled_back == []
+
+    # 2. 写回持续返回 HTTP 401/403（重试续期后仍 401/403）-> authentication_expired=True，不滚回
+    fail_renewal = False
+    store.time_checkpoint(
+        "s1", TimeInterval("iv-write-auth", "reader", "1", "2", 60.0, json.dumps(asdict(anchor)))
+    )
+    write_outcome = await sync.settle_time(
+        "iv-write-auth", lambda: True, on_rollback=rolled_back.append
+    )
+    assert write_outcome.authentication_expired is True
+    assert write_outcome.key_expired is False
+    assert write_outcome.notice_level == "error"
+    assert write_outcome.time_status == "local"
+    assert "登录已失效" in write_outcome.status
+    assert rolled_back == []
+
+    # 3. 兜底验证：未预先转换的 httpx.HTTPStatusError(401/403) 抵达共用异常分类时同样标记网页会话失效
+    async def raise_http_auth_error(*_args: object, **_kwargs: object) -> None:
+        req = httpx.Request("GET", "https://weread.qq.com/web/getConfig")
+        resp = httpx.Response(status_code, request=req)
+        raise httpx.HTTPStatusError("auth failed", request=req, response=resp)
+
+    monkeypatch.setattr(provider, "get_cloud_progress", raise_http_auth_error)
+    store.time_checkpoint(
+        "s1", TimeInterval("iv-http-auth", "reader", "1", "2", 60.0, json.dumps(asdict(anchor)))
+    )
+    http_outcome = await sync.settle_time(
+        "iv-http-auth", lambda: True, manual=True, on_rollback=rolled_back.append
+    )
+    assert http_outcome.authentication_expired is True
+    assert http_outcome.key_expired is False
+    assert http_outcome.notice_level == "error"
+    assert http_outcome.time_status == "local"
+    assert "登录已失效" in http_outcome.status
+    assert rolled_back == []
     await provider.aclose()

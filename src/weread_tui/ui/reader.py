@@ -26,9 +26,8 @@ from weread_tui.reading.time_ledger import BookTimeLedger
 from weread_tui.rendering.session_render_cache import SessionRenderWorkspace
 from weread_tui.storage.progress import ProgressStore
 from weread_tui.sync.exit_queue import BookExitSyncQueue
-from weread_tui.sync.models import PendingPosition
+from weread_tui.sync.models import PendingPosition, SyncOutcome
 from weread_tui.sync.position_sync import PositionSync
-from weread_tui.sync.time_sync import settle_online
 from weread_tui.terminal.terminal import terminal_capabilities
 from weread_tui.ui.catalogue import CatalogueScreen
 from weread_tui.ui.graphics_screen import GraphicsScreen
@@ -593,11 +592,9 @@ class ReaderScreen(Screen[None]):
             return
         host.post_message(SyncNotice(self.book.account_id, self.book.book_id, text, level, False))
 
-    def _post_sync_notice(self) -> None:
-        """将当前同步结果以 SyncNotice 转发给应用统一去重通知。"""
-        if self.sync is None:
-            return
-        self._emit_sync_notice(self.sync.status, self.sync.notice_level)
+    def _post_sync_notice(self, outcome: SyncOutcome) -> None:
+        """将单次同步不可变结果 outcome 以 SyncNotice 转发给应用统一去重通知。"""
+        self._emit_sync_notice(outcome.status, outcome.notice_level)
 
     def _has_pending_position(self) -> bool:
         """判断本书在持久存储中是否存在待同步位置或未核实写入意图。"""
@@ -645,8 +642,7 @@ class ReaderScreen(Screen[None]):
             return
         if pending is None and attempt is None and not has_time:
             self.sync_notice_version += 1
-            self.sync.notice_level = "information"
-            self.sync.status = (
+            status_text = (
                 "暂无待同步进度，离线阅读时长仅本地保留"
                 if self._is_offline_reading() and self.time_ledger.offline_seconds >= 1
                 else "暂无待同步进度，有效阅读时长不足 1 秒"
@@ -655,7 +651,7 @@ class ReaderScreen(Screen[None]):
                 self,
                 "sync",
                 self.sync_notice_version,
-                self.sync.status,
+                status_text,
                 finished=True,
                 level="information",
             )
@@ -711,10 +707,9 @@ class ReaderScreen(Screen[None]):
                     else None
                 )
                 if current_interval is None:
-                    await self.sync.sync(manual=current_manual)
+                    outcome = await self.sync.sync(manual=current_manual)
                 else:
-                    outcome = await settle_online(
-                        self.sync,
+                    outcome = await self.sync.settle_time(
                         current_interval,
                         self._is_sync_active,
                         manual=current_manual,
@@ -723,23 +718,21 @@ class ReaderScreen(Screen[None]):
                         if current_allow_rollback
                         else None,
                     )
-                    if outcome == "accepted":
+                    if outcome.time_status == "accepted":
                         self.auto_time_sync_retry_at = 0.0
-                if self.sync.authentication_expired:
+                if outcome.authentication_expired:
                     self.account.web_status = "已失效"
-                if self.sync.key_expired:
+                if outcome.key_expired:
                     self.account.key_status = "已失效"
                 if self.closing or self.transitioning:
-                    self.sync.remote = None
-                    self._post_sync_notice()
+                    self._post_sync_notice(outcome)
                     return
-                remote = self.sync.remote
-                self.sync.remote = None
+                remote = outcome.remote
                 if (
                     self.manual_followup_requested
                     and remote is None
-                    and not self.sync.authentication_expired
-                    and not self.sync.key_expired
+                    and not outcome.authentication_expired
+                    and not outcome.key_expired
                 ):
                     should_follow, next_interval = self._prepare_manual_followup(
                         started=started, was_manual=current_manual
@@ -754,14 +747,14 @@ class ReaderScreen(Screen[None]):
                         self,
                         "sync",
                         self.sync_notice_version,
-                        self.sync.status,
+                        outcome.status,
                         finished=True,
-                        level=self.sync.notice_level,
+                        level=outcome.notice_level,
                     )
-                    if self.sync.notice_level == "information":
-                        self._post_sync_notice()
+                    if outcome.notice_level == "information":
+                        self._post_sync_notice(outcome)
                 else:
-                    self._post_sync_notice()
+                    self._post_sync_notice(outcome)
                 self.manual_notice_requested = False
                 self.manual_followup_requested = False
                 if (
@@ -905,22 +898,21 @@ class ReaderScreen(Screen[None]):
             """在同书在途任务结束后执行本次离书进度与时长合并回传。"""
             if self.sync_aborted or not saved or sync is None or progress is None:
                 return
-            if sync.authentication_expired or sync.key_expired:
+            if self.account.web_status == "已失效" or self.account.key_status == "已失效":
                 return
             try:
                 active_interval = self._pending_current_interval(interval_id)
                 if active_interval is not None:
-                    await settle_online(sync, active_interval, self._is_sync_active)
+                    outcome = await sync.settle_time(active_interval, self._is_sync_active)
                 else:
                     if not self._has_pending_position():
                         return
-                    await sync.sync()
-                sync.remote = None
-                if sync.authentication_expired:
+                    outcome = await sync.sync()
+                if outcome.authentication_expired:
                     self.account.web_status = "已失效"
-                if sync.key_expired:
+                if outcome.key_expired:
                     self.account.key_status = "已失效"
-                self._post_sync_notice()
+                self._post_sync_notice(outcome)
             except sqlite3.Error as error:
                 failure("reading_time.storage", error)
                 self._emit_sync_notice("本地阅读记录保存或读取失败；离书同步未完成", "error")

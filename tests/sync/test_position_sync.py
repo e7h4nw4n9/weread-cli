@@ -103,8 +103,8 @@ async def test_position_write_uses_real_context_and_persists_verified_receipt(
     sync.record(
         document, prepare_document(document.source, "txt").anchor_from_source(2), updated_at=stamp
     )
-    await sync.sync()
-    assert sync.status == "同步成功"
+    outcome = await sync.sync()
+    assert outcome.status == "同步成功"
     assert len(writes) == 1 and store.pending_position("reader", "1") is None
     assert store.load("reader", "1").updated_at == stamp  # type: ignore[union-attr]
     assert ProgressStore(store.path).sync_receipt("reader", "1") is not None
@@ -168,12 +168,12 @@ async def test_unknown_write_is_reconciled_after_restart_without_replay(tmp_path
     sync.record(
         document, prepare_document(document.source, "txt").anchor_from_source(2), updated_at=stamp
     )
-    await sync.sync()
-    assert "待确认" in sync.status and writes == 1
+    outcome = await sync.sync()
+    assert "待确认" in outcome.status and writes == 1
     readable = True
     restarted = PositionSync(provider, ProgressStore(store.path), document.book)
-    await restarted.sync()
-    assert restarted.status == "同步成功" and writes == 1
+    restarted_outcome = await restarted.sync()
+    assert restarted_outcome.status == "同步成功" and writes == 1
     assert store.pending_position("reader", "1") is None
     assert store.load("reader", "1").updated_at == stamp  # type: ignore[union-attr]
 
@@ -208,11 +208,11 @@ async def test_unmatched_unknown_is_not_replayed_and_newer_cloud_wins(tmp_path: 
     event = store.pending_position("reader", "1")
     assert event is not None
     store.start_attempt(event)
-    await sync.sync()
-    assert "待确认" in sync.status and store.pending_position("reader", "1") == event
+    first_outcome = await sync.sync()
+    assert "待确认" in first_outcome.status and store.pending_position("reader", "1") == event
     cloud["updateTime"] = stamp + 10
-    await sync.sync()
-    assert sync.remote is not None and store.pending_position("reader", "1") is None
+    second_outcome = await sync.sync()
+    assert second_outcome.remote is not None and store.pending_position("reader", "1") is None
     saved = store.load("reader", "1")
     assert saved is not None and saved.anchor.text_offset == 0 and saved.updated_at == stamp + 10
 
@@ -275,11 +275,11 @@ async def test_newer_cross_chapter_cloud_position_is_adopted_without_writing(
         local, prepare_document(local.source, "txt").anchor_from_source(1), updated_at=stamp
     )
     sync.attach(remote)
-    await sync.sync()
+    outcome = await sync.sync()
     saved = store.load("reader", "1")
     assert saved is not None and saved.chapter_uid == "3" and saved.anchor.text_offset == 2
     assert saved.updated_at == stamp + 10
-    assert sync.remote is not None and store.pending_position("reader", "1") is None
+    assert outcome.remote is not None and store.pending_position("reader", "1") is None
 
 
 async def test_unknown_new_position_does_not_restore_own_old_upload(tmp_path: Path) -> None:
@@ -330,10 +330,10 @@ async def test_unknown_new_position_does_not_restore_own_old_upload(tmp_path: Pa
     latest = store.pending_position("reader", "1")
     assert latest is not None
     store.start_attempt(latest)
-    await sync.sync()
+    outcome = await sync.sync()
     assert store.pending_position("reader", "1") == latest
     assert store.load("reader", "1") == latest.position
-    assert sync.remote is None and "待确认" in sync.status
+    assert outcome.remote is None and "待确认" in outcome.status
 
 
 async def test_position_sync_logs_outcomes_and_failures_by_level(
@@ -472,7 +472,6 @@ async def test_position_sync_accepts_rotated_image_url_and_legacy_pending_anchor
     from weread_tui.core.positions import ContentAnchor
     from weread_tui.storage.reading_time import TimeInterval
     from weread_tui.sync.position_sync import PositionSync
-    from weread_tui.sync.time_sync import settle_online
     from weread_tui.weread.chapter_protocol import encode_id
     from weread_tui.weread.constants import GATEWAY
     from weread_tui.weread.provider import WereadProvider
@@ -571,8 +570,7 @@ async def test_position_sync_accepts_rotated_image_url_and_legacy_pending_anchor
     rotated_offset = utf16_length(rotated_source[: rotated_prepared.source_offset(anchor)])
     assert cached_offset != rotated_offset
     sync_rotated.record(cached_doc, anchor, updated_at=stamp)
-    await sync_rotated.sync()
-    assert sync_rotated.status == "同步成功"
+    assert (await sync_rotated.sync()).status == "同步成功"
     assert len(writes) == 1
     assert writes[0]["co"] == rotated_offset
     assert store_rotated.pending_position("reader", "1") is None
@@ -586,8 +584,7 @@ async def test_position_sync_accepts_rotated_image_url_and_legacy_pending_anchor
     cloud.update(chapterOffset=0, updateTime=stamp - 60)
     sync_legacy = PositionSync(provider_rotated, store_legacy, book)
     sync_legacy.attach(rotated_doc)
-    await sync_legacy.sync()
-    assert sync_legacy.status == "同步成功"
+    assert (await sync_legacy.sync()).status == "同步成功"
     assert len(writes) == 2
 
     # 场景 3：库中最新记录仍为旧版哈希，但活跃时长区间携带已规范化锚点时，仍可正常完成时长结算。
@@ -603,8 +600,7 @@ async def test_position_sync_accepts_rotated_image_url_and_legacy_pending_anchor
         "sess-1",
         TimeInterval("iv-1", "reader", "1", "2", 60.0, canonical_anchor_json, "current"),
     )
-    await settle_online(sync_legacy, "iv-1", lambda: True)
-    assert sync_legacy.status == "同步成功"
+    assert (await sync_legacy.settle_time("iv-1", lambda: True)).status == "同步成功"
     assert len(writes) == 3
     assert writes[-1]["rt"] == 60
     assert writes[-1]["co"] == rotated_offset
@@ -680,11 +676,9 @@ async def test_position_sync_reuses_provider_shared_web_client(
     sync = PositionSync(provider, store, document.book)
 
     sync.record(document, prepared.anchor_from_source(1), updated_at=stamp)
-    await sync.sync()
-    assert sync.status == "同步成功"
+    assert (await sync.sync()).status == "同步成功"
     sync.record(document, prepared.anchor_from_source(3), updated_at=stamp + 5)
-    await sync.sync()
-    assert sync.status == "同步成功"
+    assert (await sync.sync()).status == "同步成功"
     assert len(created) == 1
     assert not created[0].is_closed
     await provider.aclose()
@@ -773,8 +767,7 @@ async def test_on_demand_renewal_freshness_window_and_auth_retry_once(
 
     # 1. 首次写回：必须执行续期且前后双次核对账号
     sync.record(document, prepared.anchor_from_source(1), updated_at=stamp)
-    await sync.sync()
-    assert sync.status == "同步成功"
+    assert (await sync.sync()).status == "同步成功"
     assert paths.count("/web/login/renewal") == 1
     assert paths.count("/api/skills/apikeyGet") == 2
 
@@ -782,8 +775,7 @@ async def test_on_demand_renewal_freshness_window_and_auth_retry_once(
     clock += 300.0
     paths.clear()
     sync.record(document, prepared.anchor_from_source(2), updated_at=stamp + 5)
-    await sync.sync()
-    assert sync.status == "同步成功"
+    assert (await sync.sync()).status == "同步成功"
     assert "/web/login/renewal" not in paths
     assert "/api/skills/apikeyGet" not in paths
 
@@ -791,8 +783,7 @@ async def test_on_demand_renewal_freshness_window_and_auth_retry_once(
     paths.clear()
     fail_read_once["mode"] = "-2012"
     sync.record(document, prepared.anchor_from_source(3), updated_at=stamp + 10)
-    await sync.sync()
-    assert sync.status == "同步成功"
+    assert (await sync.sync()).status == "同步成功"
     assert paths.count("/web/login/renewal") == 1
     assert paths.count("/api/skills/apikeyGet") == 2
     assert paths.count("/web/book/read") == 2
@@ -801,8 +792,7 @@ async def test_on_demand_renewal_freshness_window_and_auth_retry_once(
     paths.clear()
     fail_read_once["mode"] = "401"
     sync.record(document, prepared.anchor_from_source(4), updated_at=stamp + 15)
-    await sync.sync()
-    assert sync.status == "同步成功"
+    assert (await sync.sync()).status == "同步成功"
     assert paths.count("/web/login/renewal") == 1
     assert paths.count("/api/skills/apikeyGet") == 2
     assert paths.count("/web/book/read") == 2
@@ -811,8 +801,7 @@ async def test_on_demand_renewal_freshness_window_and_auth_retry_once(
     clock += 601.0
     paths.clear()
     sync.record(document, prepared.anchor_from_source(1), updated_at=stamp + 20)
-    await sync.sync()
-    assert sync.status == "同步成功"
+    assert (await sync.sync()).status == "同步成功"
     assert paths.count("/web/login/renewal") == 1
     assert paths.count("/api/skills/apikeyGet") == 2
 
@@ -820,8 +809,7 @@ async def test_on_demand_renewal_freshness_window_and_auth_retry_once(
     paths.clear()
     fail_read_once["mode"] = "always-2012"
     sync.record(document, prepared.anchor_from_source(2), updated_at=stamp + 25)
-    await sync.sync()
-    assert sync.authentication_expired is True
+    assert (await sync.sync()).authentication_expired is True
     assert paths.count("/web/login/renewal") == 1
     assert paths.count("/web/book/read") == 2
     assert store.pending_position("reader", "1", attempt=True) is None
@@ -832,8 +820,7 @@ async def test_on_demand_renewal_freshness_window_and_auth_retry_once(
     account_mismatch_after_renewal = True
     renewal_seen_in_round = False
     sync.record(document, prepared.anchor_from_source(3), updated_at=stamp + 30)
-    await sync.sync()
-    assert sync.authentication_expired is True
+    assert (await sync.sync()).authentication_expired is True
     assert paths.count("/web/login/renewal") == 1
     assert paths.count("/web/book/read") == 1
     assert store.pending_position("reader", "1", attempt=True) is None
@@ -932,8 +919,7 @@ async def test_write_context_cache_concurrent_fetch_and_3_to_4_request_budget(
 
     # 1. 首次写回：取消写前第二次冗余进度读取，gateway 仅写前 1 次 + 写后 1 次
     sync.record(doc2, prep2.anchor_from_source(1), updated_at=wall_clock - 10)
-    await sync.sync()
-    assert sync.status == "同步成功"
+    assert (await sync.sync()).status == "同步成功"
     assert round_paths.count("/api/agent/gateway") == 2
     assert len(writes) == 1
     first_pc = writes[0]["pc"]
@@ -944,8 +930,7 @@ async def test_write_context_cache_concurrent_fetch_and_3_to_4_request_budget(
     round_paths.clear()
     writes.clear()
     sync.record(doc2, prep2.anchor_from_source(3), updated_at=wall_clock - 1)
-    await sync.sync()
-    assert sync.status == "同步成功"
+    assert (await sync.sync()).status == "同步成功"
     assert round_paths == ["/api/agent/gateway", "/web/book/read", "/api/agent/gateway"]
     assert len(writes) == 1
     assert writes[0]["ps"] == first_ps
@@ -959,9 +944,9 @@ async def test_write_context_cache_concurrent_fetch_and_3_to_4_request_budget(
     gateway_arrived.clear()
     reader_arrived.clear()
     sync.record(doc3, prep3.anchor_from_source(2), updated_at=wall_clock - 1)
-    await sync.sync()
+    outcome_ch3 = await sync.sync()
     enforce_concurrency = False
-    assert sync.status == "同步成功"
+    assert outcome_ch3.status == "同步成功"
     assert len(round_paths) == 4
     assert round_paths.count("/api/agent/gateway") == 2
     assert sum(1 for p in round_paths if p.startswith("/web/reader/")) == 1
@@ -975,13 +960,11 @@ async def test_write_context_cache_concurrent_fetch_and_3_to_4_request_budget(
     writes.clear()
     fail_next_write = True
     sync.record(doc3, prep3.anchor_from_source(3), updated_at=wall_clock - 1)
-    await sync.sync()
-    assert "服务拒绝" in sync.status
+    assert "服务拒绝" in (await sync.sync()).status
     round_paths.clear()
     writes.clear()
     wall_clock += 5
-    await sync.sync(manual=True)
-    assert sync.status == "同步成功"
+    assert (await sync.sync(manual=True)).status == "同步成功"
     assert sum(1 for p in round_paths if p.startswith("/web/reader/")) == 1
     assert writes[0]["ps"] != ch3_ps
     await provider.aclose()
@@ -1070,8 +1053,8 @@ async def test_concurrent_first_writes_share_one_renewal_and_stale_retry_is_abor
     sync2.record(doc2, prep2.anchor_from_source(1), updated_at=stamp)
 
     # 1. 两书并发首次写回：在 session.lock 内重检后仅触发一次续期
-    await asyncio.gather(sync1.sync(), sync2.sync())
-    assert sync1.status == "同步成功" and sync2.status == "同步成功"
+    outcome1, outcome2 = await asyncio.gather(sync1.sync(), sync2.sync())
+    assert outcome1.status == "同步成功" and outcome2.status == "同步成功"
     assert renewals == 1
 
     # 2. 写回遇 -2012 触发重试续期期间产生新阅读：中止重发旧事件，保留新 pending 且清理旧 attempt

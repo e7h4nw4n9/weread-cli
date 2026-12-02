@@ -140,7 +140,7 @@ async def test_cloud_adoption_survives_another_sync_until_catalogue_cancel(
         assert adopted is not None and adopted.chapter_uid == "3"
         assert reader.pending_cloud_resume is not None
         await reader.synchronize()
-        assert reader.sync.remote is None and reader.pending_cloud_resume is not None
+        assert not hasattr(reader.sync, "remote") and reader.pending_cloud_resume is not None
         await pilot.press("escape")
         restored = await wait_for_page(app, pilot)
         assert restored is not original and restored.document.chapter.uid == "3"

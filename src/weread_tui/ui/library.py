@@ -515,16 +515,18 @@ class LibraryScreen(Screen[None]):
                     continue
                 book = books.get(book_id, Book(self.provider.account_id, book_id, "待同步书籍"))
                 sync = PositionSync(self.provider, self.progress, book)
-                await sync.sync()
-                if sync.authentication_expired:
+                outcome = await sync.sync()
+                if outcome.authentication_expired:
                     self.account.web_status = "已失效"
-                if sync.key_expired:
+                if outcome.key_expired:
                     self.account.key_status = "已失效"
-                if sync.authentication_expired or sync.key_expired:
+                if outcome.authentication_expired or outcome.key_expired:
                     self.post_message(self.KeyRequired())
                     return
                 self.app.post_message(
-                    SyncNotice(book.account_id, book.book_id, sync.status, sync.notice_level, False)
+                    SyncNotice(
+                        book.account_id, book.book_id, outcome.status, outcome.notice_level, False
+                    )
                 )
                 self.show_status()
         except sqlite3.Error as error:
