@@ -63,13 +63,18 @@ async def position_context(
     chapter_index = state["currentChapter"].get("chapterIdx")
     if type(version) is not int or type(chapter_index) is not int:
         raise ValueError("阅读页缺少书籍版本或章节序号，未写入位置。")
+    psvts: str = state["psvts"]
+    client_sec = int(time.time())
+    # 避让同秒 pc == ps 碰撞，并保持页面初始化时间戳不再随后续定时上报改写。
+    if encode_id(str(client_sec)) == psvts:
+        client_sec += 1
     return WriteContext(
         book,
         chapter,
         chapter_index,
         version,
-        state["psvts"],
-        encode_id(str(int(time.time()))),
+        psvts,
+        encode_id(str(client_sec)),
         token if isinstance(token, str) else "",
         user_agent=client.headers["User-Agent"],
     )

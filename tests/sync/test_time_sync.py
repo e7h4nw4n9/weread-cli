@@ -1223,9 +1223,9 @@ async def test_time_sync_concurrent_record_does_not_overwrite_rollback_unverifie
     assert "时长报告已接收" in unv_outcome.status
     assert "未核实" in unv_outcome.status
 
-    # 3. 较新云端位置胜出后随后翻页 -> 返回值仍不可变地携带采用的云端进度与提示
+    # 3. 较新云端位置（"丙"，UTF-16 偏移 4，与本地 anchor2 的 "乙" 偏移 3 不同）胜出后随后翻页 -> 返回值仍不可变地携带采用的云端进度与提示
     mode = "adopt"
-    cloud.update(chapterOffset=3, updateTime=stamp + 60)
+    cloud.update(chapterOffset=4, updateTime=stamp + 60)
     # 清理上一轮未核实的写后意图以进入正常比较分支
     attempt = store.pending_position("reader", "1", attempt=True)
     if attempt is not None:
@@ -1237,7 +1237,7 @@ async def test_time_sync_concurrent_record_does_not_overwrite_rollback_unverifie
     adopt_outcome = await sync.settle_time("iv-adopt", lambda: True)
     sync.record(document, anchor3, updated_at=stamp + 70)
     assert adopt_outcome.remote is not None
-    assert adopt_outcome.remote.chapter_offset == 3
+    assert adopt_outcome.remote.chapter_offset == 4
     assert adopt_outcome.status == "已采用较新云端位置"
     assert adopt_outcome.notice_level == "information"
     assert adopt_outcome.time_status == "local"

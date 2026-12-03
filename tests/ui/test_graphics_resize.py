@@ -398,3 +398,29 @@ async def test_loading_state_and_resize_survive_depth_first_child_unmount(
     screen.check_terminal_size()
     assert screen.render_version == version_before
     await pilot.pause()
+
+
+async def test_unchanged_resize_event_is_ignored_while_real_resize_preserves_letter_spacing(
+    reading_view: tuple[App[None], Pilot[None], GraphicsScreen],
+) -> None:
+    """收到与当前视口网格及像素能力完全相同的 Resize 不应重复重排；真实尺寸变化仍正常重排并保留字间距倍率。"""
+    app, pilot, screen = reading_view
+    await pilot.press("shift+right")
+    await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+    expected_spacing = screen.letter_spacing_scale
+    assert expected_spacing > 1.0
+    version_before = screen.render_version
+
+    same_size = screen.size
+    same_pixels = (
+        same_size.width * screen.capabilities.cell_width,
+        same_size.height * screen.capabilities.cell_height,
+    )
+    screen.on_resize(events.Resize.from_dimensions(same_size, same_pixels))
+    await pilot.pause(0.15)
+    assert screen.render_version == version_before
+
+    await pilot.resize_terminal(100, 40)
+    await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+    assert screen.render_version > version_before
+    assert screen.letter_spacing_scale == expected_spacing

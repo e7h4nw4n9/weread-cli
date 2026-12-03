@@ -102,7 +102,7 @@ class WereadProvider:
         self._chapters_cache: dict[str, list[Chapter]] = {}
         self._psvts_cache: dict[tuple[str, str], tuple[str, float]] = {}
         self._tar_cache: dict[str, dict[str, str]] = {}
-        self._write_contexts: dict[tuple[str, str], WriteContext] = {}
+        self._write_contexts: dict[tuple[str, str], tuple[WriteContext, float]] = {}
         self._write_context_epoch = 0
         self._write_renewal_epoch = 0
         self._last_write_renewal_at: float | None = None
@@ -178,14 +178,25 @@ class WereadProvider:
         self, book_id: str, chapter_uid: str, *, require_timing_token: bool = False
     ) -> WriteContext | None:
         """读取同会话已缓存的 book_id/chapter_uid 写回上下文；require_timing_token 为真且缺少 token 时返回 None。"""
-        context = self._write_contexts.get((book_id, chapter_uid))
-        if context is None or (require_timing_token and not context.token):
+        entry = self._write_contexts.get((book_id, chapter_uid))
+        if entry is None:
+            return None
+        context, _ = entry
+        if require_timing_token and not context.token:
             return None
         return context
 
+    def write_context_age(self, book_id: str, chapter_uid: str) -> float | None:
+        """返回 book_id/chapter_uid 已缓存写回上下文的存活秒数（取整 1 位小数），未命中返回 None。"""
+        entry = self._write_contexts.get((book_id, chapter_uid))
+        if entry is None:
+            return None
+        _, stored_at = entry
+        return round(max(0.0, monotonic() - stored_at), 1)
+
     def store_write_context(self, context: WriteContext) -> None:
-        """将 context 缓存在当前会话内存中，供同章后续写回复用。"""
-        self._write_contexts[(context.book_id, context.chapter_uid)] = context
+        """将 context 及其写入单调时间缓存在当前会话内存中，供同章后续写回复用。"""
+        self._write_contexts[(context.book_id, context.chapter_uid)] = (context, monotonic())
 
     def invalidate_write_context(
         self, book_id: str | None = None, chapter_uid: str | None = None

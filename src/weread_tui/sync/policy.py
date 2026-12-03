@@ -47,3 +47,22 @@ def matches_position(event: PendingPosition, cloud: CloudProgress | None) -> boo
         position.chapter_uid,
         event.offset,
     ) == (cloud.account_id, cloud.book_id, cloud.chapter_uid, cloud.chapter_offset)
+
+
+def readback_matches_write(
+    event: PendingPosition,
+    returned: CloudProgress | None,
+    *,
+    previous_cloud: CloudProgress | None = None,
+) -> bool:
+    """核对写后读回 returned 是否已反映本次 event 写入；同页写回额外要求云端更新时间严格推进。"""
+    if not matches_position(event, returned):
+        return False
+    assert returned is not None
+    if (
+        previous_cloud is not None
+        and matches_position(event, previous_cloud)
+        and previous_cloud.updated_at is not None
+    ):
+        return returned.updated_at is not None and returned.updated_at > previous_cloud.updated_at
+    return True

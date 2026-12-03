@@ -536,3 +536,98 @@ async def test_manual_s_during_inflight_sync_follows_up_once_when_needed(
         else:
             assert len(server.writes) == 1
             assert reader.time_ledger.online_seconds == pytest.approx(0.7)
+
+
+async def test_same_page_lagged_readback_does_not_reload_graphics_screen_or_drop_online_time(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """单端停留同页遇到 /book/getprogress 读回滞后时，后续同步不得触发 sync-cloud 整章重载或降级在线时长。"""
+    from weread_tui.sync import position_sync as sync_module
+
+    class LaggingSamePageServer(MultiChapterSyncServer):
+        """在第 2 次同页写回后模拟写后 3 次读回滞后返回旧 updateTime 的传输桩。"""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.committed_cloud = dict(self.cloud)
+            self.cloud_lagging = False
+            self.write_count = 0
+
+        async def respond(self, request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path == "/api/agent/gateway":
+                payload = json.loads(request.content)
+                if payload.get("api_name") == "/book/getprogress":
+                    self.requests.append((request.method, "/book/getprogress"))
+                    if not self.cloud_lagging:
+                        self.cloud.update(self.committed_cloud)
+                    return httpx.Response(200, json={"bookId": "1", "book": dict(self.cloud)})
+            if path == "/web/book/read":
+                body = json.loads(request.content)
+                self.requests.append((request.method, path))
+                self.writes.append(body)
+                self.write_count += 1
+                uid = self.encoded_uids.get(str(body["c"]), str(body["c"]))
+                self.committed_cloud.update(
+                    chapterUid=int(uid),
+                    chapterOffset=int(body["co"]),
+                    updateTime=int(body["ct"]),
+                    progress=int(body["pr"]),
+                )
+                if not self.cloud_lagging:
+                    self.cloud.update(self.committed_cloud)
+                return httpx.Response(200, json={"succ": 1, "synckey": int(body["ct"])})
+            return await super().respond(request)
+
+    async def fast_sleep(_delay: float) -> None:
+        """跳过退避复核真实等待。"""
+
+    wall = [1_796_268_000.0]
+    monkeypatch.setattr(sync_module, "time", lambda: wall[0])
+    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+
+    server = LaggingSamePageServer()
+    server.cloud["updateTime"] = int(wall[0] - 120)
+    server.committed_cloud["updateTime"] = int(wall[0] - 120)
+
+    async with open_reader_app(tmp_path, monkeypatch, server, prefetch_delay=60.0) as (
+        app,
+        pilot,
+        store,
+        reader,
+        page,
+    ):
+        now = _attach_clock(reader, page, 1000.0)
+        assert page.reading_anchor is not None
+        assert reader.sync is not None
+        reader.sync.record(page.document, page.reading_anchor, updated_at=wall[0])
+
+        # 第 1 轮满 60s 同步成功
+        wall[0] += 30.0
+        now[0] += 60.0
+        reader.flush_reading_time()
+        await reader.settle_current_time()
+        assert app.screen is page
+
+        # 第 2 轮同页滞后读回（本轮写后读回持续滞后返回旧 updateTime）
+        server.cloud_lagging = True
+        wall[0] += 60.0
+        now[0] += 60.0
+        reader.flush_reading_time()
+        await reader.settle_current_time()
+        assert app.screen is page
+
+        # 第 3 轮同页前读回追平：不得销毁 GraphicsScreen、不得重拉章节、不得将 60s 时长降级为 local
+        server.cloud_lagging = False
+        server.requests.clear()
+        wall[0] += 60.0
+        now[0] += 60.0
+        reader.flush_reading_time()
+        await reader.settle_current_time()
+        await pilot.pause(0.05)
+
+        assert app.screen is page
+        assert not any(p.startswith("chapter:2:") for _, p in server.requests)
+        assert all(iv.status != "local" for iv in store.time_intervals("reader", "1"))
+        assert len(server.writes) == 3

@@ -14,6 +14,7 @@ from textual.app import ComposeResult
 from textual.await_complete import AwaitComplete
 from textual.binding import BindingType
 from textual.containers import Container
+from textual.geometry import Size
 from textual.screen import Screen
 from textual.widgets import Static
 from textual.worker import WorkType
@@ -198,6 +199,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         self.rendering = True
         self.closing = False
         self.ready = False
+        self._rendered_viewport: tuple[Size, int, int] | None = None
         self.hint_active = False
         self.hint_targets: dict[str, Annotation] = {}
         self.hint_buffer = ""
@@ -232,6 +234,11 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         if not self._can_render():
             return
         self.ready = True
+        self._rendered_viewport = (
+            self.size,
+            self.capabilities.cell_width,
+            self.capabilities.cell_height,
+        )
         self.start_render()
 
     def _cancel_background_prerender(self) -> None:
@@ -296,12 +303,16 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         )
 
     def on_resize(self, event: events.Resize) -> None:
-        """收到 event 后清理旧图，等待新布局完成再排版。"""
+        """收到 event 后先核对网格尺寸与单元格像素是否实质变化，仅变化时清理旧图并重排。"""
         if not self.ready or not self._can_render():
             return
         capabilities = refresh_terminal_capabilities(event.size, event.pixel_size)
-        if capabilities is not None:
-            self.capabilities = capabilities
+        next_capabilities = capabilities if capabilities is not None else self.capabilities
+        viewport = (event.size, next_capabilities.cell_width, next_capabilities.cell_height)
+        if viewport == self._rendered_viewport:
+            return
+        self.capabilities = next_capabilities
+        self._rendered_viewport = viewport
         self.pages.release_images()
         self.start_render()
 
@@ -312,6 +323,12 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         capabilities = refresh_terminal_capabilities()
         if capabilities is not None and capabilities != self.capabilities:
             self.capabilities = capabilities
+            if self.ready:
+                self._rendered_viewport = (
+                    self.size,
+                    self.capabilities.cell_width,
+                    self.capabilities.cell_height,
+                )
             self.pages.release_images()
             self.start_render()
 

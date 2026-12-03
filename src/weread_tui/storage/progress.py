@@ -194,8 +194,9 @@ class ProgressStore:
         updated_at: float,
         *,
         allow_no_pending: bool = False,
+        receipt: str | None = None,
     ) -> bool:
-        """仅当 event 仍是当前事件时原子采用云端 document/anchor/updated_at，不覆盖新阅读。"""
+        """仅当 event 仍是当前事件时原子采用云端 document/anchor/updated_at，不覆盖新阅读；receipt 非空时一并落盘。"""
         account, book = event.position.account_id, event.position.book_id
         with self._connect() as database:
             pending = get_record(database, account, book, "pending")
@@ -220,6 +221,8 @@ class ProgressStore:
                     return False
             position = ReadingProgress(account, book, document.chapter.uid, anchor, updated_at)
             self._save_position(database, position)
+            if receipt is not None:
+                put_record(database, account, book, "receipt", receipt)
             database.execute(
                 "DELETE FROM position_sync WHERE account_id=? AND book_id=? AND kind IN ('pending', 'attempt', 'blocked')",
                 (account, book),
