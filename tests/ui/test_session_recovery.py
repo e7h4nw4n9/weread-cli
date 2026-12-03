@@ -93,6 +93,9 @@ async def test_session_recovery_preserves_position_and_has_no_login_loop(
         screen = await open_page(app, pilot)
         await pilot.press("l")
         await app.workers.wait_for_complete()
+        await pilot.press("shift+right")
+        await app.workers.wait_for_complete()
+        assert screen.letter_spacing_scale == 1.2
         saved = store.load("reader", "1")
         assert saved is not None
         server.expired = True
@@ -129,6 +132,7 @@ async def test_session_recovery_preserves_position_and_has_no_login_loop(
                 ):
                     await pilot.pause(0.02)
                 assert app.screen.reading_anchor == saved.anchor
+                assert app.screen.letter_spacing_scale == 1.2
                 assert app.account.credentials.api_key == "key"
         assert store.load("reader", "1") == saved
         assert server.scans == (2 if mode == "cancel" else 1)

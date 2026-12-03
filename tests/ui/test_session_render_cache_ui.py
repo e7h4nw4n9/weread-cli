@@ -20,6 +20,7 @@ from weread_tui.account.account import AccountService
 from weread_tui.account.credentials import Credentials, CredentialStore
 from weread_tui.core.models import Book, Chapter, ChapterDocument
 from weread_tui.reading.source_positions import prepare_document
+from weread_tui.rendering.graphics_render import RenderWorkerProcess
 from weread_tui.storage.progress import ProgressStore
 from weread_tui.terminal import terminal
 from weread_tui.ui.app import WereadApp
@@ -459,26 +460,25 @@ async def test_foreground_actions_immediately_preempt_and_cancel_background_next
 
     prerender_started = asyncio.Event()
     prerender_cancelled = asyncio.Event()
+    original_request = RenderWorkerProcess.request
+    block_prerender = True
+
+    async def gated_request(self: RenderWorkerProcess, job: dict[str, Any]) -> dict[str, Any]:
+        """仅挂起后台预渲染任务（write_pdf=True），其余前台渲染走真实子进程。"""
+        if block_prerender and job.get("action") == "paginate" and job.get("write_pdf") is True:
+            prerender_started.set()
+            try:
+                await asyncio.Future[None]()
+            except asyncio.CancelledError:
+                prerender_cancelled.set()
+                raise
+        return await original_request(self, job)
+
+    monkeypatch.setattr(RenderWorkerProcess, "request", gated_request)
 
     async with open_reading_session(tmp_path, monkeypatch, scenario, delay=0.05) as (app, pilot):
         ch2 = await wait_for_settled_page(app, pilot, chapter_uid="2")
         assert ch2.session.page_count >= 3
-        reader = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
-        original_request = reader.render_workspace.worker.request
-        block_prerender = True
-
-        async def gated_request(job: dict[str, Any]) -> dict[str, Any]:
-            """仅挂起后台预渲染任务（write_pdf=True），其余前台渲染走真实子进程。"""
-            if block_prerender and job.get("action") == "paginate" and job.get("write_pdf") is True:
-                prerender_started.set()
-                try:
-                    await asyncio.Future[None]()
-                except asyncio.CancelledError:
-                    prerender_cancelled.set()
-                    raise
-            return await original_request(job)
-
-        monkeypatch.setattr(reader.render_workspace.worker, "request", gated_request)
 
         # 触发后台预取并等待后台预渲染进入执行。
         await asyncio.wait_for(prerender_started.wait(), 5)
@@ -494,7 +494,7 @@ async def test_foreground_actions_immediately_preempt_and_cancel_background_next
             await pilot.press("+")
             await asyncio.wait_for(prerender_cancelled.wait(), 3)
             async with asyncio.timeout(15):
-                while ch2.rendered_settings != (1.1, 1.6):
+                while ch2.rendered_settings != (1.1, 1.6, 1.0):
                     await pilot.pause(0.02)
         elif action == "switch_chapter":
             await pilot.press("]")
@@ -679,12 +679,14 @@ async def test_custom_font_scale_persists_across_chapter_switch_and_hits_prerend
         ch2 = await wait_for_settled_page(app, pilot, chapter_uid="2")
         assert ch2.font_scale == pytest.approx(1.0)
 
-        # 放大字号并等待当前章重排停稳及下一章后台预渲染完成。
+        # 放大字号与字间距并等待当前章重排停稳及下一章后台预渲染完成。
         await pilot.press("+")
+        await pilot.press("shift+right")
         async with asyncio.timeout(15):
             while not (
                 isinstance(app.screen, GraphicsScreen)
                 and app.screen.font_scale > 1.0
+                and app.screen.letter_spacing_scale > 1.0
                 and not app.screen.rendering
                 and app.screen.session.has_pdf
             ):
@@ -692,25 +694,29 @@ async def test_custom_font_scale_persists_across_chapter_switch_and_hits_prerend
         enlarged_scale = ch2.font_scale
         enlarged_font_size = ch2.font_size
         enlarged_line_height = ch2.line_height
+        enlarged_letter_spacing = ch2.letter_spacing_scale
 
-        # 等待以放大后字号执行的下一章后台预渲染落入工作区。
+        # 等待以放大后字号与字间距执行的下一章后台预渲染落入工作区。
         async with asyncio.timeout(15):
             while not any(
                 job["action"] == "paginate"
                 and job.get("write_pdf") is True
                 and float(job.get("font_size", 0.0)) == pytest.approx(enlarged_font_size)
+                and float(job.get("letter_spacing_scale", 0.0))
+                == pytest.approx(enlarged_letter_spacing)
                 for job in sent_jobs
             ):
                 await pilot.pause(0.05)
         await asyncio.wait_for(app.workers.wait_for_complete(), 15)
 
-        # 冻结第 4 章预取延迟，切入第 3 章验证字号继承且零 paginate 命中预渲染缓存。
+        # 冻结第 4 章预取延迟，切入第 3 章验证字号与字间距继承且零 paginate 命中预渲染缓存。
         monkeypatch.setattr(ReaderScreen, "PREFETCH_DELAY_SECONDS", 5.0)
         paginate_before = sum(1 for job in sent_jobs if job["action"] == "paginate")
         await pilot.press("]")
         ch3 = await wait_for_settled_page(app, pilot, chapter_uid="3", exclude=ch2)
         assert ch3.font_scale == pytest.approx(enlarged_scale)
         assert ch3.line_height == pytest.approx(enlarged_line_height)
+        assert ch3.letter_spacing_scale == pytest.approx(enlarged_letter_spacing)
         assert ch3.session.cache_hit is True
         assert sum(1 for job in sent_jobs if job["action"] == "paginate") == paginate_before
 

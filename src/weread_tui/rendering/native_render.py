@@ -14,6 +14,13 @@ from weread_tui.core.diagnostics import debug
 from weread_tui.reading.document import is_footnote_marker
 from weread_tui.rendering.book_style import normalize_inline_style, normalize_stylesheet
 from weread_tui.rendering.layout_positions import page_annotations, page_spans
+from weread_tui.rendering.letter_spacing import (
+    CJK_SPACING_CLASS,
+    DEFAULT_LETTER_SPACING_SCALE,
+    PUNCT_SPACING_CLASS,
+    apply_letter_spacing_spans,
+    effective_letter_spacing,
+)
 from weread_tui.rendering.render_worker import rasterize_pdf_pages
 
 BASE_URL = "https://weread.invalid/"
@@ -267,14 +274,21 @@ def paginate(job: dict[str, Any], *, write_full_pdf: bool = False) -> dict[str, 
     fetcher = CachedResources(job["images"])
     font_size = job.get("font_size", 20)
     line_height = job.get("line_height", 1.6)
+    letter_spacing_scale = float(job.get("letter_spacing_scale", DEFAULT_LETTER_SPACING_SCALE))
+    cjk_em, latin_em = effective_letter_spacing(letter_spacing_scale)
     foreground = job["foreground"]
     css = f"""
     @page {{ size: {width}px {height}px !important; margin: 24px 32px !important;
              background: transparent !important; }}
     html, body {{ font-family: 'Songti SC', serif !important; font-size: {font_size}px !important;
-            line-height: {line_height} !important; }}
+            line-height: {line_height} !important; letter-spacing: {latin_em:g}em !important; }}
     html, body, *, *::before, *::after {{ color: {foreground} !important; background: transparent !important; }}
     img {{ max-width: 100%; max-height: {height - 48}px; height: auto; }}
+    .{CJK_SPACING_CLASS} {{ letter-spacing: {cjk_em:g}em !important; }}
+    .{PUNCT_SPACING_CLASS} {{ letter-spacing: 0 !important; }}
+    weread-ls {{ display: inline !important; }}
+    pre, code, pre *, code *, .weread-footnote-marker, .weread-footnote-marker * {{
+            letter-spacing: 0 !important; }}
     .weread-footnote-marker {{ font-size: 0.7em !important; vertical-align: super; line-height: 1 !important; }}
     .weread-annotation-link {{ text-decoration: underline dotted !important; text-underline-offset: 2px; }}
     pre {{ white-space: pre-wrap; overflow-wrap: anywhere; }}
@@ -290,6 +304,8 @@ def paginate(job: dict[str, Any], *, write_full_pdf: bool = False) -> dict[str, 
     # 只改变排版输入，不改原文、对象身份或源偏移；脚注标记原地改为紧凑角标，普通缺图保留固定占位。
     candidates, stats = _prepare_annotations(html.etree_element)
     _normalize_document_styles(html.etree_element)
+    if cjk_em > 0 or latin_em > 0:
+        apply_letter_spacing_spans(html.etree_element)
     book_stylesheet = normalize_stylesheet(job["stylesheet"])
     document = html.render(
         stylesheets=[

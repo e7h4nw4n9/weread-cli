@@ -369,7 +369,7 @@ class WereadApp(App[None]):
         point = reader.recovery_point
         settings = reader.recovery_settings
         if graphic is not None:
-            settings = (graphic.font_scale, graphic.line_height)
+            settings = (graphic.font_scale, graphic.line_height, graphic.letter_spacing_scale)
             point = graphic.resume_position
             anchor = graphic.reading_anchor
             if graphic.has_displayed_content and graphic.pages.session is not None:
@@ -429,7 +429,11 @@ class WereadApp(App[None]):
                 owns_provider=True,
             )
             reader.recovery_point = recovery.point
-            reader.recovery_settings = (recovery.font_scale, recovery.line_height)
+            reader.recovery_settings = (
+                recovery.font_scale,
+                recovery.line_height,
+                recovery.letter_spacing_scale,
+            )
             reader.record_start = False
             recovery.reader = reader
             await self.push_screen(reader)

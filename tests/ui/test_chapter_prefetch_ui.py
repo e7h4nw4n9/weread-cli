@@ -243,7 +243,14 @@ async def test_r_key_in_graphics_screen_force_refreshes_and_preserves_anchor_and
         await pilot.press("shift+up")
         await pilot.pause(0.2)
         first = await wait_for_page(app, pilot, chapter_uid="2")
-        assert first.font_scale == 1.1 and first.line_height == 1.8
+        await pilot.press("shift+right")
+        await pilot.pause(0.2)
+        first = await wait_for_page(app, pilot, chapter_uid="2")
+        assert (
+            first.font_scale == 1.1
+            and first.line_height == 1.8
+            and first.letter_spacing_scale == 1.2
+        )
         expected_anchor = first.reading_anchor
         assert expected_anchor == saved_anchor
 
@@ -254,7 +261,11 @@ async def test_r_key_in_graphics_screen_force_refreshes_and_preserves_anchor_and
         ch2_endpoints = [endpoint for endpoint, uid in scenario.requests if uid == "2"]
         assert "e_0" in ch2_endpoints and "e_2" in ch2_endpoints
         assert refreshed.stylesheet == scenario.style["source"]
-        assert refreshed.font_scale == 1.1 and refreshed.line_height == 1.8
+        assert (
+            refreshed.font_scale == 1.1
+            and refreshed.line_height == 1.8
+            and refreshed.letter_spacing_scale == 1.2
+        )
         assert refreshed.reading_anchor == expected_anchor
 
         # 切到下一章再切回，应直接命中强刷更新后的新样式缓存

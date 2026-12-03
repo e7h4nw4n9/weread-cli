@@ -51,6 +51,48 @@ async def test_long_paragraph_anchor_matches_actual_pdf_page(
         await session.close()
 
 
+@pytest.mark.parametrize("letter_spacing_scale", [0.0, 1.0, 2.0])
+async def test_long_paragraph_anchor_matches_pdf_page_across_letter_spacing(
+    tmp_path: Path, letter_spacing_scale: float
+) -> None:
+    """阅读字间距倍率变化后，中英混排长段中的阅读锚点仍精准落在包含它的真实 PDF 页。"""
+    before = "重复句中文——English，测试与组合 e\u0301。" * 30
+    after = "同段后续正文，Python 3 与排版。" * 30
+    source = f"<p>{before}锚{after}</p>"
+    prepared = prepare_document(source)
+    anchor = prepared.anchor_from_source(source.index("锚"))
+    session = RenderSession(tmp_path)
+    try:
+        count = await session.paginate(
+            prepared,
+            stylesheet="",
+            images={},
+            width=320,
+            height=400,
+            font_size=20,
+            line_height=1.6,
+            letter_spacing_scale=letter_spacing_scale,
+        )
+        assert count >= 2
+        assert session.page_map is not None
+        mapped_page = session.page_map.locate(anchor)
+        actual_pages = []
+        with pdfium.PdfDocument(await session.export_pdf()) as document:
+            for index in range(len(document)):
+                page = document[index]
+                text = page.get_textpage()
+                try:
+                    if "锚" in text.get_text_range():
+                        actual_pages.append(index)
+                finally:
+                    text.close()
+                    page.close()
+        assert actual_pages == [mapped_page]
+        assert prepared.source_offset(anchor) == source.index("锚")
+    finally:
+        await session.close()
+
+
 async def test_preserved_txt_spaces_remain_addressable(tmp_path: Path) -> None:
     """tmp_path 隔离排版；pre-wrap 的行首空格不被误当作已折叠空白。"""
     prepared = prepare_document("  A\n  B", "txt")

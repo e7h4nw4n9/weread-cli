@@ -270,7 +270,7 @@ async def test_first_render_skips_debounce_while_reflow_preserves_debounce(
 
         # 已有显示内容后的重排保留 120ms 防抖，并将连续输入合并为一次最终排版。
         assert any(abs(delay - 0.12) < 1e-6 for delay in debounce_sleeps)
-        assert screen.rendered_settings == (1.2, 1.6)
+        assert screen.rendered_settings == (1.2, 1.6, 1.0)
         paginate_after = sum(1 for job in sent_jobs if job["action"] == "paginate")
         assert paginate_after - paginate_before == 1
         assert len(spawned) == 1

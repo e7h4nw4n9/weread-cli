@@ -19,6 +19,7 @@ from weread_tui.core.positions import (
     PositionError,
     PreparedDocument,
 )
+from weread_tui.rendering.letter_spacing import DEFAULT_LETTER_SPACING_SCALE
 
 if TYPE_CHECKING:
     from weread_tui.rendering.session_render_cache import (
@@ -323,6 +324,7 @@ def build_paginate_job(
     height: int,
     font_size: float = 20,
     line_height: float = 1.6,
+    letter_spacing_scale: float = DEFAULT_LETTER_SPACING_SCALE,
     foreground: str = "#000000",
     target_anchor: ContentAnchor | None = None,
     landing: Literal["start", "end"] = "start",
@@ -341,6 +343,7 @@ def build_paginate_job(
         "height": height,
         "font_size": font_size,
         "line_height": line_height,
+        "letter_spacing_scale": letter_spacing_scale,
         "foreground": foreground,
         "landing": landing,
         "write_pdf": write_pdf,
@@ -475,6 +478,7 @@ class RenderSession:
         height: int,
         font_size: float = 20,
         line_height: float = 1.6,
+        letter_spacing_scale: float = DEFAULT_LETTER_SPACING_SCALE,
         foreground: str = "#000000",
         target_anchor: ContentAnchor | None = None,
         landing: Literal["start", "end"] = "start",
@@ -484,7 +488,7 @@ class RenderSession:
         book_id: str = "",
         chapter_uid: str = "",
     ) -> int:
-        """按 source/stylesheet/images 与像素视口（width/height/font_size/line_height/foreground）排版；target_anchor/landing/cell_height/initial_pages 决定首帧直出目标页，write_pdf 控制是否当即落盘整章 PDF，book_id/chapter_uid 参与会话缓存索引。"""
+        """按 source/stylesheet/images 与像素视口（width/height/font_size/line_height/letter_spacing_scale/foreground）排版；target_anchor/landing/cell_height/initial_pages 决定首帧直出目标页，write_pdf 控制是否当即落盘整章 PDF，book_id/chapter_uid 参与会话缓存索引。"""
         if self.page_count:
             self._clear_artifacts()
         prepared = source if isinstance(source, PreparedDocument) else None
@@ -501,6 +505,7 @@ class RenderSession:
                 height=height,
                 font_size=font_size,
                 line_height=line_height,
+                letter_spacing_scale=letter_spacing_scale,
                 foreground=foreground,
                 book_id=book_id,
                 chapter_uid=chapter_uid,
@@ -531,6 +536,7 @@ class RenderSession:
             height=height,
             font_size=font_size,
             line_height=line_height,
+            letter_spacing_scale=letter_spacing_scale,
             foreground=foreground,
             target_anchor=target_anchor,
             landing=landing,

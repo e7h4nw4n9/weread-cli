@@ -11,6 +11,8 @@ from textual.timer import Timer
 from textual.widget import Widget
 from textual.widgets import ListView
 
+from weread_tui.rendering.letter_spacing import LETTER_SPACING_STEP
+
 DOUBLE_G_TIMEOUT_SECONDS = 0.6
 
 
@@ -274,6 +276,12 @@ GRAPHICS_BINDINGS = [
     Binding("minus", "font(-0.1)", "缩小字号", key_display="-"),
     Binding("shift+up", "spacing(0.2)", "增大行距", key_display="Shift+↑"),
     Binding("shift+down", "spacing(-0.2)", "缩小行距", key_display="Shift+↓"),
+    Binding(
+        "shift+right", f"letter_spacing({LETTER_SPACING_STEP})", "增大字间距", key_display="Shift+→"
+    ),
+    Binding(
+        "shift+left", f"letter_spacing({-LETTER_SPACING_STEP})", "减小字间距", key_display="Shift+←"
+    ),
     Binding("c", "select_annotation", "选取注释"),
     Binding("ctrl+o,backspace", "jump_back", "返回原位置", key_display="Ctrl+o/Backspace"),
 ]

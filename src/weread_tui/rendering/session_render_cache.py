@@ -21,6 +21,7 @@ from weread_tui.rendering.graphics_render import (
     register_active_render_dir,
     unregister_active_render_dir,
 )
+from weread_tui.rendering.letter_spacing import DEFAULT_LETTER_SPACING_SCALE
 
 DEFAULT_MAX_ENTRIES = 6
 PRERENDER_INITIAL_PAGES: tuple[int, ...] = (0, 1)
@@ -116,6 +117,7 @@ class RenderFingerprint:
     foreground: str
     book_id: str = ""
     chapter_uid: str = ""
+    letter_spacing_scale: float = DEFAULT_LETTER_SPACING_SCALE
 
 
 def build_render_fingerprint(
@@ -130,8 +132,9 @@ def build_render_fingerprint(
     foreground: str,
     book_id: str = "",
     chapter_uid: str = "",
+    letter_spacing_scale: float = DEFAULT_LETTER_SPACING_SCALE,
 ) -> RenderFingerprint:
-    """根据正文版本 revision、样式、插图、视口、字号、行距与前景色构造严格排版指纹。"""
+    """根据正文版本 revision、样式、插图、视口、字号、行距、阅读字间距倍率与前景色构造严格排版指纹。"""
     return RenderFingerprint(
         revision=revision,
         stylesheet_digest=sha256(stylesheet.encode("utf-8")).hexdigest(),
@@ -143,6 +146,7 @@ def build_render_fingerprint(
         foreground=foreground,
         book_id=book_id,
         chapter_uid=chapter_uid,
+        letter_spacing_scale=round(float(letter_spacing_scale), 4),
     )
 
 
@@ -357,10 +361,11 @@ class SessionRenderWorkspace:
         height: int,
         font_size: float = 20,
         line_height: float = 1.6,
+        letter_spacing_scale: float = DEFAULT_LETTER_SPACING_SCALE,
         foreground: str = "#000000",
         initial_pages: Sequence[int] = PRERENDER_INITIAL_PAGES,
     ) -> bool:
-        """低优先级将 prepared（book_id/chapter_uid/stylesheet/images）按视口（width/height/font_size/line_height/foreground）与 initial_pages 预渲染写入会话缓存，遇前台占用或失败静默让路。"""
+        """低优先级将 prepared（book_id/chapter_uid/stylesheet/images）按视口（width/height/font_size/line_height/letter_spacing_scale/foreground）与 initial_pages 预渲染写入会话缓存，遇前台占用或失败静默让路。"""
         if self._closed or self.foreground_busy or width < 160 or height < 160:
             return False
         fingerprint = build_render_fingerprint(
@@ -371,6 +376,7 @@ class SessionRenderWorkspace:
             height=height,
             font_size=font_size,
             line_height=line_height,
+            letter_spacing_scale=letter_spacing_scale,
             foreground=foreground,
             book_id=book_id,
             chapter_uid=chapter_uid,
@@ -409,6 +415,7 @@ class SessionRenderWorkspace:
                     height=height,
                     font_size=font_size,
                     line_height=line_height,
+                    letter_spacing_scale=letter_spacing_scale,
                     foreground=foreground,
                     landing="start",
                     initial_pages=initial_pages,

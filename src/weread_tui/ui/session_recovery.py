@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 from textual.message import Message
 
 from weread_tui.reading.reading_resume import ResumePoint
+from weread_tui.rendering.letter_spacing import DEFAULT_LETTER_SPACING_SCALE
 
 if TYPE_CHECKING:
     from weread_tui.ui.graphics_screen import GraphicsScreen
@@ -38,3 +39,4 @@ class ReadingRecovery:
     point: ResumePoint | None
     font_scale: float
     line_height: float
+    letter_spacing_scale: float = DEFAULT_LETTER_SPACING_SCALE

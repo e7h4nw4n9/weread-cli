@@ -154,6 +154,12 @@ def test_build_help_sections_groups_four_modules_and_pins_current_module() -> No
     for token in ("j/k", "Ctrl+f", "Ctrl+b", "Ctrl+d", "Ctrl+u", "gg", "G", "/", "?", "Esc", "q"):
         assert token in global_keys
 
+    graphics_entries = {
+        (entry.key, entry.description) for entry in sections_by_id["graphics"].entries
+    }
+    assert ("Shift+→", "增大字间距") in graphics_entries
+    assert ("Shift+←", "减小字间距") in graphics_entries
+
 
 @pytest.mark.parametrize("size", [(120, 40), (50, 22)])
 async def test_help_modal_centers_fits_parent_and_pins_current_module_badge(
@@ -290,6 +296,17 @@ async def test_help_modal_debounced_search_focus_return_and_close_shortcuts() ->
             "通用"
         ]
         assert any("命令面板" in str(w.content) for w in modal.query(".help-desc").results(Static))
+
+        # 搜索「字间距」应命中图形阅读中的 Shift+→ 与 Shift+← 条目
+        search.value = "字间距"
+        await pilot.pause(SearchBar.DEBOUNCE_SECONDS + 0.12)
+        assert [str(w.content) for w in modal.query(".help-section-title").results(Static)] == [
+            "图形阅读"
+        ]
+        assert [str(w.content) for w in modal.query(".help-desc").results(Static)] == [
+            "增大字间距",
+            "减小字间距",
+        ]
 
         # 按功能说明匹配，并通过 ↓ / Enter 切回内容区滚动
         search.value = ""

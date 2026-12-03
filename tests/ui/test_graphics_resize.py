@@ -135,7 +135,7 @@ async def test_rapid_settings_only_launch_final_render(
         app.simulate_key(key)
     await pilot.pause()
     await asyncio.wait_for(app.workers.wait_for_complete(), 15)
-    assert screen.rendered_settings == (1.2, 1.6)
+    assert screen.rendered_settings == (1.2, 1.6, 1.0)
     assert actions.count("paginate") == 1
     assert len(children) == 1
     await pilot.press("escape")
@@ -175,11 +175,11 @@ async def test_native_crash_keeps_current_page_and_next_attempt_recovers(
     await asyncio.wait_for(app.workers.wait_for_complete(), 15)
     assert screen.session is previous
     assert screen.picture.image is not None
-    assert screen.rendered_settings == (1.0, 1.6)
+    assert screen.rendered_settings == (1.0, 1.6, 1.0)
     assert not screen.rendering
     await pilot.press("plus")
     await asyncio.wait_for(app.workers.wait_for_complete(), 15)
-    assert screen.rendered_settings == (1.1, 1.6)
+    assert screen.rendered_settings == (1.1, 1.6, 1.0)
     assert screen.session is not previous
     assert not previous.directory.exists()
     await pilot.press("escape")
@@ -228,13 +228,13 @@ async def test_late_result_cannot_replace_new_settings(
         await asyncio.wait_for(latest_ready.wait(), 10)
         # 原生排版响应不代表可见页已挂载，等待实际界面完成再放行旧响应。
         async with asyncio.timeout(15):
-            while screen.rendered_settings != (1.2, 1.6):
+            while screen.rendered_settings != (1.2, 1.6, 1.0):
                 await pilot.pause()
-        assert screen.rendered_settings == (1.2, 1.6)
+        assert screen.rendered_settings == (1.2, 1.6, 1.0)
         latest = screen.session
         release_old.set()
         await asyncio.wait_for(app.workers.wait_for_complete(), 15)
-        assert screen.rendered_settings == (1.2, 1.6)
+        assert screen.rendered_settings == (1.2, 1.6, 1.0)
         assert screen.font_scale == 1.2
         assert screen.session is latest
         assert screen.pending is None
@@ -295,7 +295,7 @@ async def test_late_neighbour_page_cannot_delete_current_image(
 
         async def wait_for_reflow() -> None:
             """新排版完成重排，不等待旧邻页的延迟通知。"""
-            while screen.rendered_settings != (1.1, 1.6):
+            while screen.rendered_settings != (1.1, 1.6, 1.0):
                 await asyncio.sleep(0.01)
 
         await asyncio.wait_for(wait_for_reflow(), 10)

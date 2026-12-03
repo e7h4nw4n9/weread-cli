@@ -78,10 +78,12 @@ async def test_book_annotations_render_with_mapped_fonts_relative_sizes_and_term
         note_cell = mapping.character_for(note_anchor)
         small_cell = mapping.character_for(small_anchor)
         assert body_cell is not None and note_cell is not None and small_cell is not None
+        # 兄为段首 ::first-letter 独立字盒，賢与章为各 span 首字含半份默认中文基准字间距（0.08em）。
         assert body_cell.width == pytest.approx(20.0, abs=0.5)
-        assert note_cell.width == pytest.approx(20.0, abs=0.5)
-        assert small_cell.width == pytest.approx(16.0, abs=0.5)
+        assert note_cell.width == pytest.approx(21.6, abs=0.5)
+        assert small_cell.width == pytest.approx(17.28, abs=0.5)
         assert small_cell.width < body_cell.width
+        assert small_cell.width / note_cell.width == pytest.approx(0.8, abs=0.02)
         assert prepared.source_offset(small_cell.anchor) == source.index("章")
 
         char_fonts = _pdf_char_fonts(await session.export_pdf())

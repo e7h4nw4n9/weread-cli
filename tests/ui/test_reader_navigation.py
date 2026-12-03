@@ -167,9 +167,13 @@ async def test_catalogue_cancel_keeps_position_and_selection_jumps_to_chapter_st
             "  第一章",
             "尾声",
         ]
-        await pilot.press("]", "+", "shift+up", "g", "a", "comma", "s")
+        await pilot.press("]", "+", "shift+up", "shift+right", "g", "a", "comma", "s")
         assert screen.document.chapter.uid == "2"
-        assert screen.font_scale == 1.0 and screen.line_height == 1.6
+        assert (
+            screen.font_scale == 1.0
+            and screen.line_height == 1.6
+            and screen.letter_spacing_scale == 1.0
+        )
         await pilot.press("escape")
         assert app.screen is screen and screen.picture.image == picture
         assert store.load("reader", "1") == previous

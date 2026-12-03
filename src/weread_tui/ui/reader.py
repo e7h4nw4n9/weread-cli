@@ -24,6 +24,7 @@ from weread_tui.reading.reading_clock import ReadingClock
 from weread_tui.reading.reading_resume import ResumePlan, ResumePoint, load_resume
 from weread_tui.reading.source_positions import prepare_document
 from weread_tui.reading.time_ledger import BookTimeLedger
+from weread_tui.rendering.letter_spacing import DEFAULT_LETTER_SPACING_SCALE
 from weread_tui.rendering.session_render_cache import SessionRenderWorkspace
 from weread_tui.storage.progress import ProgressStore
 from weread_tui.storage.reading_time import TimeInterval
@@ -82,7 +83,7 @@ class ReaderScreen(Screen[None]):
         self.progress = progress
         self.resume_plan = resume_plan
         self.recovery_point: ResumePoint | None = None
-        self.recovery_settings = (1.0, 1.6)
+        self.recovery_settings = (1.0, 1.6, DEFAULT_LETTER_SPACING_SCALE)
         self.document: ChapterDocument | None = None
         self.load_notice = load_notice
         self.load_version = 0
@@ -279,7 +280,7 @@ class ReaderScreen(Screen[None]):
             or not graphic.is_idle_for_prerender()
         ):
             return
-        width, height, font_size, line_height, foreground = viewport
+        width, height, font_size, line_height, letter_spacing_scale, foreground = viewport
         await self._render_workspace.prerender_chapter(
             prepared,
             book_id=self.book.book_id,
@@ -290,6 +291,7 @@ class ReaderScreen(Screen[None]):
             height=height,
             font_size=font_size,
             line_height=line_height,
+            letter_spacing_scale=letter_spacing_scale,
             foreground=foreground,
         )
 
@@ -398,7 +400,11 @@ class ReaderScreen(Screen[None]):
                 reading_ready=partial(self.schedule_next_prefetch, version=version),
                 workspace=self.render_workspace,
             )
-            self.graphic_screen.font_scale, self.graphic_screen.line_height = self.recovery_settings
+            (
+                self.graphic_screen.font_scale,
+                self.graphic_screen.line_height,
+                self.graphic_screen.letter_spacing_scale,
+            ) = self.recovery_settings
             self.record_start = False
             self.recovery_point = None
             self.app.push_screen(
@@ -434,6 +440,7 @@ class ReaderScreen(Screen[None]):
                 self.recovery_settings = (
                     self.graphic_screen.font_scale,
                     self.graphic_screen.line_height,
+                    self.graphic_screen.letter_spacing_scale,
                 )
             self.chapter_selected(reason.chapter, target=reason)
             return
@@ -442,6 +449,7 @@ class ReaderScreen(Screen[None]):
                 self.recovery_settings = (
                     self.graphic_screen.font_scale,
                     self.graphic_screen.line_height,
+                    self.graphic_screen.letter_spacing_scale,
                 )
             self.chapter_selected(reason)
             return
@@ -449,7 +457,11 @@ class ReaderScreen(Screen[None]):
             self.cancel_prefetch()
             graphic = self.graphic_screen
             if graphic is not None:
-                self.recovery_settings = (graphic.font_scale, graphic.line_height)
+                self.recovery_settings = (
+                    graphic.font_scale,
+                    graphic.line_height,
+                    graphic.letter_spacing_scale,
+                )
                 anchor = graphic.reading_anchor
                 if graphic.has_displayed_content and graphic.pages.session is not None:
                     lines = graphic.pages.lines_at(graphic.pages.displayed_row)
@@ -836,7 +848,11 @@ class ReaderScreen(Screen[None]):
         self.resume_plan = self.pending_cloud_resume
         self.pending_cloud_resume = None
         self.recovery_point = None
-        self.recovery_settings = (graphic.font_scale, graphic.line_height)
+        self.recovery_settings = (
+            graphic.font_scale,
+            graphic.line_height,
+            graphic.letter_spacing_scale,
+        )
         graphic.dismiss("sync-cloud")
 
     async def settle_before_transition(self, *, local_only: bool = False) -> None:

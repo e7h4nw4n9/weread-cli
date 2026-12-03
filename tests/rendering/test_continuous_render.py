@@ -178,7 +178,8 @@ async def test_native_cursor_rectangles_contain_the_actual_pdf_characters(tmp_pa
 @pytest.mark.parametrize("cell_width", [8, 12, 20])
 @pytest.mark.parametrize("zoom", [1.0, 1.1])
 async def test_cjk_size_matches_terminal_grid(tmp_path: Path, cell_width: int, zoom: float) -> None:
-    """cell_width/zoom 确定字号，真实字素宽度应与终端列数对应。"""
+    """cell_width/zoom 确定字号，零字间距下真实字素宽度与终端列数对应，默认倍率下包含中文字间距。"""
+    font_size = 1.8 * cell_width * zoom
     session = RenderSession(tmp_path)
     try:
         await session.paginate(
@@ -187,10 +188,23 @@ async def test_cjk_size_matches_terminal_grid(tmp_path: Path, cell_width: int, z
             images={},
             width=600,
             height=400,
-            font_size=1.8 * cell_width * zoom,
+            font_size=font_size,
+            letter_spacing_scale=0.0,
         )
         assert session.page_map is not None
         for cell in session.page_map.characters:
-            assert cell.width == pytest.approx(1.8 * cell_width * zoom, abs=0.01)
+            assert cell.width == pytest.approx(font_size, abs=0.01)
+
+        await session.paginate(
+            prepare_document("<p>甲乙丙丁</p>"),
+            stylesheet="",
+            images={},
+            width=600,
+            height=400,
+            font_size=font_size,
+        )
+        assert session.page_map is not None
+        # 默认 1.0 倍阅读字间距下，中间汉字「丙」字素宽度应包含完整 0.16em 中文基准字间距。
+        assert session.page_map.characters[2].width == pytest.approx(font_size * 1.16, abs=0.02)
     finally:
         await session.close()

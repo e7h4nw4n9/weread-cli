@@ -112,3 +112,16 @@ def test_normalize_stylesheet_drops_non_positive_font_sizes(invalid_size: str) -
     normalized = normalize_stylesheet(f".bad {{ font-size: {invalid_size}; font-weight: bold; }}")
     assert "font-size" not in normalized
     assert "font-weight: bold" in normalized
+
+
+def test_normalize_strips_letter_spacing_in_stylesheet_and_inline_style() -> None:
+    """原书样式表与内联 style 中的 letter-spacing 均应被剥离，不阻断用户字间距设置。"""
+    css = "p { letter-spacing: 0px !important; text-indent: 2em; }"
+    normalized_css = normalize_stylesheet(css)
+    assert "letter-spacing" not in normalized_css
+    assert "text-indent: 2em" in normalized_css
+
+    normalized_inline = normalize_inline_style("letter-spacing: 0.1em; font-weight: bold;")
+    assert "letter-spacing" not in normalized_inline
+    assert "font-weight: bold" in normalized_inline
+    assert normalize_inline_style("letter-spacing: 0 !important;") == ""

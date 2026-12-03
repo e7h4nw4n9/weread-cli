@@ -206,6 +206,7 @@ async def test_workspace_fingerprint_distinguishes_all_layout_inputs_and_invalid
         height: int = 400,
         font_size: float = 20.0,
         line_height: float = 1.6,
+        letter_spacing_scale: float = 1.0,
         foreground: str = "#000000",
         chapter_uid: str = "c2",
     ) -> int:
@@ -221,6 +222,7 @@ async def test_workspace_fingerprint_distinguishes_all_layout_inputs_and_invalid
                 height=height,
                 font_size=font_size,
                 line_height=line_height,
+                letter_spacing_scale=letter_spacing_scale,
                 foreground=foreground,
                 book_id="b1",
                 chapter_uid=chapter_uid,
@@ -241,6 +243,8 @@ async def test_workspace_fingerprint_distinguishes_all_layout_inputs_and_invalid
         assert await render_once(height=440) == 1
         assert await render_once(font_size=22.0) == 1
         assert await render_once(line_height=1.8) == 1
+        assert await render_once(letter_spacing_scale=1.4) == 1
+        assert await render_once(letter_spacing_scale=1.4) == 0
         assert await render_once(foreground="#ffffff") == 1
         assert await render_once(chapter_uid="c3") == 1
 
@@ -656,4 +660,67 @@ async def test_render_session_recovers_missing_pdf_when_worker_restarts_before_e
     finally:
         await session.close()
         await reuse_session.close()
+        await workspace.close()
+
+
+async def test_prerender_chapter_distinguishes_letter_spacing_scale(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """后台预渲染按阅读字间距倍率索引，前台同倍率命中零重排、不同倍率不误命中。"""
+    _, sent_jobs = _track_worker_jobs(monkeypatch)
+    prepared = prepare_document("<html><body><p>预渲染字间距测试正文。</p></body></html>")
+    workspace = SessionRenderWorkspace(tmp_path / "render")
+    matched = RenderSession(tmp_path / "render", workspace=workspace)
+    mismatched = RenderSession(tmp_path / "render", workspace=workspace)
+    try:
+        ok = await workspace.prerender_chapter(
+            prepared,
+            book_id="b1",
+            chapter_uid="c5",
+            stylesheet="",
+            images={},
+            width=320,
+            height=400,
+            font_size=20.0,
+            line_height=1.6,
+            letter_spacing_scale=1.4,
+            foreground="#000000",
+        )
+        assert ok is True
+        paginate_before = sum(1 for job in sent_jobs if job["action"] == "paginate")
+        await matched.paginate(
+            prepared,
+            stylesheet="",
+            images={},
+            width=320,
+            height=400,
+            font_size=20.0,
+            line_height=1.6,
+            letter_spacing_scale=1.4,
+            foreground="#000000",
+            book_id="b1",
+            chapter_uid="c5",
+        )
+        assert matched.cache_hit is True
+        assert sum(1 for job in sent_jobs if job["action"] == "paginate") == paginate_before
+
+        await mismatched.paginate(
+            prepared,
+            stylesheet="",
+            images={},
+            width=320,
+            height=400,
+            font_size=20.0,
+            line_height=1.6,
+            letter_spacing_scale=1.0,
+            foreground="#000000",
+            book_id="b1",
+            chapter_uid="c5",
+        )
+        assert mismatched.cache_hit is False
+        assert sum(1 for job in sent_jobs if job["action"] == "paginate") == paginate_before + 1
+    finally:
+        await matched.close()
+        await mismatched.close()
         await workspace.close()

@@ -94,14 +94,15 @@ async def test_scrolled_anchor_survives_reflow_without_changing_read_time(
 async def test_font_and_spacing_are_not_limited_to_old_ranges(
     continuous_view: tuple[App[None], Pilot[None], GraphicsScreen, ProgressStore],
 ) -> None:
-    """字号与行距可以越过旧上限，重排不改变阅读时间。"""
+    """字号、行距与字间距可以越过旧上限，重排不改变阅读时间。"""
     app, pilot, screen, store = continuous_view
     saved = store.load("reader", "1")
     screen.action_font(2.0)
     screen.action_spacing(3.0)
+    screen.action_letter_spacing(2.0)
     await pilot.pause()
     await asyncio.wait_for(app.workers.wait_for_complete(), 20)
-    assert screen.rendered_settings == (3.0, 4.6)
+    assert screen.rendered_settings == (3.0, 4.6, 3.0)
     assert store.load("reader", "1") == saved
 
 

@@ -1,4 +1,4 @@
-"""基于 tinycss2 规范化原书 CSS 中的中文字体族与字号，保留原有语义区分并确保本机可控排版。"""
+"""基于 tinycss2 规范化原书 CSS 中的字体族与字号、剥离原书行距与字间距，保留语义区分并确保本机可控排版。"""
 
 import re
 from collections.abc import Iterable
@@ -199,7 +199,7 @@ def _normalize_declarations(declarations: list[Any]) -> str:
         if node.type != "declaration":
             continue
         name = node.lower_name
-        if name == "line-height":
+        if name in ("line-height", "letter-spacing"):
             continue
         if name == "font-family":
             declaration = _normalize_font_family_declaration(list(node.value))

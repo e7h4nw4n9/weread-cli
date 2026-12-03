@@ -159,12 +159,12 @@ async def test_font_and_spacing_keep_current_character(
         # 单独等待缩小完成，避免后续放大取消了缩小任务而漏测。
         await pilot.press("minus")
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=15)
-        assert screen.rendered_settings == (0.9, 1.6)
+        assert screen.rendered_settings == (0.9, 1.6, 1.0)
         assert screen.session.page_map is not None
         assert screen.session.page_map.locate(anchor) == screen.current_page
         await pilot.press("plus")
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=15)
-        assert screen.rendered_settings == (1.0, 1.6)
+        assert screen.rendered_settings == (1.0, 1.6, 1.0)
         assert screen.session.page_map is not None
         assert screen.session.page_map.locate(anchor) == screen.current_page
         old_directory = screen.session.directory
@@ -179,7 +179,7 @@ async def test_font_and_spacing_keep_current_character(
         await pilot.press(*keys)
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=15)
         assert screen.font_scale == 1.2
-        assert screen.rendered_settings == (1.2, 1.6)
+        assert screen.rendered_settings == (1.2, 1.6, 1.0)
         assert screen.session.page_map is not None
         assert screen.session.page_map.locate(anchor) == screen.current_page
         assert not old_directory.exists()
@@ -194,12 +194,46 @@ async def test_font_and_spacing_keep_current_character(
         keys = [event.key for event in parser.feed("\x1b[1;2B") if isinstance(event, events.Key)]
         await pilot.press(*keys)
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=15)
-        assert screen.rendered_settings == (1.2, 1.6)
+        assert screen.rendered_settings == (1.2, 1.6, 1.0)
         assert screen.session.page_map is not None
         assert screen.session.page_map.locate(anchor) == screen.current_page
+        # 使用真实终端 CSI 序列测试 Shift+→ / Shift+← 调节阅读字间距倍率及归零边界。
+        keys = [event.key for event in parser.feed("\x1b[1;2C") if isinstance(event, events.Key)]
+        await pilot.press(*keys)
+        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=15)
+        assert screen.letter_spacing_scale == 1.2
+        assert screen.rendered_settings == (1.2, 1.6, 1.2)
+        assert screen.session.page_map is not None
+        assert screen.session.page_map.locate(anchor) == screen.current_page
+        keys = [event.key for event in parser.feed("\x1b[1;2D") if isinstance(event, events.Key)]
+        await pilot.press(*keys)
+        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=15)
+        assert screen.rendered_settings == (1.2, 1.6, 1.0)
+        for _ in range(5):
+            await pilot.press("shift+left")
+        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=15)
+        assert screen.letter_spacing_scale == 0.0
+        assert screen.rendered_settings == (1.2, 1.6, 0.0)
+        notices: list[str] = []
+        original_notify = screen.notify
+
+        def capture_notify(message: str, *args: Any, **kwargs: Any) -> None:
+            """记录提示消息并沿用原通知流程。"""
+            notices.append(str(message))
+            original_notify(message, *args, **kwargs)
+
+        screen.notify = capture_notify  # type: ignore[method-assign]
+        await pilot.press("shift+left")
+        await pilot.pause()
+        assert screen.letter_spacing_scale == 0.0
+        assert "字间距倍率不能小于零。" in notices
+        screen.notify = original_notify  # type: ignore[method-assign]
+        await pilot.press("shift+right")
+        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=15)
+        assert screen.rendered_settings == (1.2, 1.6, 0.2)
         await pilot.press("shift+equals_sign")
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=15)
-        assert screen.rendered_settings == (1.3, 1.6)
+        assert screen.rendered_settings == (1.3, 1.6, 0.2)
         previous = screen.session
         previous_page = screen.current_page
         await screen.render_worker.close()
@@ -220,6 +254,10 @@ async def test_font_and_spacing_keep_current_character(
         assert screen.session is previous
         assert screen.current_page == previous_page
         assert screen.font_scale == 1.3
+        assert screen.letter_spacing_scale == 0.2
+        await pilot.press("shift+right")
+        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=15)
+        assert screen.letter_spacing_scale == 0.2
         assert screen.picture.image is not None
         assert screen.pending is None
         await pilot.press("escape")

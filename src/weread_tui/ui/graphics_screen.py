@@ -28,6 +28,7 @@ from weread_tui.reading.reading_clock import ReadingClock
 from weread_tui.reading.reading_resume import ResumePoint
 from weread_tui.reading.source_positions import prepare_document
 from weread_tui.rendering.graphics_render import RenderError, RenderSession, RenderWorkerProcess
+from weread_tui.rendering.letter_spacing import DEFAULT_LETTER_SPACING_SCALE
 from weread_tui.rendering.session_render_cache import SessionRenderWorkspace
 from weread_tui.storage.progress import ProgressStore
 from weread_tui.sync.position_sync import PositionSync
@@ -102,7 +103,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         self.prefer_cache = prefer_cache
         self.reading_ready = reading_ready
         self._reading_ready_notified = False
-        self._last_ready_viewport: tuple[int, int, float, float, str] | None = None
+        self._last_ready_viewport: tuple[int, int, float, float, float, str] | None = None
         self.chapter_requested = False
         self.displayed_frame: tuple[int, int, int] | None = None
         self.session_expired = session_expired
@@ -137,7 +138,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         self.stylesheet_failed = False
         self.font_scale = 1.0
         self.line_height = 1.6
-        self.rendered_settings = (1.0, 1.6)
+        self.letter_spacing_scale = DEFAULT_LETTER_SPACING_SCALE
+        self.rendered_settings = (1.0, 1.6, DEFAULT_LETTER_SPACING_SCALE)
         self.pages = ContinuousPages()
         self._blank_picture = Image()
         self.visible_lines: list[VisibleLine] = []
@@ -252,8 +254,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             return False
         return not (self.render_workspace is not None and self.render_workspace.foreground_busy)
 
-    def prerender_viewport(self) -> tuple[int, int, float, float, str] | None:
-        """当前书页空闲且像素视口有效时，返回下一章预渲染所需的 (宽, 高, 字号, 行距, 前景色)。"""
+    def prerender_viewport(self) -> tuple[int, int, float, float, float, str] | None:
+        """当前书页空闲且像素视口有效时，返回下一章预渲染所需的 (宽, 高, 字号, 行距, 字间距倍率, 前景色)。"""
         if not self.is_idle_for_prerender():
             return None
         area = self.query_one("#graphics-page").content_size
@@ -261,7 +263,14 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         height = area.height * self.capabilities.cell_height
         if width < 160 or height < 160:
             return None
-        return width, height, self.font_size, self.line_height, self.capabilities.foreground
+        return (
+            width,
+            height,
+            self.font_size,
+            self.line_height,
+            self.letter_spacing_scale,
+            self.capabilities.foreground,
+        )
 
     async def wait_until_settled(self) -> None:
         """若当前书页已完成首帧展示并正在归档临时 PDF，则等待本次归档收口后再判断空闲态。"""
@@ -416,7 +425,11 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 return
             started = monotonic()
             area = self.query_one("#graphics-page").content_size
-            font_scale, line_height = self.font_scale, self.line_height
+            font_scale, line_height, letter_spacing_scale = (
+                self.font_scale,
+                self.line_height,
+                self.letter_spacing_scale,
+            )
             font_size = self.font_size
             pending = RenderSession(
                 self.provider.cache_root.parent / "render",
@@ -435,6 +448,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 height=area.height * self.capabilities.cell_height,
                 font_size=font_size,
                 line_height=line_height,
+                letter_spacing_scale=letter_spacing_scale,
                 foreground=self.capabilities.foreground,
                 target_anchor=anchor,
                 landing=self.landing,
@@ -496,6 +510,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                     area.height * self.capabilities.cell_height,
                     font_size,
                     line_height,
+                    letter_spacing_scale,
                     self.capabilities.foreground,
                 )
                 if self.reading_ready is not None and (
@@ -505,7 +520,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                     self._reading_ready_notified = True
                     self._last_ready_viewport = current_viewport
                     self.reading_ready()
-                self.rendered_settings = font_scale, line_height
+                self.rendered_settings = font_scale, line_height, letter_spacing_scale
                 for error_bar in self.query("#graphics-error").results(Static):
                     error_bar.display = False
                 self.update_status()
@@ -517,6 +532,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                     page_count=pending.page_count,
                     font_scale=font_scale,
                     line_height=line_height,
+                    letter_spacing_scale=letter_spacing_scale,
                     cache_hit=pending.cache_hit,
                     elapsed_ms=round((monotonic() - started) * 1000),
                 )
@@ -561,7 +577,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             for loading in self.query("#graphics-loading").results(LoadingState):
                 loading.hide()
             failure("render", error)
-            self.font_scale, self.line_height = self.rendered_settings
+            self.font_scale, self.line_height, self.letter_spacing_scale = self.rendered_settings
             report(self, "render", version, str(error), finished=True, level="error")
         finally:
             if previous is not None:
@@ -660,6 +676,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             chapter_uid=self.document.chapter.uid,
             font_scale=self.font_scale,
             line_height=self.line_height,
+            letter_spacing_scale=self.letter_spacing_scale,
         )
         self.start_render()
 
@@ -690,6 +707,18 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             self.notify("行距必须大于零。")
             return
         self.line_height = target
+        self.reflow()
+
+    def action_letter_spacing(self, offset: float) -> None:
+        """按 offset 调整非负阅读字间距倍率。"""
+        if self.session.page_map is None:
+            self.notify("正在完成首次排版，请稍候。")
+            return
+        target = round(self.letter_spacing_scale + offset, 1)
+        if target < 0:
+            self.notify("字间距倍率不能小于零。")
+            return
+        self.letter_spacing_scale = target
         self.reflow()
 
     @property
