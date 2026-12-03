@@ -1821,11 +1821,11 @@ async def test_no_pending_stale_attempt_with_newer_blocked_local_uses_local_offs
     await provider.aclose()
 
 
-async def test_write_context_avoids_same_second_pc_ps_collision_and_keeps_pc_fixed_with_official_rn_range(
+async def test_write_context_initializes_pc_without_future_offset_and_keeps_pc_fixed_with_official_rn_range(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """初始化写回上下文须避让 pc == ps，缓存复用期间保持 pc 固定仅推进 ct/ts，且 rn 落在 0..999。"""
+    """初始化写回上下文须直接编码当前秒（避免 +1 导致首帧 ct < pc 倒挂），缓存复用期间保持 pc 固定仅推进 ct/ts，且 rn 落在 0..999。"""
     import json
     import time
 
@@ -1897,7 +1897,8 @@ async def test_write_context_avoids_same_second_pc_ps_collision_and_keeps_pc_fix
 
     await provider.aclose()
     assert len(writes) == 6
-    assert writes[0]["pc"] != writes[0]["ps"]
+    assert writes[0]["pc"] == encode_id(str(writes[0]["ct"]))
+    assert writes[0]["pc"] == writes[0]["ps"]
     assert all(item["ps"] == writes[0]["ps"] for item in writes)
     assert all(item["pc"] == writes[0]["pc"] for item in writes)
     assert [item["ct"] for item in writes] == [1_796_268_000 + i * 60 for i in range(6)]

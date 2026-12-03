@@ -64,10 +64,8 @@ async def position_context(
     if type(version) is not int or type(chapter_index) is not int:
         raise ValueError("阅读页缺少书籍版本或章节序号，未写入位置。")
     psvts: str = state["psvts"]
+    # 沿用官网脚本初始化规则：直接编码页面创建秒级时钟，不再人为 +1 导致首帧 ct < pc 时间倒挂。
     client_sec = int(time.time())
-    # 避让同秒 pc == ps 碰撞，并保持页面初始化时间戳不再随后续定时上报改写。
-    if encode_id(str(client_sec)) == psvts:
-        client_sec += 1
     return WriteContext(
         book,
         chapter,
