@@ -7,6 +7,4 @@ __pycache__/
 .scratch
 dist/
 docs
-AGENTS.md
-GLOSSARY.md
 *.egg-info/
