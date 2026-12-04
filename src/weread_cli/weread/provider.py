@@ -256,10 +256,28 @@ class WereadProvider:
             renewal = await self._call_write_auth(
                 lambda: renew_session(client, "/web/book/read"), "网页会话续期已失效。"
             )
-            code = renewal.get("errCode", renewal.get("errcode", 0))
+            code = renewal.get("errCode", renewal.get("errcode"))
             if code in AUTH_ERROR_CODES:
                 raise WebSessionExpired("网页会话续期已失效。")
-            if renewal.get("succ") != 1 or code:
+            success = renewal.get("succ")
+            if success != 1 or code:
+                if "succ" not in renewal:
+                    success_state = "missing"
+                elif success == 1:
+                    success_state = "confirmed"
+                elif success == 0:
+                    success_state = "failed"
+                elif success == "1":
+                    success_state = "string_one"
+                else:
+                    success_state = "other"
+                warning(
+                    "web_session.write_renewal_unconfirmed",
+                    succ_state=success_state,
+                    response_empty=not renewal,
+                    has_error_code=bool(code),
+                    error_code=code if type(code) is int else None,
+                )
                 raise ValueError("网页会话续期未确认，未写入位置。")
             await self._verify_write_account(client, "续期后账号核对已失效。", "续期后账号未匹配。")
             self._write_renewal_epoch += 1

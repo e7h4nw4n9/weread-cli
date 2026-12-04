@@ -248,6 +248,87 @@ async def test_time_sync_logs_transient_network_as_warning_and_http_error_as_err
     )
 
 
+@pytest.mark.parametrize(
+    "renewal,succ_state,error_code",
+    [
+        ({}, "missing", None),
+        ({"succ": 1, "errCode": 123, "private": "fixture-secret"}, "confirmed", 123),
+        ({"succ": "1", "errcode": "fixture-secret"}, "string_one", None),
+    ],
+)
+async def test_unconfirmed_write_renewal_logs_safe_fields_and_preserves_pending(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    renewal: dict[str, object],
+    succ_state: str,
+    error_code: int | None,
+) -> None:
+    """renewal 模拟服务回执，两个同步入口都应保留本地进度并记录脱敏字段。"""
+    from weread_cli.core import diagnostics
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    assert diagnostics.configure()
+    book = Book("reader", "1", "书")
+    document = ChapterDocument(book, Chapter("2", "章"), "甲乙", "txt")
+    anchor = prepare_document(document.source, "txt").anchor_from_source(1)
+    store = ProgressStore(tmp_path / "progress.sqlite3")
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """request 仅允许写回前预检，任何后续请求都令测试失败。"""
+        if request.url.path == "/api/agent/gateway":
+            return httpx.Response(
+                200,
+                json={
+                    "bookId": "1",
+                    "book": {
+                        "chapterUid": 2,
+                        "chapterOffset": 0,
+                        "updateTime": 100,
+                        "progress": 17,
+                    },
+                },
+            )
+        if request.url.path == "/api/skills/apikeyGet":
+            return httpx.Response(200, json={"apikey": "fixture-secret"})
+        assert request.url.path == "/web/login/renewal"
+        return httpx.Response(200, json=renewal)
+
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="fixture-secret", api_key="fixture-secret"),
+        httpx.MockTransport(respond),
+    )
+    try:
+        sync = PositionSync(provider, store, book)
+        sync.record(document, anchor, updated_at=200)
+        pending = store.pending_position("reader", "1")
+        assert pending is not None
+        assert (await sync.sync()).notice_level == "error"
+        store.time_checkpoint(
+            "session", TimeInterval("interval", "reader", "1", "2", 60, json.dumps(asdict(anchor)))
+        )
+        rolled_back: list[float] = []
+        outcome = await sync.settle_time("interval", lambda: True, on_rollback=rolled_back.append)
+        assert outcome.time_status == "rolled_back" and rolled_back == [60]
+        assert store.pending_position("reader", "1") == pending
+        assert store.pending_position("reader", "1", attempt=True) is None
+    finally:
+        await provider.aclose()
+
+    content = (tmp_path / ".local/state/weread-cli/weread.log").read_text()
+    assert "fixture-secret" not in content
+    entries = [json.loads(line.split(" ", 3)[3]) for line in content.splitlines()]
+    stage = "web_session.write_renewal_unconfirmed"
+    assert [entry for entry in entries if entry["stage"] == stage] == [
+        {
+            "stage": stage,
+            "succ_state": succ_state,
+            "response_empty": not renewal,
+            "has_error_code": bool(renewal.get("errCode", renewal.get("errcode"))),
+            "error_code": error_code,
+        }
+    ] * 2
+
+
 async def test_time_sync_refreshes_expired_token_once_on_2054_without_replaying_unknown(
     tmp_path: Path,
 ) -> None:
