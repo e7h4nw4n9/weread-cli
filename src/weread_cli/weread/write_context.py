@@ -7,7 +7,7 @@ from typing import Any
 import httpx
 
 from weread_cli.weread.chapter_protocol import encode_id
-from weread_cli.weread.web_reader import check_response, reader_state
+from weread_cli.weread.web_reader import check_response, check_service_error, reader_state
 from weread_cli.weread.write_protocol import WriteContext
 
 
@@ -52,6 +52,8 @@ async def position_context(
         report(config_http_status=response.status_code)
         check_response(response)
         data = response.json()
+        if isinstance(data, dict):
+            check_service_error(data, target="/web/getConfig")
         token = data.get("token") if isinstance(data, dict) else None
         report(
             config_fields=sorted(data) if isinstance(data, dict) else [], config_token=shape(token)

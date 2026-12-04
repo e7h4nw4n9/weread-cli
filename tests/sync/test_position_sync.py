@@ -75,7 +75,8 @@ async def test_position_write_uses_real_context_and_persists_verified_receipt(
                 200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
             )
         assert request.url.path == "/web/book/read"
-        assert "renewed=yes" in request.headers["cookie"]
+        if "renewed=yes" not in request.headers["cookie"]:
+            return httpx.Response(200, json={"errCode": -2012})
         body = json.loads(request.content)
         assert body["co"] == 3 and body["pr"] == 17 and body["ps"] == "actual-state"
         assert body["pc"] != 0 and body["b"] == encode_id("1")
@@ -684,11 +685,11 @@ async def test_position_sync_reuses_provider_shared_web_client(
     await provider.aclose()
 
 
-async def test_on_demand_renewal_freshness_window_and_auth_retry_once(
+async def test_write_account_freshness_window_and_passive_auth_retry_once(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """首次写回与超过 10 分钟窗口触发单次续期（含前后双次账号核对）；窗口内免续期，遇认证失效单次续期重试。"""
+    """首次和超出窗口时核对账号，明确认证失败后才续期并核对前后账号。"""
     import json
     import time
 
@@ -729,7 +730,12 @@ async def test_on_demand_renewal_freshness_window_and_auth_retry_once(
             return httpx.Response(200, json={"apikey": "key"})
         if path == "/web/login/renewal":
             renewal_seen_in_round = True
-            return httpx.Response(200, json={"succ": 1})
+            return httpx.Response(
+                200,
+                json={"errCode": -12013}
+                if fail_read_once["mode"] == "renewal-12013"
+                else {"succ": 1},
+            )
         if request.method == "GET":
             state = {
                 "reader": {
@@ -744,7 +750,7 @@ async def test_on_demand_renewal_freshness_window_and_auth_retry_once(
         assert path == "/web/book/read"
         mode = fail_read_once["mode"]
         if mode == "-2012":
-            fail_read_once["mode"] = None
+            fail_read_once["mode"] = "renewal-12013"
             return httpx.Response(200, json={"errCode": -2012})
         if mode == "401":
             fail_read_once["mode"] = None
@@ -765,11 +771,11 @@ async def test_on_demand_renewal_freshness_window_and_auth_retry_once(
     prepared = prepare_document(document.source, "txt")
     sync = PositionSync(provider, store, document.book)
 
-    # 1. 首次写回：必须执行续期且前后双次核对账号
+    # 1. 首次写回只核对账号
     sync.record(document, prepared.anchor_from_source(1), updated_at=stamp)
     assert (await sync.sync()).status == "同步成功"
-    assert paths.count("/web/login/renewal") == 1
-    assert paths.count("/api/skills/apikeyGet") == 2
+    assert "/web/login/renewal" not in paths
+    assert paths.count("/api/skills/apikeyGet") == 1
 
     # 2. 5 分钟后仍在 10 分钟保鲜窗口内：跳过续期与账号核对
     clock += 300.0
@@ -787,6 +793,11 @@ async def test_on_demand_renewal_freshness_window_and_auth_retry_once(
     assert paths.count("/web/login/renewal") == 1
     assert paths.count("/api/skills/apikeyGet") == 2
     assert paths.count("/web/book/read") == 2
+    assert [path for path in paths if path in {"/web/book/read", "/web/login/renewal"}] == [
+        "/web/book/read",
+        "/web/login/renewal",
+        "/web/book/read",
+    ]
 
     # 4. 窗口内写回遇 HTTP 401：同样触发单次续期并重试一次成功
     paths.clear()
@@ -797,13 +808,13 @@ async def test_on_demand_renewal_freshness_window_and_auth_retry_once(
     assert paths.count("/api/skills/apikeyGet") == 2
     assert paths.count("/web/book/read") == 2
 
-    # 5. 超过 10 分钟保鲜窗口：主动触发单次续期与双次账号核对
+    # 5. 超过 10 分钟保鲜窗口时重新核对账号
     clock += 601.0
     paths.clear()
     sync.record(document, prepared.anchor_from_source(1), updated_at=stamp + 20)
     assert (await sync.sync()).status == "同步成功"
-    assert paths.count("/web/login/renewal") == 1
-    assert paths.count("/api/skills/apikeyGet") == 2
+    assert "/web/login/renewal" not in paths
+    assert paths.count("/api/skills/apikeyGet") == 1
 
     # 6. 窗口内遇认证失效且重试后仍返回 -2012：至多续期重试一次，最终判定会话失效并清理 attempt
     paths.clear()
@@ -974,10 +985,10 @@ async def test_write_context_cache_concurrent_fetch_and_3_to_4_request_budget(
     await provider.aclose()
 
 
-async def test_concurrent_first_writes_share_one_renewal_and_stale_retry_is_aborted(
+async def test_concurrent_first_writes_share_one_account_check_and_stale_retry_is_aborted(
     tmp_path: Path,
 ) -> None:
-    """多书并发首次写回在锁内判重仅续期一次；重试准备期间若产生新阅读则中止重发旧报文。"""
+    """多书并发首次写回在锁内判重仅核对账号一次；重试准备期间若产生新阅读则中止重发旧报文。"""
     import asyncio
     import json
     import time
@@ -996,6 +1007,7 @@ async def test_concurrent_first_writes_share_one_renewal_and_stale_retry_is_abor
         "2": {"chapterUid": 2, "chapterOffset": 0, "updateTime": stamp - 60, "progress": 30},
     }
     renewals = 0
+    account_checks = 0
     writes_by_book: dict[str, int] = {"1": 0, "2": 0}
     reject_book1_once = False
     trigger_new_read: list[PositionSync] = []
@@ -1009,12 +1021,14 @@ async def test_concurrent_first_writes_share_one_renewal_and_stale_retry_is_abor
 
     async def respond(request: httpx.Request) -> httpx.Response:
         """延迟续期制造多书并发竞态，并在重试续期期间注入新阅读事件。"""
-        nonlocal renewals, reject_book1_once
+        nonlocal renewals, account_checks, reject_book1_once
         if str(request.url) == GATEWAY:
             bid = str(json.loads(request.content)["bookId"])
             return httpx.Response(200, json={"bookId": bid, "book": clouds[bid]})
         path = request.url.path
         if path == "/api/skills/apikeyGet":
+            account_checks += 1
+            await asyncio.sleep(0.02)
             return httpx.Response(200, json={"apikey": "key"})
         if path == "/web/login/renewal":
             renewals += 1
@@ -1056,10 +1070,10 @@ async def test_concurrent_first_writes_share_one_renewal_and_stale_retry_is_abor
     sync1.record(doc1, prep1.anchor_from_source(1), updated_at=stamp)
     sync2.record(doc2, prep2.anchor_from_source(1), updated_at=stamp)
 
-    # 1. 两书并发首次写回：在 session.lock 内重检后仅触发一次续期
+    # 1. 两书并发首次写回：在 session.lock 内重检后仅核对一次账号
     outcome1, outcome2 = await asyncio.gather(sync1.sync(), sync2.sync())
     assert outcome1.status == "同步成功" and outcome2.status == "同步成功"
-    assert renewals == 1
+    assert renewals == 0 and account_checks == 1
 
     # 2. 写回遇 -2012 触发重试续期期间产生新阅读：中止重发旧事件，保留新 pending 且清理旧 attempt
     writes_by_book["1"] = 0

@@ -174,12 +174,14 @@ async def test_normal_sync_cookie_rotation_does_not_reopen_qr(
 
         async def respond(self, request: httpx.Request) -> httpx.Response:
             """核对后续图片请求确实携带新认证，而非依赖重新扫码。"""
+            if request.url.path == "/web/book/read" and not self.rotated:
+                return httpx.Response(200, json={"errCode": -2012})
             if request.url.path == "/web/login/renewal":
                 self.renewals += 1
                 self.rotated = True
                 return httpx.Response(
                     200,
-                    json={"succ": 1},
+                    json={"errCode": -12013},
                     headers={
                         "Set-Cookie": "wr_skey=rotated; Domain=.weread.qq.com; Path=/; Secure"
                     },

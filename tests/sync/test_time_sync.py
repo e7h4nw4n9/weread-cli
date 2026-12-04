@@ -220,6 +220,8 @@ async def test_time_sync_logs_transient_network_as_warning_and_http_error_as_err
             )
         if request.url.path == "/api/skills/apikeyGet":
             return httpx.Response(200, json={"apikey": "key"})
+        if request.url.path.startswith("/web/reader/"):
+            return httpx.Response(401)
         return httpx.Response(500, text="secret-500")
 
     http_err_provider = WereadProvider(
@@ -290,6 +292,8 @@ async def test_unconfirmed_write_renewal_logs_safe_fields_and_preserves_pending(
             )
         if request.url.path == "/api/skills/apikeyGet":
             return httpx.Response(200, json={"apikey": "fixture-secret"})
+        if request.url.path.startswith("/web/reader/"):
+            return httpx.Response(401)
         assert request.url.path == "/web/login/renewal"
         return httpx.Response(200, json=renewal)
 
@@ -399,7 +403,7 @@ async def test_time_sync_refreshes_expired_token_once_on_2054_without_replaying_
     assert outcome1.status == "同步成功"
     assert len(writes) == 2
     assert writes[0]["ps"] == "state-1" and writes[1]["ps"] == "state-2"
-    assert renewals == 1
+    assert renewals == 0
     assert (
         next(i for i in store.time_intervals("reader", "1") if i.interval_id == "iv-1").status
         == "accepted"
@@ -595,7 +599,7 @@ async def test_time_sync_2054_refresh_recovers_from_401_via_single_renewal(
         "s1", TimeInterval("iv-init", "reader", "1", "2", 60.0, json.dumps(asdict(anchor1)))
     )
     await sync.settle_time("iv-init", lambda: True)
-    assert renewals == 1
+    assert renewals == 0
 
     # 第二轮：写回遇 -2054 -> 刷新上下文遇 401 -> 触发单次续期 -> 重拉上下文 -> 重试写回成功
     writes = 0
@@ -607,7 +611,7 @@ async def test_time_sync_2054_refresh_recovers_from_401_via_single_renewal(
     )
     outcome_2054 = await sync.settle_time("iv-2054", lambda: True)
     assert outcome_2054.status == "同步成功"
-    assert renewals == 2
+    assert renewals == 1
     assert writes == 2
     assert (
         next(i for i in store.time_intervals("reader", "1") if i.interval_id == "iv-2054").status
@@ -1640,7 +1644,7 @@ async def test_write_http_3xx_retries_once_after_renewal_and_expires_on_second_3
         if mode == "302-once":
             mode = "ok"
             return httpx.Response(302, headers={"Location": "https://weread.qq.com/login"})
-        if mode == "always-302":
+        if mode in ("always-302", "renewal-302"):
             return httpx.Response(302, headers={"Location": "https://weread.qq.com/login"})
         body = json.loads(request.content)
         cloud.update(chapterOffset=int(body["co"]), updateTime=time())

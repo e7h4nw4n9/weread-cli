@@ -36,6 +36,7 @@ async def test_txt_chapter_joins_parts_before_decoding() -> None:
         data = json.loads(request.content)
         assert data["ps"] == "state"
         assert data["prevChapter"] is False
+        assert type(data["ct"]) is int and type(data["r"]) is int
         assert "s" in data and "pc" in data
         if request.url.path.endswith("e_0"):
             return httpx.Response(200, json={"bookId": "1", "chapterUid": 2})
@@ -103,11 +104,12 @@ async def test_inconsistent_epub_parts_are_not_displayed(
             await fetch_chapter(client, "1", "2")
 
 
-async def test_unknown_service_error_does_not_expire_web_session() -> None:
-    """二维码端点的 -2013 不能直接套用到章节正文端点。"""
+@pytest.mark.parametrize("code,expired", [(-2013, True), (-2999, False)])
+async def test_service_error_distinguishes_expired_session(code: int, expired: bool) -> None:
+    """code 为官网已识别的失效码或未知拒绝，expired 表示是否应结束会话。"""
 
     def respond(request: httpx.Request) -> httpx.Response:
-        """对 request 返回未知正文拒绝码。"""
+        """对 request 返回指定正文业务码。"""
         if request.method == "GET":
             state = {
                 "reader": {
@@ -119,14 +121,14 @@ async def test_unknown_service_error_does_not_expire_web_session() -> None:
             return httpx.Response(
                 200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
             )
-        return httpx.Response(200, json={"errCode": -2013})
+        return httpx.Response(200, json={"errCode": code})
 
     async with httpx.AsyncClient(
         base_url="https://weread.qq.com", transport=httpx.MockTransport(respond)
     ) as client:
         with pytest.raises(ContentError) as error:
             await fetch_chapter(client, "1", "2")
-    assert not isinstance(error.value, WebSessionExpired)
+    assert isinstance(error.value, WebSessionExpired) == expired
 
 
 @pytest.mark.parametrize(
@@ -194,13 +196,16 @@ async def test_chapter_or_book_mismatch_fails_and_logs_warning(
     )
 
 
-async def test_fetch_chapter_with_token_fetches_epub_parts_concurrently_without_stylesheet() -> (
-    None
-):
+async def test_fetch_chapter_with_token_fetches_epub_parts_concurrently_without_stylesheet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """确认 e_0 后并发请求 e_1 与 e_3，返回页面状态令牌且不请求 e_2 样式分片。"""
     fixture = json.loads((Path(__file__).parents[1] / "fixtures/chapter.json").read_text())
     parts = fixture["parts"]
+    clock = iter(range(100, 120))
+    monkeypatch.setattr("weread_cli.weread.web_reader.time", lambda: next(clock))
     requested_paths: list[str] = []
+    sent_fields: list[dict[str, object]] = []
     in_flight: set[str] = set()
     both_started = asyncio.Event()
 
@@ -220,6 +225,7 @@ async def test_fetch_chapter_with_token_fetches_epub_parts_concurrently_without_
             )
         endpoint = request.url.path.rsplit("/", 1)[1]
         assert endpoint != "e_2"
+        sent_fields.append(json.loads(request.content))
         if endpoint in ("e_1", "e_3"):
             in_flight.add(endpoint)
             if in_flight == {"e_1", "e_3"}:
@@ -233,7 +239,9 @@ async def test_fetch_chapter_with_token_fetches_epub_parts_concurrently_without_
         source, format_name, psvts = await fetch_chapter_with_token(client, "1", "2")
     assert source == fixture["source"]
     assert format_name == "epub"
-    assert psvts == "token-ep1"
+    assert psvts.psvts == "token-ep1"
+    assert {fields["ct"] for fields in sent_fields} == {101, 102, 103}
+    assert {fields["pc"] for fields in sent_fields} == {psvts.pclts}
     assert sum(path.startswith("/web/reader/") for path in requested_paths) == 1
     assert not any(path.endswith("/e_2") for path in requested_paths)
 

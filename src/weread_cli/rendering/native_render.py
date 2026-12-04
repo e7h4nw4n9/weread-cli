@@ -11,7 +11,7 @@ from weasyprint import CSS, HTML  # type: ignore[import-untyped]
 from weasyprint.urls import URLFetcher, URLFetcherResponse  # type: ignore[import-untyped]
 
 from weread_cli.core.diagnostics import debug
-from weread_cli.reading.document import is_footnote_marker
+from weread_cli.reading.document import is_footnote_marker, lazy_image_source
 from weread_cli.rendering.book_style import normalize_inline_style, normalize_stylesheet
 from weread_cli.rendering.layout_positions import page_annotations, page_spans
 from weread_cli.rendering.letter_spacing import (
@@ -105,6 +105,9 @@ def _prepare_annotations(root: Any) -> tuple[dict[str, dict[str, str]], dict[str
                 stats["empty_alt"] += 1
             element.text = "[注]"
         else:
+            source = lazy_image_source(element.attrib)
+            if source:
+                element.set("src", source)
             element.set("alt", "图片未加载")
 
     for element in list(root.iter("a")):

@@ -51,3 +51,22 @@ def test_qqreader_footnote_img_is_not_treated_as_content_image() -> None:
         "前文后文",
         ImageReference("https://res.weread.qq.com/real.png", "配图"),
     ]
+
+
+def test_lazy_image_uses_remote_source_only_for_placeholders() -> None:
+    """空地址和内联占位图采用实际地址，普通 src 和不支持的方案保留原处理。"""
+    document = ChapterDocument(
+        Book("reader", "book", "书"),
+        Chapter("chapter", "章"),
+        '<img data-src="https://res.weread.qq.com/one.png">'
+        '<img src="data:image/gif;base64,AAAA" data-src="https://res.weread.qq.com/two.png">'
+        '<img src="Images/three.png" data-src="https://res.weread.qq.com/ignored.png">'
+        '<img data-src="file:///outside.png">',
+        "epub",
+    )
+    assert parse_content(document) == [
+        ImageReference("https://res.weread.qq.com/one.png"),
+        ImageReference("https://res.weread.qq.com/two.png"),
+        ImageReference("Images/three.png"),
+        ImageReference(""),
+    ]

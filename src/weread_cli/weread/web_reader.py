@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+from dataclasses import dataclass
 from secrets import randbelow
 from time import time
 from typing import Any
@@ -47,10 +48,11 @@ def check_response(response: httpx.Response) -> None:
 def check_service_error(data: dict[str, Any], *, target: str = "") -> None:
     """识别正文端点在 HTTP 成功响应 data 中返回的错误。"""
     code = data.get("errCode", data.get("errcode", 0))
-    if code in (-2010, -2012):
+    if code in (-2010, -2012, -2013):
         raise WebSessionExpired("网页会话已失效，请重新扫码登录。", code=code, target=target)
     if code:
-        raise ContentError(f"正文服务拒绝请求（{code}），请检查官方网页端的访问权限。")
+        detail = f"（{code}）" if type(code) is int else ""
+        raise ContentError(f"正文服务拒绝请求{detail}，请检查官方网页端的访问权限。")
 
 
 def reader_state(html: str, book_id: str, chapter_uid: str) -> dict[str, Any]:
@@ -81,25 +83,41 @@ def reader_state(html: str, book_id: str, chapter_uid: str) -> dict[str, Any]:
         raise ContentError("网页阅读状态格式已变化，无法读取当前章节。") from None
 
 
+@dataclass(frozen=True)
+class ChapterPageState:
+    """正文与样式共享同一次页面初始化的服务端状态和页面时钟。"""
+
+    psvts: str
+    pclts: str
+
+    @classmethod
+    def from_token(cls, psvts: str) -> "ChapterPageState":
+        """用 psvts 建立页面状态，初始化时钟只取一次。"""
+        return cls(psvts, encode_id(str(int(time()))))
+
+
 async def chapter_part(
-    client: httpx.AsyncClient, endpoint: str, book_id: str, chapter_uid: str, ps: str, referer: str
+    client: httpx.AsyncClient,
+    endpoint: str,
+    book_id: str,
+    chapter_uid: str,
+    page: ChapterPageState,
+    referer: str,
 ) -> str | dict[str, Any]:
-    """用当前章节的 ps 请求 endpoint；referer 对应当前章节页面。"""
+    """用当前章节的 page 状态请求 endpoint；referer 对应当前章节页面。"""
     timestamp = int(time())
-    if encode_id(str(timestamp)) == ps:
-        timestamp += 1
     fields: dict[str, str | int | bool] = {
         "b": encode_id(book_id),
         "c": encode_id(chapter_uid),
-        "ps": ps,
-        "ct": str(timestamp),
-        "pc": encode_id(str(timestamp)),
-        "r": str(randbelow(10000) ** 2),
+        "ps": page.psvts,
+        "ct": timestamp,
+        "pc": page.pclts,
+        "r": randbelow(10000) ** 2,
         "sc": 0 if endpoint in ("e_3", "t_1") else 1,
         "prevChapter": False,
         "st": 1 if endpoint == "e_2" else 0,
     }
-    fields["s"] = signature(fields)
+    fields["s"] = signature(fields, safe="-_.~!*'()")
     response = await client.post(
         f"/web/book/chapter/{endpoint}", json=fields, headers={"Referer": referer}
     )
@@ -114,16 +132,16 @@ async def chapter_part(
 
 async def fetch_chapter_with_token(
     client: httpx.AsyncClient, book_id: str, chapter_uid: str
-) -> tuple[str, str, str]:
-    """获取 book_id/chapter_uid 的正文、格式与短期页面状态令牌；client 仅使用本人授权会话。"""
+) -> tuple[str, str, ChapterPageState]:
+    """获取 book_id/chapter_uid 的正文、格式与短期页面状态；client 仅使用本人授权会话。"""
     path = f"/web/reader/{encode_id(book_id)}k{encode_id(chapter_uid)}"
     referer = WEB_ORIGIN + path
     try:
         response = await client.get(path)
         check_response(response)
         state = reader_state(response.text, book_id, chapter_uid)
-        ps: str = state["psvts"]
-        first = await chapter_part(client, "e_0", book_id, chapter_uid, ps, referer)
+        page = ChapterPageState.from_token(state["psvts"])
+        first = await chapter_part(client, "e_0", book_id, chapter_uid, page, referer)
         format_name = "epub"
         parts: list[str] = []
         if isinstance(first, dict):
@@ -136,7 +154,7 @@ async def fetch_chapter_with_token(
             endpoints = ("e_1", "e_3")
         fetched = await asyncio.gather(
             *(
-                chapter_part(client, endpoint, book_id, chapter_uid, ps, referer)
+                chapter_part(client, endpoint, book_id, chapter_uid, page, referer)
                 for endpoint in endpoints
             )
         )
@@ -153,7 +171,7 @@ async def fetch_chapter_with_token(
             ord(character) < 32 and character not in "\t\n\r" for character in source
         ):
             raise ContentError("正文包含非法 XML 字符，可能存在分片版本不一致。")
-        return source, format_name, ps
+        return source, format_name, page
     except httpx.RequestError:
         raise ChapterUnavailable("正文网络不可用，请检查网络后重新加载。") from None
     except httpx.HTTPError:
@@ -171,10 +189,10 @@ async def fetch_chapter(
 
 
 async def _fetch_style_part(
-    client: httpx.AsyncClient, book_id: str, chapter_uid: str, ps: str, referer: str
+    client: httpx.AsyncClient, book_id: str, chapter_uid: str, page: ChapterPageState, referer: str
 ) -> str:
-    """用页面状态令牌 ps 请求并解码 book_id/chapter_uid 的 e_2 原书样式分片，referer 为章节页地址。"""
-    part = await chapter_part(client, "e_2", book_id, chapter_uid, ps, referer)
+    """用页面状态 page 请求并解码 book_id/chapter_uid 的 e_2 原书样式分片，referer 为章节页地址。"""
+    part = await chapter_part(client, "e_2", book_id, chapter_uid, page, referer)
     if part == {}:
         return ""
     if not isinstance(part, str):
@@ -183,15 +201,20 @@ async def _fetch_style_part(
 
 
 async def fetch_stylesheet(
-    client: httpx.AsyncClient, book_id: str, chapter_uid: str, *, psvts: str | None = None
+    client: httpx.AsyncClient,
+    book_id: str,
+    chapter_uid: str,
+    *,
+    psvts: str | ChapterPageState | None = None,
 ) -> str:
-    """读取 book_id/chapter_uid 的原书 CSS；传入短期 psvts 时直取 e_2，异常则回退重取阅读页一次。"""
+    """读取 book_id/chapter_uid 的原书 CSS；传入短期页面状态或 psvts 时直取 e_2，异常则回退重取阅读页一次。"""
     path = f"/web/reader/{encode_id(book_id)}k{encode_id(chapter_uid)}"
     referer = WEB_ORIGIN + path
     try:
         if psvts:
             try:
-                return await _fetch_style_part(client, book_id, chapter_uid, psvts, referer)
+                page = ChapterPageState.from_token(psvts) if isinstance(psvts, str) else psvts
+                return await _fetch_style_part(client, book_id, chapter_uid, page, referer)
             except (WebSessionExpired, ChapterUnavailable):
                 raise
             except (ContentError, httpx.HTTPStatusError, json.JSONDecodeError, UnicodeError):
@@ -200,7 +223,8 @@ async def fetch_stylesheet(
         response = await client.get(path)
         check_response(response)
         state = reader_state(response.text, book_id, chapter_uid)
-        return await _fetch_style_part(client, book_id, chapter_uid, state["psvts"], referer)
+        page = ChapterPageState.from_token(state["psvts"])
+        return await _fetch_style_part(client, book_id, chapter_uid, page, referer)
     except httpx.RequestError:
         raise ChapterUnavailable("原书样式网络不可用。") from None
     except (httpx.HTTPError, json.JSONDecodeError, UnicodeError):

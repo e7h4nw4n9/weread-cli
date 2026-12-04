@@ -12,6 +12,17 @@ def is_footnote_marker(attributes: Mapping[str, str | None]) -> bool:
     return "qqreader-footnote" in (attributes.get("class") or "").split()
 
 
+def lazy_image_source(attributes: Mapping[str, str | None]) -> str | None:
+    """从 img 的 attributes 取官网用于替代空地址或内联占位图的实际地址。"""
+    source = attributes.get("src") or ""
+    lazy_source = attributes.get("data-src") or ""
+    if (not source or source.startswith("data:")) and lazy_source.startswith(
+        ("https://", "http://")
+    ):
+        return lazy_source
+    return None
+
+
 @dataclass(frozen=True)
 class ImageReference:
     """src 是正文原始引用，alt 为缺图时显示的说明。"""
@@ -56,6 +67,8 @@ class DocumentParser(HTMLParser):
                 or attributes.get("xlink:href")
                 or ""
             )
+            if tag == "img":
+                reference = lazy_image_source(attributes) or reference
             self.blocks.append(ImageReference(reference, attributes.get("alt") or "插图"))
 
     def handle_endtag(self, tag: str) -> None:

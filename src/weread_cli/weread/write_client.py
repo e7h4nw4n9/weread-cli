@@ -14,6 +14,19 @@ from weread_cli.weread.write_protocol import WriteContext
 AUTH_ERROR_CODES = frozenset({-2010, -2012, -2013})
 TOKEN_EXPIRED_CODE = -2054
 
+RENEWAL_TRIGGER_CODES = (-2010, -2012)
+
+
+def renewal_allows_retry(
+    renewal: dict[str, Any], *, rejection_code: int | None, target_path: str
+) -> bool:
+    """按官网语义判断是否可重试明确拒绝的原请求，-12013 仅适用于非支付请求。"""
+    code = renewal.get("errCode", renewal.get("errcode"))
+    return (renewal.get("succ") == 1 and not code) or (
+        code == -12013 and rejection_code in RENEWAL_TRIGGER_CODES and "/web/pay" not in target_path
+    )
+
+
 WriteReason = Literal[
     "",
     "connect_timeout",

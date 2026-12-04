@@ -172,3 +172,23 @@ uv run python scripts/verify_cloud_reading.py
 票据 01 完成的是最小协议验证和能力边界记录。未核实的统计精确入账、去重、官方 App 展示和复杂范围真实写入均保留为限制；不扩大为新功能或继续其他票据。
 
 最终双轴复查：标准与规格均无阻塞。恢复前的最后一次读回与写入之间仍有并发窗口，接口未证实支持条件写入；实验必须关闭其他阅读客户端，不承诺原子恢复。最终定向 58 项及 63 文件类型检查通过；此前完整 182 项通过，之后仅增加风险提示和更新结论文档。
+
+## 微信读书请求离线对照
+
+本次盘点覆盖 CLI 正常运行和仓库验证脚本中实际发出的微信读书请求。官方网关以腾讯发布的 Skills 文档为准，网页会话以仓库现有的匿名官网页面与固定脚本为准。对照了请求方法、目标、参数、身份边界和可见的失败处理。网页证据是特定版本的静态快照，服务端隐藏规则、当前线上回执和真实云端结果留待现场验证。
+
+- 网关来源：[微信读书 Skills](https://github.com/Tencent/WeChatReading)。
+- 请求封装与续期来源：[官网入口脚本](https://cdn.weread.qq.com/web/wrwebnjlogic/js/app.d51b45eb.js)，以原脚本约 636072–638945 和 756318–756650 字符处为核对点。
+- 正文、图片、计时来源：[官网阅读器脚本](https://cdn.weread.qq.com/web/wrwebnjlogic/js/9.625560b7.js)，批注来源：[官网批注脚本](https://cdn.weread.qq.com/web/wrwebnjlogic/js/2.21e0ad32.js)。快照、哈希和采集方式见本文前文。
+
+| 请求 | 对照结果 |
+| --- | --- |
+| 网关 `POST /api/agent/gateway`，业务命令 `/_list`、`/shelf/sync`、`/book/chapterinfo`、`/book/getprogress`、脚本的 `/book/bookmarklist` | 沿用服务方 Skills 的 Bearer API Key、平铺参数和版本字段。`/_list` 用于 CLI 独立验证 API Key。官网阅读器也使用网页会话的 `GET /web/book/getProgress`，CLI 仍用官方网关作为进度读回渠道。两个渠道的可见延迟与错误码等价性待现场验证。 |
+| `GET /r/weread-skills`、`/api/auth/getLoginUid`、`/api/auth/getLoginInfo`、`/api/userInfo` | 公开登录脚本可核对 UID 获取、`uid/otp` 轮询、单次 60 秒超时和 `userVid` 查询。入口预取和独立账号校验用于 CLI 会话管理。二维码过期和跨设备分支以现有测试为佐证，线上复验待办。 |
+| `GET /api/skills/apikeyGet` | 用于 CLI 读写账号核对和登录失效的独立核验。`only_show=1` 的线上服务器语义沿用既有验证，公开阅读器缓存未覆盖该接口的所有状态。 |
+| `POST /web/login/renewal` | `rq` 编码原请求路径，`ql` 表示网页登录标志。官网原请求收到 `-2010/-2012` 后才续期，回执明确成功或非支付目标的续期回执为 `-12013` 时，原请求至多再试一次。CLI 对齐这一分支，独立缓存写回账号核对。原请求直接返回 `-12013`、未知写回结果、支付确认分支均不适用此规则。既有 HTTP 认证拒绝兼容路径仍只接受明确成功的续期回执。 |
+| `POST /web/book/read`、`GET /web/getConfig` | 已核对进入位置与计时报文字段。仅计时报文在明确 `-2054` 后刷新计时上下文一次。官网直接调用配置接口，CLI 重取页面并在页面没有计时令牌时调用配置接口，页面已含令牌时两种恢复方式的线上等价性待验证。CLI 维持 60 秒有效阅读周期、单次写入意图和云端读回核实；官网定时周期约 30 秒。 |
+| `GET /web/reader/{书籍与章节}`、`POST /web/book/chapter/e_0…e_3`、`t_0/t_1` | 静态源码已核对秒级时间、数值随机字段、签名字符编码、拼接顺序和 `e_2` 样式。CLI 对齐 `ct/r` 类型、签名字符编码、正文和样式共用的页面时钟，以及明确会话失效分类。官网按已知格式并发整组分片，CLI 保留格式探测、按需样式和缓存；`sc` 与 `prevChapter` 的完整调用场景及服务端约束待继续核实。 |
+| `POST /web/book/chapterInfos`、资源归档和直链 GET | 官方网页调用章节元数据，公开缓存不足以核实资源归档的 `synckeys` 与完整 CDN 契约。CLI 保留现有资源包、域名检查及无凭据外链连接池。官网图片 `src` 为空或为内联占位时采用 `data-src`，CLI 已对齐该选择。 |
+| `POST /web/book/addBookmark`、`/web/book/removeBookmark`、`/web/review/add`、`/web/review/delete`、`GET /web/review/single` | 核对了 `markText` 的 Base64、私密整数标志、目标标识及回执字段。删除仅针对脚本知道的记录，详细响应处理见本文的批注协议与历史验证。脚本的独立预检用于受控验证，真实写入结果本轮未验证。 |
+| 官网公开入口、CDN 脚本 GET | 证据采集脚本使用匿名客户端获取公开资源，当前对照使用已缓存的快照。网页包装器的额外请求头和服务器对其依赖程度缺少离线证据。 |

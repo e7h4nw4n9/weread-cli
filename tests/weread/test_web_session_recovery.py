@@ -26,7 +26,10 @@ async def read_metadata(client: httpx.AsyncClient) -> dict[str, object]:
 
 
 @pytest.mark.asyncio
-async def test_rotation_recovers_concurrent_reads_once(tmp_path: Path) -> None:
+@pytest.mark.parametrize("renewal", [{"succ": 1}, {"errCode": -12013}])
+async def test_rotation_recovers_concurrent_reads_once(
+    tmp_path: Path, renewal: dict[str, int]
+) -> None:
     """同时拒绝的读取共享一次续期，重试携带轮换后的认证。"""
     renewals = 0
     old_reads = 0
@@ -38,7 +41,7 @@ async def test_rotation_recovers_concurrent_reads_once(tmp_path: Path) -> None:
         if request.url.path.endswith("renewal"):
             renewals += 1
             return httpx.Response(
-                200, json={"succ": 1}, headers={"set-cookie": "wr_skey=fresh; Path=/; Secure"}
+                200, json=renewal, headers={"set-cookie": "wr_skey=fresh; Path=/; Secure"}
             )
         if request.url.path.endswith("apikeyGet"):
             return httpx.Response(200, json={"validKey": True})
@@ -117,3 +120,22 @@ async def test_network_error_does_not_trigger_authentication_requests(tmp_path: 
         await provider._read_web(read_metadata, "/web/book/chapterInfos")
     assert not isinstance(failure.value, WebSessionExpired)
     assert paths == ["/web/book/chapterInfos"]
+
+
+async def test_explicitly_expired_read_session_does_not_renew(tmp_path: Path) -> None:
+    """正文明确返回 -2013 时直接报告失效，仅发送原请求。"""
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """request 只允许访问章节元数据。"""
+        assert request.url.path == "/web/book/chapterInfos"
+        return httpx.Response(200, json={"errCode": -2013})
+
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="old"), httpx.MockTransport(respond), tmp_path
+    )
+    try:
+        with pytest.raises(WebSessionExpired) as error:
+            await provider._read_web(read_metadata, "/web/book/chapterInfos")
+        assert error.value.code == -2013
+    finally:
+        await provider.aclose()
