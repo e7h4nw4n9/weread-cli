@@ -5,7 +5,7 @@ from time import monotonic
 
 import pytest
 
-from weread_tui.sync.exit_queue import BookExitSyncQueue
+from weread_cli.sync.exit_queue import BookExitSyncQueue
 
 
 async def test_same_book_serializes_inflight_and_queued_jobs_while_other_books_run_concurrently() -> (

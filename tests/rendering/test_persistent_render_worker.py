@@ -10,8 +10,8 @@ import pypdfium2 as pdfium  # type: ignore[import-untyped]
 import pytest
 from PIL import Image
 
-from weread_tui.reading.source_positions import prepare_document
-from weread_tui.rendering.graphics_render import (
+from weread_cli.reading.source_positions import prepare_document
+from weread_cli.rendering.graphics_render import (
     RenderError,
     RenderSession,
     RenderWorkerProcess,
@@ -26,7 +26,7 @@ async def test_persistent_worker_handles_multiple_requests_and_exits_cleanly_on_
     process = await asyncio.create_subprocess_exec(
         sys.executable,
         "-m",
-        "weread_tui.rendering.render_worker",
+        "weread_cli.rendering.render_worker",
         "--persistent",
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
@@ -78,7 +78,7 @@ async def test_oneshot_worker_keeps_legacy_stdin_contract(tmp_path: Path) -> Non
     process = await asyncio.create_subprocess_exec(
         sys.executable,
         "-m",
-        "weread_tui.rendering.render_worker",
+        "weread_cli.rendering.render_worker",
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
@@ -121,7 +121,7 @@ async def test_persistent_paginate_slices_target_anchor_page_without_writing_ful
     process = await asyncio.create_subprocess_exec(
         sys.executable,
         "-m",
-        "weread_tui.rendering.render_worker",
+        "weread_cli.rendering.render_worker",
         "--persistent",
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
@@ -236,7 +236,7 @@ async def test_persistent_paginate_landing_end_renders_last_page_only(tmp_path: 
     process = await asyncio.create_subprocess_exec(
         sys.executable,
         "-m",
-        "weread_tui.rendering.render_worker",
+        "weread_cli.rendering.render_worker",
         "--persistent",
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,

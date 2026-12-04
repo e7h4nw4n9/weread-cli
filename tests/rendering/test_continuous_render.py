@@ -5,8 +5,8 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from weread_tui.reading.source_positions import prepare_document
-from weread_tui.rendering.graphics_render import RenderSession
+from weread_cli.reading.source_positions import prepare_document
+from weread_cli.rendering.graphics_render import RenderSession
 
 
 @pytest.mark.parametrize(

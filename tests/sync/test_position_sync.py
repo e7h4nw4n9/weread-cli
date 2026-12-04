@@ -4,9 +4,9 @@ from pathlib import Path
 
 import pytest
 
-from weread_tui.core.models import Book, Chapter, ChapterDocument
-from weread_tui.reading.source_positions import prepare_document
-from weread_tui.storage.progress import ProgressStore
+from weread_cli.core.models import Book, Chapter, ChapterDocument
+from weread_cli.reading.source_positions import prepare_document
+from weread_cli.storage.progress import ProgressStore
 
 
 def test_pending_position_is_atomic_coalesced_and_account_scoped(tmp_path: Path) -> None:
@@ -38,10 +38,10 @@ async def test_position_write_uses_real_context_and_persists_verified_receipt(
 
     import httpx
 
-    from weread_tui.account.credentials import Credentials
-    from weread_tui.sync.position_sync import PositionSync
-    from weread_tui.weread.chapter_protocol import encode_id
-    from weread_tui.weread.provider import WereadProvider
+    from weread_cli.account.credentials import Credentials
+    from weread_cli.sync.position_sync import PositionSync
+    from weread_cli.weread.chapter_protocol import encode_id
+    from weread_cli.weread.provider import WereadProvider
 
     stamp = time.time() - 30
     cloud: dict[str, int | float] = {
@@ -85,7 +85,7 @@ async def test_position_write_uses_real_context_and_persists_verified_receipt(
         return httpx.Response(200, json={"succ": 1})
 
     # 网关的真实路径以生产常量为准；HTTP 边界仍验证全部外发请求。
-    from weread_tui.weread.constants import GATEWAY
+    from weread_cli.weread.constants import GATEWAY
 
     transport = httpx.MockTransport(
         lambda request: (
@@ -108,7 +108,7 @@ async def test_position_write_uses_real_context_and_persists_verified_receipt(
     assert len(writes) == 1 and store.pending_position("reader", "1") is None
     assert store.load("reader", "1").updated_at == stamp  # type: ignore[union-attr]
     assert ProgressStore(store.path).sync_receipt("reader", "1") is not None
-    from weread_tui.reading.reading_resume import select_resume
+    from weread_cli.reading.reading_resume import select_resume
 
     plan = await select_resume(provider, ProgressStore(store.path), document.book)
     assert plan is not None and plan.position.updated_at == stamp
@@ -122,10 +122,10 @@ async def test_unknown_write_is_reconciled_after_restart_without_replay(tmp_path
 
     import httpx
 
-    from weread_tui.account.credentials import Credentials
-    from weread_tui.sync.position_sync import PositionSync
-    from weread_tui.weread.constants import GATEWAY
-    from weread_tui.weread.provider import WereadProvider
+    from weread_cli.account.credentials import Credentials
+    from weread_cli.sync.position_sync import PositionSync
+    from weread_cli.weread.constants import GATEWAY
+    from weread_cli.weread.provider import WereadProvider
 
     document = ChapterDocument(Book("reader", "1", "书"), Chapter("2", "章"), "甲乙丙", "txt")
     stamp = time.time() - 30
@@ -184,9 +184,9 @@ async def test_unmatched_unknown_is_not_replayed_and_newer_cloud_wins(tmp_path: 
 
     import httpx
 
-    from weread_tui.account.credentials import Credentials
-    from weread_tui.sync.position_sync import PositionSync
-    from weread_tui.weread.provider import WereadProvider
+    from weread_cli.account.credentials import Credentials
+    from weread_cli.sync.position_sync import PositionSync
+    from weread_cli.weread.provider import WereadProvider
 
     document = ChapterDocument(Book("reader", "1", "书"), Chapter("2", "章"), "甲乙丙", "txt")
     stamp = time.time() - 30
@@ -241,9 +241,9 @@ async def test_newer_cross_chapter_cloud_position_is_adopted_without_writing(
 
     import httpx
 
-    from weread_tui.account.credentials import Credentials
-    from weread_tui.sync.position_sync import PositionSync
-    from weread_tui.weread.provider import WereadProvider
+    from weread_cli.account.credentials import Credentials
+    from weread_cli.sync.position_sync import PositionSync
+    from weread_cli.weread.provider import WereadProvider
 
     stamp = time.time() - 50
     book = Book("reader", "1", "书")
@@ -288,11 +288,11 @@ async def test_unknown_new_position_does_not_restore_own_old_upload(tmp_path: Pa
 
     import httpx
 
-    from weread_tui.account.credentials import Credentials
-    from weread_tui.sync.models import CloudProgress
-    from weread_tui.sync.policy import cloud_fingerprint
-    from weread_tui.sync.position_sync import PositionSync
-    from weread_tui.weread.provider import WereadProvider
+    from weread_cli.account.credentials import Credentials
+    from weread_cli.sync.models import CloudProgress
+    from weread_cli.sync.policy import cloud_fingerprint
+    from weread_cli.sync.position_sync import PositionSync
+    from weread_cli.weread.provider import WereadProvider
 
     document = ChapterDocument(Book("reader", "1", "书"), Chapter("2", "章"), "甲乙丙", "txt")
     stamp = time.time()
@@ -346,10 +346,10 @@ async def test_position_sync_logs_outcomes_and_failures_by_level(
 
     import httpx
 
-    from weread_tui.account.credentials import Credentials
-    from weread_tui.core import diagnostics
-    from weread_tui.sync.position_sync import PositionSync
-    from weread_tui.weread.provider import WereadProvider
+    from weread_cli.account.credentials import Credentials
+    from weread_cli.core import diagnostics
+    from weread_cli.sync.position_sync import PositionSync
+    from weread_cli.weread.provider import WereadProvider
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     assert diagnostics.configure(level="debug")
@@ -441,7 +441,7 @@ async def test_position_sync_logs_outcomes_and_failures_by_level(
     adopt_sync.record(document, prepared.anchor_from_source(1), updated_at=stamp - 30)
     await adopt_sync.sync()
 
-    content = (tmp_path / ".local/state/weread-tui/weread.log").read_text()
+    content = (tmp_path / ".local/state/weread-cli/weread.log").read_text()
     for sensitive in ("隐私书名", "隐私章节", "secret-skey", "secret-key", "secret-net"):
         assert sensitive not in content
     level_stages = {
@@ -468,14 +468,14 @@ async def test_position_sync_accepts_rotated_image_url_and_legacy_pending_anchor
 
     import httpx
 
-    from weread_tui.account.credentials import Credentials
-    from weread_tui.core.positions import ContentAnchor
-    from weread_tui.storage.reading_time import TimeInterval
-    from weread_tui.sync.position_sync import PositionSync
-    from weread_tui.weread.chapter_protocol import encode_id
-    from weread_tui.weread.constants import GATEWAY
-    from weread_tui.weread.provider import WereadProvider
-    from weread_tui.weread.write_protocol import utf16_length
+    from weread_cli.account.credentials import Credentials
+    from weread_cli.core.positions import ContentAnchor
+    from weread_cli.storage.reading_time import TimeInterval
+    from weread_cli.sync.position_sync import PositionSync
+    from weread_cli.weread.chapter_protocol import encode_id
+    from weread_cli.weread.constants import GATEWAY
+    from weread_cli.weread.provider import WereadProvider
+    from weread_cli.weread.write_protocol import utf16_length
 
     cached_source = (
         "<html><body><p>前文</p>"
@@ -616,12 +616,12 @@ async def test_position_sync_reuses_provider_shared_web_client(
 
     import httpx
 
-    from weread_tui.account.credentials import Credentials
-    from weread_tui.sync.position_sync import PositionSync
-    from weread_tui.weread import client as client_module
-    from weread_tui.weread import provider as provider_module
-    from weread_tui.weread.constants import GATEWAY
-    from weread_tui.weread.provider import WereadProvider
+    from weread_cli.account.credentials import Credentials
+    from weread_cli.sync.position_sync import PositionSync
+    from weread_cli.weread import client as client_module
+    from weread_cli.weread import provider as provider_module
+    from weread_cli.weread.constants import GATEWAY
+    from weread_cli.weread.provider import WereadProvider
 
     created: list[httpx.AsyncClient] = []
     original_factory = client_module.create_web_client
@@ -694,11 +694,11 @@ async def test_on_demand_renewal_freshness_window_and_auth_retry_once(
 
     import httpx
 
-    from weread_tui.account.credentials import Credentials
-    from weread_tui.sync.position_sync import PositionSync
-    from weread_tui.weread import provider as provider_module
-    from weread_tui.weread.constants import GATEWAY
-    from weread_tui.weread.provider import WereadProvider
+    from weread_cli.account.credentials import Credentials
+    from weread_cli.sync.position_sync import PositionSync
+    from weread_cli.weread import provider as provider_module
+    from weread_cli.weread.constants import GATEWAY
+    from weread_cli.weread.provider import WereadProvider
 
     clock = 1000.0
     monkeypatch.setattr(provider_module, "monotonic", lambda: clock)
@@ -838,12 +838,12 @@ async def test_write_context_cache_concurrent_fetch_and_3_to_4_request_budget(
 
     import httpx
 
-    from weread_tui.account.credentials import Credentials
-    from weread_tui.sync import position_sync as sync_module
-    from weread_tui.sync.position_sync import PositionSync
-    from weread_tui.weread.chapter_protocol import encode_id
-    from weread_tui.weread.constants import GATEWAY
-    from weread_tui.weread.provider import WereadProvider
+    from weread_cli.account.credentials import Credentials
+    from weread_cli.sync import position_sync as sync_module
+    from weread_cli.sync.position_sync import PositionSync
+    from weread_cli.weread.chapter_protocol import encode_id
+    from weread_cli.weread.constants import GATEWAY
+    from weread_cli.weread.provider import WereadProvider
 
     wall_clock = time.time()
     monkeypatch.setattr(sync_module, "time", lambda: wall_clock)
@@ -984,11 +984,11 @@ async def test_concurrent_first_writes_share_one_renewal_and_stale_retry_is_abor
 
     import httpx
 
-    from weread_tui.account.credentials import Credentials
-    from weread_tui.sync.position_sync import PositionSync
-    from weread_tui.weread.chapter_protocol import encode_id
-    from weread_tui.weread.constants import GATEWAY
-    from weread_tui.weread.provider import WereadProvider
+    from weread_cli.account.credentials import Credentials
+    from weread_cli.sync.position_sync import PositionSync
+    from weread_cli.weread.chapter_protocol import encode_id
+    from weread_cli.weread.constants import GATEWAY
+    from weread_cli.weread.provider import WereadProvider
 
     stamp = time.time() - 30
     clouds: dict[str, dict[str, int | float]] = {
@@ -1082,10 +1082,10 @@ async def test_stale_attempt_without_pending_adopts_newer_cloud_after_online_ver
 
     import httpx
 
-    from weread_tui.account.credentials import Credentials
-    from weread_tui.sync.models import PendingPosition
-    from weread_tui.sync.position_sync import PositionSync
-    from weread_tui.weread.provider import WereadProvider
+    from weread_cli.account.credentials import Credentials
+    from weread_cli.sync.models import PendingPosition
+    from weread_cli.sync.position_sync import PositionSync
+    from weread_cli.weread.provider import WereadProvider
 
     book = Book("reader", "1", "书")
     local_doc = ChapterDocument(book, Chapter("2", "旧章"), "甲乙丙", "txt")
@@ -1147,11 +1147,11 @@ async def test_stale_attempt_superseded_by_newer_position_new_time_or_manual_wit
 
     import httpx
 
-    from weread_tui.account.credentials import Credentials
-    from weread_tui.storage.reading_time import TimeInterval
-    from weread_tui.sync.models import PendingPosition
-    from weread_tui.sync.position_sync import PositionSync
-    from weread_tui.weread.provider import WereadProvider
+    from weread_cli.account.credentials import Credentials
+    from weread_cli.storage.reading_time import TimeInterval
+    from weread_cli.sync.models import PendingPosition
+    from weread_cli.sync.position_sync import PositionSync
+    from weread_cli.weread.provider import WereadProvider
 
     book = Book("reader", "1", "书")
     doc1 = ChapterDocument(book, Chapter("2", "章2"), "甲乙丙丁戊己庚辛", "txt")
@@ -1180,7 +1180,7 @@ async def test_stale_attempt_superseded_by_newer_position_new_time_or_manual_wit
         if request.url.path == "/web/getConfig":
             return httpx.Response(200, json={"token": "timing-token"})
         if request.method == "GET":
-            from weread_tui.weread.chapter_protocol import encode_id
+            from weread_cli.weread.chapter_protocol import encode_id
 
             uid = "3" if request.url.path.endswith(f"k{encode_id('3')}") else "2"
             idx = 2 if uid == "3" else 1
@@ -1292,10 +1292,10 @@ async def test_legacy_database_stale_cross_chapter_attempt_self_heals_without_mi
 
     import httpx
 
-    from weread_tui.account.credentials import Credentials
-    from weread_tui.sync.models import PendingPosition
-    from weread_tui.sync.position_sync import PositionSync
-    from weread_tui.weread.provider import WereadProvider
+    from weread_cli.account.credentials import Credentials
+    from weread_cli.sync.models import PendingPosition
+    from weread_cli.sync.position_sync import PositionSync
+    from weread_cli.weread.provider import WereadProvider
 
     book = Book("reader", "3300083732", "书")
     ch31 = ChapterDocument(book, Chapter("31", "章31"), "甲乙丙丁戊己庚辛", "txt")
@@ -1373,9 +1373,9 @@ async def test_confirmed_write_readback_lag_rechecks_once_after_300ms_and_unknow
 
     import httpx
 
-    from weread_tui.account.credentials import Credentials
-    from weread_tui.sync.position_sync import PositionSync
-    from weread_tui.weread.provider import WereadProvider
+    from weread_cli.account.credentials import Credentials
+    from weread_cli.sync.position_sync import PositionSync
+    from weread_cli.weread.provider import WereadProvider
 
     sleeps: list[float] = []
 
@@ -1513,10 +1513,10 @@ async def test_unconfirmed_and_superseded_logs_carry_sanitized_diagnostics_witho
 
     import httpx
 
-    from weread_tui.account.credentials import Credentials
-    from weread_tui.core import diagnostics
-    from weread_tui.sync.position_sync import PositionSync
-    from weread_tui.weread.provider import WereadProvider
+    from weread_cli.account.credentials import Credentials
+    from weread_cli.core import diagnostics
+    from weread_cli.sync.position_sync import PositionSync
+    from weread_cli.weread.provider import WereadProvider
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     assert diagnostics.configure(level="warning")
@@ -1584,7 +1584,7 @@ async def test_unconfirmed_and_superseded_logs_carry_sanitized_diagnostics_witho
     await sync.sync()
     await provider.aclose()
 
-    content = (tmp_path / ".local/state/weread-tui/weread.log").read_text()
+    content = (tmp_path / ".local/state/weread-cli/weread.log").read_text()
     for sensitive in (
         "隐私书名_SECRET",
         "隐私章节_SECRET",
@@ -1654,11 +1654,11 @@ async def test_blocked_position_unblocks_on_page_flip_chapter_switch_and_clears_
 
     import httpx
 
-    from weread_tui.account.credentials import Credentials
-    from weread_tui.sync.position_sync import PositionSync
-    from weread_tui.weread.chapter_protocol import encode_id
-    from weread_tui.weread.constants import GATEWAY
-    from weread_tui.weread.provider import WereadProvider
+    from weread_cli.account.credentials import Credentials
+    from weread_cli.sync.position_sync import PositionSync
+    from weread_cli.weread.chapter_protocol import encode_id
+    from weread_cli.weread.constants import GATEWAY
+    from weread_cli.weread.provider import WereadProvider
 
     book = Book("reader", "1", "书")
     doc2 = ChapterDocument(book, Chapter("2", "二章"), "甲乙丙丁戊", "txt")
@@ -1769,11 +1769,11 @@ async def test_no_pending_stale_attempt_with_newer_blocked_local_uses_local_offs
 
     import httpx
 
-    from weread_tui.account.credentials import Credentials
-    from weread_tui.sync.models import PendingPosition
-    from weread_tui.sync.position_sync import PositionSync
-    from weread_tui.weread.constants import GATEWAY
-    from weread_tui.weread.provider import WereadProvider
+    from weread_cli.account.credentials import Credentials
+    from weread_cli.sync.models import PendingPosition
+    from weread_cli.sync.position_sync import PositionSync
+    from weread_cli.weread.constants import GATEWAY
+    from weread_cli.weread.provider import WereadProvider
 
     book = Book("reader", "1", "书")
     # 故意标记 from_cache=True：若阻塞检查误用旧 attempt.offset 漏判，
@@ -1831,12 +1831,12 @@ async def test_write_context_initializes_pc_without_future_offset_and_keeps_pc_f
 
     import httpx
 
-    from weread_tui.account.credentials import Credentials
-    from weread_tui.storage.reading_time import TimeInterval
-    from weread_tui.sync import position_sync as sync_module
-    from weread_tui.sync.position_sync import PositionSync
-    from weread_tui.weread.chapter_protocol import encode_id
-    from weread_tui.weread.provider import WereadProvider
+    from weread_cli.account.credentials import Credentials
+    from weread_cli.storage.reading_time import TimeInterval
+    from weread_cli.sync import position_sync as sync_module
+    from weread_cli.sync.position_sync import PositionSync
+    from weread_cli.weread.chapter_protocol import encode_id
+    from weread_cli.weread.provider import WereadProvider
 
     book = Book("reader", "1", "书")
     doc = ChapterDocument(book, Chapter("2", "二章"), "甲乙丙丁戊己庚辛壬癸", "txt")
@@ -1915,11 +1915,11 @@ async def test_same_page_lagged_readback_update_time_does_not_write_stale_receip
 
     import httpx
 
-    from weread_tui.account.credentials import Credentials
-    from weread_tui.storage.reading_time import TimeInterval
-    from weread_tui.sync import position_sync as sync_module
-    from weread_tui.sync.position_sync import PositionSync
-    from weread_tui.weread.provider import WereadProvider
+    from weread_cli.account.credentials import Credentials
+    from weread_cli.storage.reading_time import TimeInterval
+    from weread_cli.sync import position_sync as sync_module
+    from weread_cli.sync.position_sync import PositionSync
+    from weread_cli.weread.provider import WereadProvider
 
     async def fast_sleep(_delay: float) -> None:
         """跳过退避复核真实等待。"""
@@ -2023,11 +2023,11 @@ async def test_same_anchor_newer_cloud_adopts_in_place_without_reload_and_upload
 
     import httpx
 
-    from weread_tui.account.credentials import Credentials
-    from weread_tui.storage.reading_time import TimeInterval
-    from weread_tui.sync import position_sync as sync_module
-    from weread_tui.sync.position_sync import PositionSync
-    from weread_tui.weread.provider import WereadProvider
+    from weread_cli.account.credentials import Credentials
+    from weread_cli.storage.reading_time import TimeInterval
+    from weread_cli.sync import position_sync as sync_module
+    from weread_cli.sync.position_sync import PositionSync
+    from weread_cli.weread.provider import WereadProvider
 
     book = Book("reader", "1", "书")
     doc = ChapterDocument(book, Chapter("2", "二章"), "甲乙丙丁戊己庚辛", "txt")
@@ -2111,11 +2111,11 @@ async def test_unconfirmed_and_unknown_time_logs_include_sanitized_context_diagn
 
     import httpx
 
-    from weread_tui.account.credentials import Credentials
-    from weread_tui.core import diagnostics
-    from weread_tui.storage.reading_time import TimeInterval
-    from weread_tui.sync.position_sync import PositionSync
-    from weread_tui.weread.provider import WereadProvider
+    from weread_cli.account.credentials import Credentials
+    from weread_cli.core import diagnostics
+    from weread_cli.storage.reading_time import TimeInterval
+    from weread_cli.sync.position_sync import PositionSync
+    from weread_cli.weread.provider import WereadProvider
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     assert diagnostics.configure(level="warning")
@@ -2180,7 +2180,7 @@ async def test_unconfirmed_and_unknown_time_logs_include_sanitized_context_diagn
     assert outcome.time_status == "unknown"
     await provider.aclose()
 
-    content = (tmp_path / ".local/state/weread-tui/weread.log").read_text()
+    content = (tmp_path / ".local/state/weread-cli/weread.log").read_text()
     for secret in (
         "SECRET_PSVTS_DIAG",
         "SECRET_TOKEN_DIAG",

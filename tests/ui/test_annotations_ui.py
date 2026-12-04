@@ -11,17 +11,17 @@ from textual.app import App
 from textual.pilot import Pilot
 from textual.widgets import Static
 
-from weread_tui.account.account import AccountService
-from weread_tui.account.credentials import Credentials, CredentialStore
-from weread_tui.core.models import Book, Chapter, ChapterDocument
-from weread_tui.reading.reading_clock import ReadingClock
-from weread_tui.storage.progress import ProgressStore
-from weread_tui.sync.position_sync import PositionSync
-from weread_tui.terminal.terminal import TerminalCapabilities
-from weread_tui.ui.annotation_modal import AnnotationModal
-from weread_tui.ui.graphics_screen import GraphicsScreen
-from weread_tui.ui.navigation import VimScroll, build_help_sections
-from weread_tui.weread.provider import WereadProvider
+from weread_cli.account.account import AccountService
+from weread_cli.account.credentials import Credentials, CredentialStore
+from weread_cli.core.models import Book, Chapter, ChapterDocument
+from weread_cli.reading.reading_clock import ReadingClock
+from weread_cli.storage.progress import ProgressStore
+from weread_cli.sync.position_sync import PositionSync
+from weread_cli.terminal.terminal import TerminalCapabilities
+from weread_cli.ui.annotation_modal import AnnotationModal
+from weread_cli.ui.graphics_screen import GraphicsScreen
+from weread_cli.ui.navigation import VimScroll, build_help_sections
+from weread_cli.weread.provider import WereadProvider
 
 
 def _make_provider(tmp_path: Path) -> WereadProvider:
@@ -358,9 +358,9 @@ async def test_repeated_annotation_popups_do_not_leak_kitty_storage_or_evict_boo
     from textual_image.renderable import tgp as tgp_mod
     from textual_image.widget import TGPImage
 
-    from weread_tui.ui import annotation_overlay as ao_mod
-    from weread_tui.ui import continuous_pages as cp_mod
-    from weread_tui.ui import cursor_overlay as co_mod
+    from weread_cli.ui import annotation_overlay as ao_mod
+    from weread_cli.ui import continuous_pages as cp_mod
+    from weread_cli.ui import cursor_overlay as co_mod
 
     monkeypatch.setattr(cp_mod, "Image", TGPImage)
     monkeypatch.setattr(ao_mod, "Image", TGPImage)

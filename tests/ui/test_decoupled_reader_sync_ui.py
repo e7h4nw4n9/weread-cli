@@ -16,16 +16,16 @@ from textual.widgets import Static
 from textual_image._terminal import CellSize, get_cell_size
 from textual_image.renderable.tgp import Image as TGPRenderable
 
-from weread_tui.account.account import AccountService
-from weread_tui.account.credentials import Credentials, CredentialStore
-from weread_tui.reading.reading_clock import ReadingClock
-from weread_tui.storage.progress import ProgressStore
-from weread_tui.terminal import terminal
-from weread_tui.ui.app import WereadApp
-from weread_tui.ui.graphics_screen import GraphicsScreen
-from weread_tui.ui.reader import ReaderScreen
-from weread_tui.ui.task_messages import MessageHost
-from weread_tui.weread.chapter_protocol import encode_id
+from weread_cli.account.account import AccountService
+from weread_cli.account.credentials import Credentials, CredentialStore
+from weread_cli.reading.reading_clock import ReadingClock
+from weread_cli.storage.progress import ProgressStore
+from weread_cli.terminal import terminal
+from weread_cli.ui.app import WereadApp
+from weread_cli.ui.graphics_screen import GraphicsScreen
+from weread_cli.ui.reader import ReaderScreen
+from weread_cli.ui.task_messages import MessageHost
+from weread_cli.weread.chapter_protocol import encode_id
 
 
 def _encode_chapter_parts(source: str) -> list[str]:
@@ -543,7 +543,7 @@ async def test_same_page_lagged_readback_does_not_reload_graphics_screen_or_drop
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """单端停留同页遇到 /book/getprogress 读回滞后时，后续同步不得触发 sync-cloud 整章重载或降级在线时长。"""
-    from weread_tui.sync import position_sync as sync_module
+    from weread_cli.sync import position_sync as sync_module
 
     class LaggingSamePageServer(MultiChapterSyncServer):
         """在第 2 次同页写回后模拟写后 3 次读回滞后返回旧 updateTime 的传输桩。"""

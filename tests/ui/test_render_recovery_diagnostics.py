@@ -6,10 +6,10 @@ from pathlib import Path
 import pytest
 from test_reader_lifecycle import reading_app, wait_for_page
 
-from weread_tui.core import diagnostics
-from weread_tui.core.models import ChapterDocument
-from weread_tui.weread.chapter_protocol import ContentError
-from weread_tui.weread.web_reader import WebSessionExpired
+from weread_cli.core import diagnostics
+from weread_cli.core.models import ChapterDocument
+from weread_cli.weread.chapter_protocol import ContentError
+from weread_cli.weread.web_reader import WebSessionExpired
 
 
 @pytest.mark.parametrize("scenario", ["stylesheet", "expired", "stale", "cancelled"])
@@ -22,7 +22,7 @@ async def test_recoverable_render_errors_log_only_current_failures(
     async with reading_app(tmp_path, monkeypatch, cloud={}) as (app, pilot, _store):
         page = await wait_for_page(app, pilot)
         assert diagnostics.configure()
-        log = tmp_path / ".local/state/weread-tui/weread.log"
+        log = tmp_path / ".local/state/weread-cli/weread.log"
         before = log.stat().st_size
         expired: list[bool] = []
         page.session_expired = lambda: expired.append(True)
@@ -70,13 +70,13 @@ async def test_resume_locate_failure_logs_render_locate_diagnostics(
     """source 覆盖云端与本地续读定位失败，均记录 render.locate 诊断且不泄露正文。"""
     from typing import Literal, cast
 
-    from weread_tui.core.positions import ContentAnchor
-    from weread_tui.reading.reading_resume import ResumePoint
+    from weread_cli.core.positions import ContentAnchor
+    from weread_cli.reading.reading_resume import ResumePoint
 
     async with reading_app(tmp_path, monkeypatch, cloud={}) as (app, pilot, _store):
         page = await wait_for_page(app, pilot)
         assert diagnostics.configure()
-        log = tmp_path / ".local/state/weread-tui/weread.log"
+        log = tmp_path / ".local/state/weread-cli/weread.log"
         before = log.stat().st_size
 
         dismissed: list[object] = []
@@ -106,13 +106,13 @@ async def test_render_completion_missing_images_and_page_failure_logging(
     """验证缺图告警、排版完成、重排、翻页帧与单页失败回滚均按级别记录且脱敏。"""
     import json
 
-    from weread_tui.rendering.graphics_render import RenderError
-    from weread_tui.weread.resources import ImageResources
+    from weread_cli.rendering.graphics_render import RenderError
+    from weread_cli.weread.resources import ImageResources
 
     async with reading_app(tmp_path, monkeypatch, cloud={}) as (app, pilot, _store):
         page = await wait_for_page(app, pilot)
         assert diagnostics.configure(level="debug")
-        log = tmp_path / ".local/state/weread-tui/weread.log"
+        log = tmp_path / ".local/state/weread-cli/weread.log"
         before = log.stat().st_size
 
         page.resources = None

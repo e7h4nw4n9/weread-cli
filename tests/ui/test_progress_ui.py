@@ -14,17 +14,17 @@ from textual.app import App
 from textual.pilot import Pilot
 from textual_image.renderable.tgp import Image as TGPRenderable
 
-from weread_tui.account.account import AccountService
-from weread_tui.account.credentials import Credentials, CredentialStore
-from weread_tui.core.models import Book, Chapter, ChapterDocument
-from weread_tui.reading.source_positions import prepare_document
-from weread_tui.storage.progress import ProgressStore
-from weread_tui.terminal import terminal
-from weread_tui.terminal.terminal import TerminalCapabilities
-from weread_tui.ui.app import WereadApp
-from weread_tui.ui.graphics_screen import GraphicsScreen
-from weread_tui.weread.chapter_protocol import encode_id
-from weread_tui.weread.provider import WereadProvider
+from weread_cli.account.account import AccountService
+from weread_cli.account.credentials import Credentials, CredentialStore
+from weread_cli.core.models import Book, Chapter, ChapterDocument
+from weread_cli.reading.source_positions import prepare_document
+from weread_cli.storage.progress import ProgressStore
+from weread_cli.terminal import terminal
+from weread_cli.terminal.terminal import TerminalCapabilities
+from weread_cli.ui.app import WereadApp
+from weread_cli.ui.graphics_screen import GraphicsScreen
+from weread_cli.weread.chapter_protocol import encode_id
+from weread_cli.weread.provider import WereadProvider
 
 
 def sample_document(account_id: str = "reader", source: str | None = None) -> ChapterDocument:
@@ -269,7 +269,7 @@ async def test_legacy_raw_hash_progress_resumes_without_warning_and_rejects_out_
     tmp_path: Path,
 ) -> None:
     """升级后首次打开旧版原始字节哈希本地记录可无缝定位并规范化；片段越界仍明确提示并保留旧记录。"""
-    from weread_tui.core.positions import ContentAnchor
+    from weread_cli.core.positions import ContentAnchor
 
     body = "".join(f"<p>第{index}段旧版锚点续读正文甲乙丙丁戊己庚辛。</p>" for index in range(120))
     source = (
@@ -295,7 +295,7 @@ async def test_legacy_raw_hash_progress_resumes_without_warning_and_rejects_out_
         assert screen.session.page_map.locate(target) == screen.current_page
         assert screen.current_page > 0
         # 触发视口回退时，reading_anchor 仍保持规范化版本，不会退回未规范化旧锚点导致 PositionError。
-        from weread_tui.ui.continuous_pages import ContinuousPages
+        from weread_cli.ui.continuous_pages import ContinuousPages
 
         screen.on_continuous_pages_frame_changed(
             ContinuousPages.FrameChanged(
@@ -329,9 +329,9 @@ async def test_force_refresh_preserves_position_with_rotated_image_and_legacy_re
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """强刷遇动态图片地址轮换以及恢复点携带旧版哈希时，均能准确留位且不误报正文变化。"""
-    from weread_tui.core.positions import ContentAnchor
-    from weread_tui.reading.reading_resume import ResumePoint
-    from weread_tui.ui.reader import ReaderScreen
+    from weread_cli.core.positions import ContentAnchor
+    from weread_cli.reading.reading_resume import ResumePoint
+    from weread_cli.ui.reader import ReaderScreen
 
     monkeypatch.setattr(terminal, "Image", TGPRenderable)
     body = "".join(f"<p>第{index}段强刷定位测试甲乙丙丁戊己庚辛。</p>" for index in range(120))

@@ -2,7 +2,7 @@
 
 **状态：** deferred
 
-**位置：** `src/weread_tui/rendering/layout_positions.py`
+**位置：** `src/weread_cli/rendering/layout_positions.py`
 
 ## 复现
 

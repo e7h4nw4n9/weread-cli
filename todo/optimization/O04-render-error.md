@@ -2,7 +2,7 @@
 
 **状态：** deferred
 
-**位置：** `src/weread_tui/ui/graphics_screen.py`
+**位置：** `src/weread_cli/ui/graphics_screen.py`
 
 ## 复现
 

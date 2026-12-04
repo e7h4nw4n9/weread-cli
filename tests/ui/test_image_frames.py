@@ -5,8 +5,8 @@ from typing import Any
 
 from textual.app import App
 
-from weread_tui.core.positions import PageMap, PageSpan
-from weread_tui.ui.continuous_pages import ContinuousPages
+from weread_cli.core.positions import PageMap, PageSpan
+from weread_cli.ui.continuous_pages import ContinuousPages
 
 
 async def test_frame_reports_only_loaded_visible_real_images(monkeypatch: Any) -> None:

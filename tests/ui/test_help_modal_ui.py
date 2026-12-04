@@ -14,25 +14,25 @@ from textual.widgets import Footer, Header, ListView, Static
 from textual_image._terminal import CellSize, get_cell_size
 from textual_image.renderable.tgp import Image as TGPRenderable
 
-from weread_tui.account.account import AccountService
-from weread_tui.account.credentials import Credentials, CredentialStore
-from weread_tui.storage.progress import ProgressStore
-from weread_tui.terminal import terminal
-from weread_tui.ui.app import WereadApp
-from weread_tui.ui.catalogue import CatalogueScreen
-from weread_tui.ui.graphics_screen import GraphicsScreen
-from weread_tui.ui.help_screen import HelpScreen
-from weread_tui.ui.library import LibraryScreen
-from weread_tui.ui.navigation import (
+from weread_cli.account.account import AccountService
+from weread_cli.account.credentials import Credentials, CredentialStore
+from weread_cli.storage.progress import ProgressStore
+from weread_cli.terminal import terminal
+from weread_cli.ui.app import WereadApp
+from weread_cli.ui.catalogue import CatalogueScreen
+from weread_cli.ui.graphics_screen import GraphicsScreen
+from weread_cli.ui.help_screen import HelpScreen
+from weread_cli.ui.library import LibraryScreen
+from weread_cli.ui.navigation import (
     CATALOGUE_BINDINGS,
     GRAPHICS_BINDINGS,
     LIBRARY_BINDINGS,
     VimScroll,
     build_help_sections,
 )
-from weread_tui.ui.reader import ReaderScreen
-from weread_tui.ui.search import SearchBar
-from weread_tui.weread.chapter_protocol import encode_id
+from weread_cli.ui.reader import ReaderScreen
+from weread_cli.ui.search import SearchBar
+from weread_cli.weread.chapter_protocol import encode_id
 
 
 async def _wait_for_page(app: WereadApp, pilot: Pilot[None]) -> GraphicsScreen:

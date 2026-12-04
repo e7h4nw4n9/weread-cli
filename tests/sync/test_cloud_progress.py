@@ -5,14 +5,14 @@ import json
 import httpx
 import pytest
 
-from weread_tui.account.credentials import Credentials
-from weread_tui.core.models import Book, Chapter, ChapterDocument
-from weread_tui.core.positions import ContentAnchor, PositionError
-from weread_tui.reading.cloud_positions import cloud_anchor
-from weread_tui.reading.source_positions import prepare_document
-from weread_tui.sync.models import CloudProgress, ReadingProgress
-from weread_tui.sync.policy import choose_progress
-from weread_tui.weread.provider import WereadProvider
+from weread_cli.account.credentials import Credentials
+from weread_cli.core.models import Book, Chapter, ChapterDocument
+from weread_cli.core.positions import ContentAnchor, PositionError
+from weread_cli.reading.cloud_positions import cloud_anchor
+from weread_cli.reading.source_positions import prepare_document
+from weread_cli.sync.models import CloudProgress, ReadingProgress
+from weread_cli.sync.policy import choose_progress
+from weread_cli.weread.provider import WereadProvider
 
 
 @pytest.mark.parametrize(

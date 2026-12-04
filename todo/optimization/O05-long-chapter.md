@@ -2,7 +2,7 @@
 
 **状态：** done
 
-**位置：** `src/weread_tui/reading/source_positions.py`、`src/weread_tui/core/positions.py`、`src/weread_tui/sync/position_sync.py`
+**位置：** `src/weread_cli/reading/source_positions.py`、`src/weread_cli/core/positions.py`、`src/weread_cli/sync/position_sync.py`
 
 ## 复现
 

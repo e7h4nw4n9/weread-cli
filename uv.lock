@@ -1380,7 +1380,7 @@ wheels = [
 ]
 
 [[package]]
-name = "weread-tui"
+name = "weread-cli"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [

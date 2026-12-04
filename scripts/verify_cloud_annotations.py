@@ -18,10 +18,10 @@ from cloud_probe import (
     save_report,
 )
 
-from weread_tui.account.credentials import CredentialStore
-from weread_tui.weread.client import create_web_client
-from weread_tui.weread.write_client import WriteClient, matching_account
-from weread_tui.weread.write_protocol import WriteContext
+from weread_cli.account.credentials import CredentialStore
+from weread_cli.weread.client import create_web_client
+from weread_cli.weread.write_client import WriteClient, matching_account
+from weread_cli.weread.write_protocol import WriteContext
 
 JOURNAL = "annotation-probe-session.json"
 REPORT = "annotation-probe-report.json"

@@ -2,7 +2,7 @@
 
 import pytest
 
-from weread_tui.rendering.book_style import normalize_inline_style, normalize_stylesheet
+from weread_cli.rendering.book_style import normalize_inline_style, normalize_stylesheet
 
 
 @pytest.mark.parametrize(

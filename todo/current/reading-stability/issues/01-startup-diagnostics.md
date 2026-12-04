@@ -7,7 +7,7 @@
 **状态：** implemented-awaiting-local-acceptance
 
 - [ ] 普通启动成功静默，失败输出原因和解决办法；doctor 保留完整诊断，帮助命令保持轻量。
-- [ ] 所有模式记录错误，debug 增加阶段及耗时；日志位于 ~/.local/state/weread-tui/weread.log，5 MiB 轮转并保留三个备份。
+- [ ] 所有模式记录错误，debug 增加阶段及耗时；日志位于 ~/.local/state/weread-cli/weread.log，5 MiB 轮转并保留三个备份。
 - [ ] 区分渲染进程创建失败、异常返回、无输出、坏结果、退出码和信号；正常取消不记故障。
 - [ ] 日志创建、写入、轮转失败或 stderr 不可用时不替换业务异常、不打断可继续的阅读，最多提醒一次。
 - [ ] 仅保存安全元数据和堆栈位置，不保存正文、凭据、原始请求、未经筛选的 stderr 或异常局部变量。

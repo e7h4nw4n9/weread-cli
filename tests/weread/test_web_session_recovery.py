@@ -6,9 +6,9 @@ from pathlib import Path
 import httpx
 import pytest
 
-from weread_tui.account.credentials import Credentials
-from weread_tui.weread.provider import WereadProvider
-from weread_tui.weread.web_reader import (
+from weread_cli.account.credentials import Credentials
+from weread_cli.weread.provider import WereadProvider
+from weread_cli.weread.web_reader import (
     ChapterUnavailable,
     WebSessionExpired,
     check_response,

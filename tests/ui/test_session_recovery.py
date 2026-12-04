@@ -9,9 +9,9 @@ import pytest
 from PIL import Image
 from test_position_sync_ui import CloudServer, open_page, sync_app
 
-from weread_tui.ui.graphics_screen import GraphicsScreen
-from weread_tui.ui.library import LibraryScreen
-from weread_tui.ui.login import LoginScreen
+from weread_cli.ui.graphics_screen import GraphicsScreen
+from weread_cli.ui.library import LibraryScreen
+from weread_cli.ui.login import LoginScreen
 
 
 class RecoveryServer(CloudServer):

@@ -6,10 +6,10 @@ from pathlib import Path
 import pytest
 from test_reader_navigation import reading_app, wait_for_page
 
-from weread_tui.core.models import Book, Chapter, ChapterDocument
-from weread_tui.ui.reader import ReaderScreen
-from weread_tui.weread.chapter_protocol import ContentError
-from weread_tui.weread.provider import WereadProvider
+from weread_cli.core.models import Book, Chapter, ChapterDocument
+from weread_cli.ui.reader import ReaderScreen
+from weread_cli.weread.chapter_protocol import ContentError
+from weread_cli.weread.provider import WereadProvider
 
 
 @pytest.mark.parametrize("next_key,previous_key", [("l", "h"), ("right", "left"), ("space", "h")])

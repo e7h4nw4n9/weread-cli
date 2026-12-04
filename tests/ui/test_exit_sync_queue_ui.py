@@ -19,13 +19,13 @@ from textual.pilot import Pilot
 from textual_image._terminal import CellSize, get_cell_size
 from textual_image.renderable.tgp import Image as TGPRenderable
 
-from weread_tui.account.account import AccountService
-from weread_tui.account.credentials import Credentials, CredentialStore
-from weread_tui.storage.progress import ProgressStore
-from weread_tui.terminal import terminal
-from weread_tui.ui.app import WereadApp
-from weread_tui.ui.library import LibraryScreen
-from weread_tui.ui.reader import ReaderScreen
+from weread_cli.account.account import AccountService
+from weread_cli.account.credentials import Credentials, CredentialStore
+from weread_cli.storage.progress import ProgressStore
+from weread_cli.terminal import terminal
+from weread_cli.ui.app import WereadApp
+from weread_cli.ui.library import LibraryScreen
+from weread_cli.ui.reader import ReaderScreen
 
 
 class MultiBookExitServer(MultiChapterSyncServer):
@@ -52,7 +52,7 @@ class MultiBookExitServer(MultiChapterSyncServer):
         self.chapter_fetches: list[tuple[str, str]] = []
         self.book_ids = ("1", "2")
         self.encoded_books: dict[str, str] = {}
-        from weread_tui.weread.chapter_protocol import encode_id
+        from weread_cli.weread.chapter_protocol import encode_id
 
         for bid in self.book_ids:
             self.encoded_books[encode_id(bid)] = bid
@@ -227,7 +227,7 @@ async def test_escape_returns_to_library_immediately_without_killing_inflight_60
         # UI 零阻塞返回书架，且会话临时渲染 PDF/PNG 已立即销毁。
         assert elapsed < 1.0
         assert isinstance(app.screen, LibraryScreen)
-        render_root = tmp_path / ".cache" / "weread-tui" / "render"
+        render_root = tmp_path / ".cache" / "weread-cli" / "render"
         assert not list(render_root.rglob("*.pdf")) if render_root.exists() else True
         assert not list(render_root.rglob("*.png")) if render_root.exists() else True
         # 在途 60 秒同步仍存活未被强杀，且第二笔离书 5 秒同步必须等其完成后再发出。
@@ -323,9 +323,9 @@ async def test_library_pending_sync_skips_active_exit_book_and_other_book_opens_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """书架补传跳过在途离书书籍但照常补传其他书；打开异书不被前书离书任务阻塞。"""
-    from weread_tui.core.models import Book, Chapter, ChapterDocument
-    from weread_tui.reading.source_positions import prepare_document
-    from weread_tui.sync.position_sync import PositionSync
+    from weread_cli.core.models import Book, Chapter, ChapterDocument
+    from weread_cli.reading.source_positions import prepare_document
+    from weread_cli.sync.position_sync import PositionSync
 
     server = MultiBookExitServer()
     async with exit_sync_app(tmp_path, monkeypatch, server) as (app, pilot, store):
@@ -495,7 +495,7 @@ async def test_logout_and_session_expired_cancel_exit_queue_without_network_writ
     mode: str,
 ) -> None:
     """主动登出与网页会话失效取消全部在途离书联网任务并将未报时长仅本地保留，绝不发起联网写入。"""
-    from weread_tui.ui.session_recovery import SessionExpired
+    from weread_cli.ui.session_recovery import SessionExpired
 
     server = MultiBookExitServer()
     async with exit_sync_app(tmp_path, monkeypatch, server) as (app, pilot, store):
@@ -582,7 +582,7 @@ async def test_background_exit_sync_auth_expiry_on_library_triggers_credential_r
     """离书返回书架后，后台离书同步遇网页会话或 API Key 失效时更新状态、弹错并自动触发书架凭据修复流程。"""
     from textual.widgets import Static
 
-    from weread_tui.ui.login import ApiKeyScreen
+    from weread_cli.ui.login import ApiKeyScreen
 
     server = MultiBookExitServer()
     async with exit_sync_app(tmp_path, monkeypatch, server) as (app, pilot, _store):
@@ -639,7 +639,7 @@ async def test_background_exit_sync_auth_expiry_does_not_interrupt_another_open_
     kind: str,
 ) -> None:
     """后台离书同步遇认证失效时，若用户已打开另一本书阅读，仅更新账号状态并弹错，绝不打断当前阅读。"""
-    from weread_tui.ui.login import ApiKeyScreen
+    from weread_cli.ui.login import ApiKeyScreen
 
     server = MultiBookExitServer()
     async with exit_sync_app(tmp_path, monkeypatch, server) as (app, pilot, _store):

@@ -4,14 +4,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from weread_tui.account.account import AccountService
-from weread_tui.account.credentials import Credentials, CredentialStore
-from weread_tui.core.models import Book, Chapter, ChapterDocument
-from weread_tui.core.positions import ContentAnchor
-from weread_tui.reading.reading_clock import ReadingClock
-from weread_tui.storage.progress import ProgressStore
-from weread_tui.ui.reader import ReaderScreen
-from weread_tui.weread.provider import WereadProvider
+from weread_cli.account.account import AccountService
+from weread_cli.account.credentials import Credentials, CredentialStore
+from weread_cli.core.models import Book, Chapter, ChapterDocument
+from weread_cli.core.positions import ContentAnchor
+from weread_cli.reading.reading_clock import ReadingClock
+from weread_cli.storage.progress import ProgressStore
+from weread_cli.ui.reader import ReaderScreen
+from weread_cli.weread.provider import WereadProvider
 
 
 def test_reader_cross_chapter_checkpoint_and_debug(tmp_path: Path, monkeypatch: Any) -> None:
@@ -60,7 +60,7 @@ async def test_reader_rolls_fractional_remainder_rolls_back_presend_failure_and_
     import pytest
     from textual.app import App
 
-    from weread_tui.reading.source_positions import prepare_document
+    from weread_cli.reading.source_positions import prepare_document
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(ReaderScreen, "on_mount", lambda self: None)

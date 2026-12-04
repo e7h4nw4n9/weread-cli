@@ -2,7 +2,7 @@
 
 import pytest
 
-from weread_tui.reading.time_ledger import BookTimeLedger
+from weread_cli.reading.time_ledger import BookTimeLedger
 
 
 def test_online_integer_freeze_rolls_fractional_remainder_across_chapters() -> None:

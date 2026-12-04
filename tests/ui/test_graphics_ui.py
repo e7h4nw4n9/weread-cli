@@ -12,12 +12,12 @@ from textual import events
 from textual._xterm_parser import XTermParser
 from textual.app import App
 
-from weread_tui.account.account import AccountService
-from weread_tui.account.credentials import Credentials, CredentialStore
-from weread_tui.core.models import Book, Chapter, ChapterDocument
-from weread_tui.terminal.terminal import TerminalCapabilities
-from weread_tui.ui.graphics_screen import GraphicsScreen
-from weread_tui.weread.provider import WereadProvider
+from weread_cli.account.account import AccountService
+from weread_cli.account.credentials import Credentials, CredentialStore
+from weread_cli.core.models import Book, Chapter, ChapterDocument
+from weread_cli.terminal.terminal import TerminalCapabilities
+from weread_cli.ui.graphics_screen import GraphicsScreen
+from weread_cli.weread.provider import WereadProvider
 
 
 async def test_graphics_pages_can_turn_and_close(tmp_path: Path) -> None:

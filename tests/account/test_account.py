@@ -5,8 +5,8 @@ import asyncio
 import httpx
 import pytest
 
-from weread_tui.account.account import AccountService
-from weread_tui.account.credentials import Credentials, CredentialStore
+from weread_cli.account.account import AccountService
+from weread_cli.account.credentials import Credentials, CredentialStore
 
 
 @pytest.mark.parametrize("web_expired,key_expired", [(True, False), (False, True)])

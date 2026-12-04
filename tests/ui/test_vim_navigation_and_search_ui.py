@@ -6,12 +6,12 @@ import json
 import httpx
 from textual.widgets import Label, ListView, Static
 
-from weread_tui.account.account import AccountService
-from weread_tui.account.credentials import Credentials, CredentialStore
-from weread_tui.ui.app import WereadApp
-from weread_tui.ui.library import LibraryScreen
-from weread_tui.ui.reader import ReaderScreen
-from weread_tui.ui.search import SearchBar
+from weread_cli.account.account import AccountService
+from weread_cli.account.credentials import Credentials, CredentialStore
+from weread_cli.ui.app import WereadApp
+from weread_cli.ui.library import LibraryScreen
+from weread_cli.ui.reader import ReaderScreen
+from weread_cli.ui.search import SearchBar
 
 
 def _make_bookshelf_app(
@@ -122,7 +122,7 @@ async def test_vim_scroll_supports_vim_paging_half_paging_and_top_bottom() -> No
     """可复用滚动容器 VimScroll 支持 j/k、整页/半页与 G/gg 滚动。"""
     from textual.app import App, ComposeResult
 
-    from weread_tui.ui.navigation import VimScroll
+    from weread_cli.ui.navigation import VimScroll
 
     class _ScrollHarness(App[None]):
         """最小滚动测试宿主，用于验证可复用 VimScroll 的公开行为。"""

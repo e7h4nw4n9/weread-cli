@@ -8,9 +8,9 @@ from typing import Any
 import pytest
 from PIL import Image
 
-from weread_tui.reading.source_positions import prepare_document
-from weread_tui.rendering.graphics_render import RenderSession
-from weread_tui.rendering.session_render_cache import (
+from weread_cli.reading.source_positions import prepare_document
+from weread_cli.rendering.graphics_render import RenderSession
+from weread_cli.rendering.session_render_cache import (
     SessionRenderWorkspace,
     build_render_fingerprint,
 )

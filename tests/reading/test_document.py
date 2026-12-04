@@ -1,7 +1,7 @@
 """通过解析结果验证图文顺序与脚本隔离。"""
 
-from weread_tui.core.models import Book, Chapter, ChapterDocument
-from weread_tui.reading.document import ImageReference, parse_content
+from weread_cli.core.models import Book, Chapter, ChapterDocument
+from weread_cli.reading.document import ImageReference, parse_content
 
 
 def test_image_stays_between_its_surrounding_paragraphs() -> None:

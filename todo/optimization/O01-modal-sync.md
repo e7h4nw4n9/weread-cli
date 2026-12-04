@@ -2,7 +2,7 @@
 
 **状态：** deferred
 
-**位置：** `src/weread_tui/ui/reader.py`
+**位置：** `src/weread_cli/ui/reader.py`
 
 ## 复现
 

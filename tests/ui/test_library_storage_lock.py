@@ -9,10 +9,10 @@ from test_reader_lifecycle import reading_app, wait_for_page
 from textual.pilot import Pilot
 from textual.widgets import ListView
 
-from weread_tui.core import diagnostics
-from weread_tui.ui.app import WereadApp
-from weread_tui.ui.library import LibraryScreen
-from weread_tui.ui.reader import ReaderScreen
+from weread_cli.core import diagnostics
+from weread_cli.ui.app import WereadApp
+from weread_cli.ui.library import LibraryScreen
+from weread_cli.ui.reader import ReaderScreen
 
 
 async def wait_for_library(app: WereadApp, pilot: Pilot[None]) -> LibraryScreen:
@@ -52,7 +52,7 @@ async def test_library_survives_real_exclusive_lock_and_recovers_after_release(
             await pilot.press("escape")
             await wait_for_library(app, pilot)
         assert diagnostics.configure()
-        log = tmp_path / ".local/state/weread-tui/weread.log"
+        log = tmp_path / ".local/state/weread-cli/weread.log"
         before = log.stat().st_size
         writer = sqlite3.connect(store.path)
         writer.execute("BEGIN EXCLUSIVE")

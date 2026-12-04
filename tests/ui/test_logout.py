@@ -8,8 +8,8 @@ from test_position_sync_ui import open_page, sync_app
 from test_session_recovery import RecoveryServer
 from textual.widgets import Input
 
-from weread_tui.account.credentials import Credentials
-from weread_tui.ui.login import LoginScreen
+from weread_cli.account.credentials import Credentials
+from weread_cli.ui.login import LoginScreen
 
 
 async def test_palette_logout_keeps_progress_and_cancel_entry(

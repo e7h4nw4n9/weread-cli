@@ -7,10 +7,10 @@ import httpx
 import pytest
 from textual.widgets import Label
 
-from weread_tui.account.account import AccountService
-from weread_tui.account.credentials import Credentials, CredentialStore
-from weread_tui.ui.app import WereadApp
-from weread_tui.ui.library import LibraryScreen
+from weread_cli.account.account import AccountService
+from weread_cli.account.credentials import Credentials, CredentialStore
+from weread_cli.ui.app import WereadApp
+from weread_cli.ui.library import LibraryScreen
 
 
 async def test_saved_account_opens_bookshelf_without_welcome_or_button() -> None:
@@ -48,9 +48,9 @@ async def test_pinned_books_use_latest_real_reading_time_and_account_isolation(
 ) -> None:
     """tmp_path 隔离真实进度；置顶优先，更新时间不参与，缺失/同时间保留源顺序。"""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    from weread_tui.core.models import Book, Chapter, ChapterDocument
-    from weread_tui.core.positions import ContentAnchor
-    from weread_tui.storage.progress import ProgressStore
+    from weread_cli.core.models import Book, Chapter, ChapterDocument
+    from weread_cli.core.positions import ContentAnchor
+    from weread_cli.storage.progress import ProgressStore
 
     books = [
         {"bookId": "missing", "title": "缺时间", "updateTime": 999999},
@@ -92,8 +92,8 @@ async def test_offline_restore_keeps_only_own_cached_shelf(
     """account_id 区分缓存所有者；离线不强制扫码，也不显示其他账号缓存。"""
     from textual.widgets import Static
 
-    from weread_tui.storage.progress import ProgressStore
-    from weread_tui.weread.provider import WereadProvider
+    from weread_cli.storage.progress import ProgressStore
+    from weread_cli.weread.provider import WereadProvider
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     first = Credentials(vid="reader", skey="session", api_key="wrk-first")
@@ -143,9 +143,9 @@ async def test_return_from_reading_updates_sort_and_keeps_selected_book(
     from textual.widgets import ListView
     from textual_image.renderable.tgp import Image as TGPRenderable
 
-    from weread_tui.storage.progress import ProgressStore
-    from weread_tui.terminal import terminal
-    from weread_tui.ui.graphics_screen import GraphicsScreen
+    from weread_cli.storage.progress import ProgressStore
+    from weread_cli.terminal import terminal
+    from weread_cli.ui.graphics_screen import GraphicsScreen
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(terminal, "Image", TGPRenderable)
@@ -196,8 +196,8 @@ async def test_return_from_reading_updates_sort_and_keeps_selected_book(
     credentials.save(Credentials(vid="reader", skey="session", api_key="wrk-test"))
     progress = ProgressStore(tmp_path / "progress.sqlite3")
     if removed_chapter:
-        from weread_tui.core.models import Book, Chapter, ChapterDocument
-        from weread_tui.core.positions import ContentAnchor
+        from weread_cli.core.models import Book, Chapter, ChapterDocument
+        from weread_cli.core.positions import ContentAnchor
 
         old_document = ChapterDocument(
             Book("reader", "2", "刚读的书"), Chapter("removed", "旧章"), "旧正文", "txt"
@@ -261,7 +261,7 @@ async def test_expired_key_prompts_once_without_restarting_scan() -> None:
     """网页会话有效但 Key 明确拒绝时，引导补 Key；再次拒绝只保留手动重试。"""
     from textual.widgets import Input, Static
 
-    from weread_tui.ui.login import ApiKeyScreen
+    from weread_cli.ui.login import ApiKeyScreen
 
     def respond(request: httpx.Request) -> httpx.Response:
         """网页成功而网关始终明确拒绝，任何扫码调用均是错误分支。"""
@@ -357,7 +357,7 @@ async def test_shelf_authentication_failure_can_be_repaired_without_restart() ->
     """启动检查通过但书架拒绝 Key 时直接补充，使用新 Key 恢复首页。"""
     from textual.widgets import Input
 
-    from weread_tui.ui.login import ApiKeyScreen
+    from weread_cli.ui.login import ApiKeyScreen
 
     def respond(request: httpx.Request) -> httpx.Response:
         """只有旧 Key 的书架请求被拒绝，其余认证正常且不发生重新扫码。"""

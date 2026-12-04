@@ -2,8 +2,8 @@
 
 import pytest
 
-from weread_tui.weread.chapter_protocol import signature
-from weread_tui.weread.write_protocol import (
+from weread_cli.weread.chapter_protocol import signature
+from weread_cli.weread.write_protocol import (
     WriteContext,
     annotation_range,
     enter_payload,

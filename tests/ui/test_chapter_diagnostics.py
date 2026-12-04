@@ -7,12 +7,12 @@ import httpx
 import pytest
 from textual.app import App
 
-from weread_tui.account.account import AccountService
-from weread_tui.account.credentials import Credentials, CredentialStore
-from weread_tui.core import diagnostics
-from weread_tui.core.models import Book, Chapter
-from weread_tui.ui.reader import ReaderScreen
-from weread_tui.weread.provider import WereadProvider
+from weread_cli.account.account import AccountService
+from weread_cli.account.credentials import Credentials, CredentialStore
+from weread_cli.core import diagnostics
+from weread_cli.core.models import Book, Chapter
+from weread_cli.ui.reader import ReaderScreen
+from weread_cli.weread.provider import WereadProvider
 
 
 async def test_chapter_http_failure_is_logged_without_private_content(
@@ -35,6 +35,6 @@ async def test_chapter_http_failure_is_logged_without_private_content(
         )
         await pilot.pause()
         await asyncio.wait_for(app.workers.wait_for_complete(), 10)
-        text = (tmp_path / ".local/state/weread-tui/weread.log").read_text()
+        text = (tmp_path / ".local/state/weread-cli/weread.log").read_text()
         assert "chapter.load" in text
         assert "private-response-marker" not in text and "private-session-marker" not in text

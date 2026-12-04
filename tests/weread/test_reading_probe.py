@@ -10,12 +10,12 @@ import httpx
 import pytest
 from keyring.backends.macOS import Keyring
 
-from weread_tui.account.credentials import Credentials
-from weread_tui.core.models import Book, Chapter, ChapterDocument
-from weread_tui.weread.chapter_protocol import encode_id
-from weread_tui.weread.client import create_web_client
-from weread_tui.weread.write_client import WriteClient
-from weread_tui.weread.write_protocol import WriteContext
+from weread_cli.account.credentials import Credentials
+from weread_cli.core.models import Book, Chapter, ChapterDocument
+from weread_cli.weread.chapter_protocol import encode_id
+from weread_cli.weread.client import create_web_client
+from weread_cli.weread.write_client import WriteClient
+from weread_cli.weread.write_protocol import WriteContext
 
 
 def probe_namespace(monkeypatch: pytest.MonkeyPatch, directory: Path) -> dict[str, Any]:

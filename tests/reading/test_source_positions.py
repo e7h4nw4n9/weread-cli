@@ -5,7 +5,7 @@ from typing import Any, cast
 
 import pytest
 
-from weread_tui.reading.source_positions import prepare_document
+from weread_cli.reading.source_positions import prepare_document
 
 
 def test_entities_and_unicode_keep_raw_source_coordinates() -> None:
@@ -38,7 +38,7 @@ def test_revision_changes_and_missing_characters_fail_explicitly() -> None:
     """跨正文版本或丢失的字符没有可猜测的替代页码。"""
     import pytest
 
-    from weread_tui.core.positions import PageMap, PageSpan, PositionError
+    from weread_cli.core.positions import PageMap, PageSpan, PositionError
 
     prepared = prepare_document("<p>甲乙</p>")
     anchor = prepared.anchor_from_source(4)
@@ -133,15 +133,15 @@ def test_resume_graphics_and_position_sync_reuse_prepared_mapping(
     """tmp_path/monkeypatch 隔离进度库，format_name/source 覆盖 TXT 与 EPUB；校验续读、图形页与保存位置复用映射。"""
     import httpx
 
-    from weread_tui.account.credentials import Credentials
-    from weread_tui.core.models import Book, Chapter, ChapterDocument
-    from weread_tui.reading import source_positions
-    from weread_tui.storage.progress import ProgressStore
-    from weread_tui.sync.position_sync import PositionSync
-    from weread_tui.terminal.terminal import TerminalCapabilities
-    from weread_tui.ui.graphics_screen import GraphicsScreen
-    from weread_tui.weread.provider import WereadProvider
-    from weread_tui.weread.write_protocol import utf16_length
+    from weread_cli.account.credentials import Credentials
+    from weread_cli.core.models import Book, Chapter, ChapterDocument
+    from weread_cli.reading import source_positions
+    from weread_cli.storage.progress import ProgressStore
+    from weread_cli.sync.position_sync import PositionSync
+    from weread_cli.terminal.terminal import TerminalCapabilities
+    from weread_cli.ui.graphics_screen import GraphicsScreen
+    from weread_cli.weread.provider import WereadProvider
+    from weread_cli.weread.write_protocol import utf16_length
 
     original_normalize = source_positions.normalize_characters
     normalize_calls = 0
@@ -207,8 +207,8 @@ def test_canonical_revision_ignores_dynamic_image_urls_and_non_content_attribute
     """动态图片地址、冗余排版属性、头部声明与注释变化不改变正文版本，且缓存按原始正文隔离。"""
     from hashlib import sha256
 
-    from weread_tui.core.models import Book, Chapter, ChapterDocument
-    from weread_tui.weread.write_protocol import utf16_length
+    from weread_cli.core.models import Book, Chapter, ChapterDocument
+    from weread_cli.weread.write_protocol import utf16_length
 
     base = (
         '<?xml version="1.0" encoding="UTF-8"?>'
@@ -300,7 +300,7 @@ def test_canonical_revision_changes_on_visible_content_entities_annotations_or_s
 
 def test_legacy_raw_hash_anchor_normalizes_and_rejects_changed_or_out_of_bounds() -> None:
     """旧版原始字节哈希锚点可无缝规范化为当前正文版本；内容真变或片段越界仍明确抛 PositionError。"""
-    from weread_tui.core.positions import ContentAnchor, PositionError
+    from weread_cli.core.positions import ContentAnchor, PositionError
 
     source = "<p>旧版锚点兼容测试</p>"
     prepared = prepare_document(source, "epub")
@@ -329,10 +329,10 @@ def test_legacy_raw_hash_anchor_normalizes_and_rejects_changed_or_out_of_bounds(
 
 async def test_load_resume_normalizes_legacy_local_anchor_and_preserves_changed_for_ui() -> None:
     """本地续读对匹配的旧版原始字节哈希锚点自动规范化；内容真实变化时不崩溃而交由界面保留旧记录。"""
-    from weread_tui.core.models import Book, Chapter, ChapterDocument
-    from weread_tui.core.positions import ContentAnchor
-    from weread_tui.reading.reading_resume import ResumePlan, load_resume
-    from weread_tui.sync.models import ReadingProgress
+    from weread_cli.core.models import Book, Chapter, ChapterDocument
+    from weread_cli.core.positions import ContentAnchor
+    from weread_cli.reading.reading_resume import ResumePlan, load_resume
+    from weread_cli.sync.models import ReadingProgress
 
     book = Book("reader", "b1", "书")
     chapter = Chapter("c1", "章")

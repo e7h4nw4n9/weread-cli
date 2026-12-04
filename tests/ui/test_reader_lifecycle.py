@@ -12,15 +12,15 @@ from textual.pilot import Pilot
 from textual_image._terminal import CellSize, get_cell_size
 from textual_image.renderable.tgp import Image as TGPRenderable
 
-from weread_tui.account.account import AccountService
-from weread_tui.account.credentials import Credentials, CredentialStore
-from weread_tui.storage.progress import ProgressStore
-from weread_tui.terminal import terminal
-from weread_tui.ui.app import WereadApp
-from weread_tui.ui.graphics_screen import GraphicsScreen
-from weread_tui.ui.library import LibraryScreen
-from weread_tui.ui.reader import ReaderScreen
-from weread_tui.weread.chapter_protocol import encode_id
+from weread_cli.account.account import AccountService
+from weread_cli.account.credentials import Credentials, CredentialStore
+from weread_cli.storage.progress import ProgressStore
+from weread_cli.terminal import terminal
+from weread_cli.ui.app import WereadApp
+from weread_cli.ui.graphics_screen import GraphicsScreen
+from weread_cli.ui.library import LibraryScreen
+from weread_cli.ui.reader import ReaderScreen
+from weread_cli.weread.chapter_protocol import encode_id
 
 
 async def wait_for_page(app: WereadApp, pilot: Pilot[None]) -> GraphicsScreen:
@@ -213,7 +213,7 @@ async def test_late_sync_after_leaving_book_keeps_new_screen_open(
         await asyncio.wait_for(entered.wait(), 3)
         try:
             if exit_reason == "login":
-                from weread_tui.ui.session_recovery import SessionExpired
+                from weread_cli.ui.session_recovery import SessionExpired
 
                 await app.on_session_expired(SessionExpired(reader))
             else:
@@ -230,7 +230,7 @@ async def test_late_sync_after_leaving_book_keeps_new_screen_open(
             await pilot.pause()
             await asyncio.wait_for(app.workers.wait_for_complete(), 5)
             if exit_reason == "login":
-                from weread_tui.ui.login import LoginScreen
+                from weread_cli.ui.login import LoginScreen
 
                 assert isinstance(app.screen, LoginScreen)
             else:

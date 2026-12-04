@@ -5,8 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from weread_tui.storage.progress import ProgressStore
-from weread_tui.storage.reading_time import TimeInterval, checkpoint
+from weread_cli.storage.progress import ProgressStore
+from weread_cli.storage.reading_time import TimeInterval, checkpoint
 
 
 def test_checkpoint_recovery_and_account_isolation(tmp_path: Path) -> None:
@@ -41,9 +41,9 @@ def test_time_intent_is_atomic_and_restart_keeps_unknown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """tmp_path/monkeypatch 验证两类意图一起提交或回滚，重启不把意图当成未发送。"""
-    import weread_tui.storage.progress as progress_module
-    from weread_tui.core.models import Book, Chapter, ChapterDocument
-    from weread_tui.reading.source_positions import prepare_document
+    import weread_cli.storage.progress as progress_module
+    from weread_cli.core.models import Book, Chapter, ChapterDocument
+    from weread_cli.reading.source_positions import prepare_document
 
     store = ProgressStore(tmp_path / "progress.sqlite3")
     document = ChapterDocument(Book("a", "b", "书"), Chapter("c", "章"), "正文", "txt")
@@ -53,7 +53,7 @@ def test_time_intent_is_atomic_and_restart_keeps_unknown(
     assert event is not None
     interval = TimeInterval("interval", "a", "b", "c", 1.9)
     store.time_checkpoint("old", interval)
-    from weread_tui.storage.sync_records import put_record
+    from weread_cli.storage.sync_records import put_record
 
     original = put_record
 
@@ -86,8 +86,8 @@ def test_book_level_checkpoint_rebind_not_sent_revert_and_safe_delete(tmp_path: 
     import json
     from dataclasses import asdict
 
-    from weread_tui.core.models import Book, Chapter, ChapterDocument
-    from weread_tui.reading.source_positions import prepare_document
+    from weread_cli.core.models import Book, Chapter, ChapterDocument
+    from weread_cli.reading.source_positions import prepare_document
 
     store = ProgressStore(tmp_path / "progress.sqlite3")
     book = Book("a", "b", "书")

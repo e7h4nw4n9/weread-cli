@@ -4,10 +4,10 @@ import json
 import sqlite3
 from pathlib import Path
 
-from weread_tui.core.models import Book, Chapter, ChapterDocument
-from weread_tui.core.positions import ContentAnchor
-from weread_tui.storage.progress import ProgressStore
-from weread_tui.sync.models import PendingPosition, ReadingProgress
+from weread_cli.core.models import Book, Chapter, ChapterDocument
+from weread_cli.core.positions import ContentAnchor
+from weread_cli.storage.progress import ProgressStore
+from weread_cli.sync.models import PendingPosition, ReadingProgress
 
 
 def test_position_survives_reopening_database_and_accounts_are_isolated(tmp_path: Path) -> None:

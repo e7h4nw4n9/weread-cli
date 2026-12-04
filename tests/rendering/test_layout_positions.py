@@ -5,8 +5,8 @@ from pathlib import Path
 import pypdfium2 as pdfium  # type: ignore[import-untyped]
 import pytest
 
-from weread_tui.reading.source_positions import prepare_document
-from weread_tui.rendering.graphics_render import RenderSession
+from weread_cli.reading.source_positions import prepare_document
+from weread_cli.rendering.graphics_render import RenderSession
 
 
 @pytest.mark.parametrize("font_size", [16, 20, 28])
@@ -239,7 +239,7 @@ async def test_xhtml_self_closing_title_does_not_swallow_body(tmp_path: Path) ->
 
 async def test_nonempty_source_producing_zero_spans_fails_explicitly(tmp_path: Path) -> None:
     """原文存在正文片段却生成零可见 span 时，必须显式报错而非静默展示白页。"""
-    from weread_tui.rendering.graphics_render import RenderError
+    from weread_cli.rendering.graphics_render import RenderError
 
     prepared = prepare_document("<html><body><p>全部被隐藏的正文</p></body></html>")
     session = RenderSession(tmp_path)

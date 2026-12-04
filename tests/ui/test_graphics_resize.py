@@ -16,12 +16,12 @@ from textual.app import App
 from textual.pilot import Pilot
 from textual_image._terminal import CellSize, get_cell_size
 
-from weread_tui.account.credentials import Credentials
-from weread_tui.core.models import Book, Chapter, ChapterDocument
-from weread_tui.terminal import terminal
-from weread_tui.terminal.terminal import TerminalCapabilities
-from weread_tui.ui.graphics_screen import GraphicsScreen
-from weread_tui.weread.provider import WereadProvider
+from weread_cli.account.credentials import Credentials
+from weread_cli.core.models import Book, Chapter, ChapterDocument
+from weread_cli.terminal import terminal
+from weread_cli.terminal.terminal import TerminalCapabilities
+from weread_cli.ui.graphics_screen import GraphicsScreen
+from weread_cli.weread.provider import WereadProvider
 
 
 @pytest.fixture
@@ -194,7 +194,7 @@ async def test_late_result_cannot_replace_new_settings(
     old_error: bool,
 ) -> None:
     """reading_view 启动新排版；延迟旧外部响应交付，old_error 区分旧结果与旧错误。"""
-    from weread_tui.rendering.graphics_render import RenderError
+    from weread_cli.rendering.graphics_render import RenderError
 
     app, pilot, screen = reading_view
     old_ready, release_old, latest_ready = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -381,7 +381,7 @@ async def test_loading_state_and_resize_survive_depth_first_child_unmount(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """reading_view/monkeypatch 模拟深度优先卸载先移除子标签与加载层时，LoadingState.show 与书页尺寸回调不抛 NoMatches。"""
-    from weread_tui.ui.loading import LoadingState
+    from weread_cli.ui.loading import LoadingState
 
     _app, pilot, screen = reading_view
     loading = screen.query_one("#graphics-loading", LoadingState)

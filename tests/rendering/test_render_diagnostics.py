@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from weread_tui.rendering import graphics_render
+from weread_cli.rendering import graphics_render
 
 
 @pytest.mark.parametrize(
@@ -182,7 +182,7 @@ def test_render_environment_propagates_log_level(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """render_environment 透传当前生效日志等级至 WEREAD_LOG_LEVEL。"""
-    from weread_tui.core import diagnostics
+    from weread_cli.core import diagnostics
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     assert diagnostics.configure(level="info")
@@ -209,8 +209,8 @@ def test_render_worker_reads_log_level_from_environment(
     import json
     import sys
 
-    from weread_tui.core import diagnostics
-    from weread_tui.rendering import render_worker
+    from weread_cli.core import diagnostics
+    from weread_cli.rendering import render_worker
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv(diagnostics.LOG_LEVEL_ENV, level_name)
@@ -222,5 +222,5 @@ def test_render_worker_reads_log_level_from_environment(
     monkeypatch.setattr(render_worker, "rasterize", lambda directory, index: None)
 
     render_worker.main()
-    content = (tmp_path / ".local/state/weread-tui/weread.log").read_text()
+    content = (tmp_path / ".local/state/weread-cli/weread.log").read_text()
     assert ('"stage": "render.native"' in content) is expect_native

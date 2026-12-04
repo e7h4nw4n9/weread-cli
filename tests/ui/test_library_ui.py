@@ -11,14 +11,14 @@ from textual.widgets import ListItem, Static
 from textual_image._terminal import CellSize, get_cell_size
 from textual_image.renderable.tgp import Image as TGPRenderable
 
-from weread_tui.account.account import AccountService
-from weread_tui.account.credentials import Credentials, CredentialStore
-from weread_tui.terminal import terminal
-from weread_tui.ui.app import WereadApp
-from weread_tui.ui.graphics_screen import GraphicsScreen
-from weread_tui.ui.library import LibraryScreen
-from weread_tui.ui.reader import ReaderScreen
-from weread_tui.weread.chapter_protocol import encode_id
+from weread_cli.account.account import AccountService
+from weread_cli.account.credentials import Credentials, CredentialStore
+from weread_cli.terminal import terminal
+from weread_cli.ui.app import WereadApp
+from weread_cli.ui.graphics_screen import GraphicsScreen
+from weread_cli.ui.library import LibraryScreen
+from weread_cli.ui.reader import ReaderScreen
+from weread_cli.weread.chapter_protocol import encode_id
 
 
 @pytest.fixture(autouse=True)
@@ -156,7 +156,7 @@ async def test_library_and_reader_lifecycle_logs_info_without_private_titles(
     tmp_path: Path,
 ) -> None:
     """书架加载、选书、章节加载与切章在 info 级别记录结构化日志且不含书名/章节名/凭据。"""
-    from weread_tui.core import diagnostics
+    from weread_cli.core import diagnostics
 
     assert diagnostics.configure(level="info")
     fixture = json.loads((Path(__file__).parents[1] / "fixtures/chapter.json").read_text())
@@ -219,7 +219,7 @@ async def test_library_and_reader_lifecycle_logs_info_without_private_titles(
         await pilot.press("escape")
         await pilot.press("q")
 
-    content = (tmp_path / ".local/state/weread-tui/weread.log").read_text()
+    content = (tmp_path / ".local/state/weread-cli/weread.log").read_text()
     for sensitive in ("绝密示例书", "绝密第一章", "绝密第二章", "secret-session", "wrk-secret"):
         assert sensitive not in content
     level_stages = {
@@ -239,12 +239,12 @@ async def test_library_and_reader_lifecycle_logs_info_without_private_titles(
 
 async def test_library_errors_and_resume_fallbacks_are_logged(tmp_path: Path) -> None:
     """书架/目录失败与云端续读回退本地或章首均按级别记录且不泄露隐私。"""
-    from weread_tui.core import diagnostics
-    from weread_tui.core.models import Book, Chapter, ChapterDocument
-    from weread_tui.reading.reading_resume import select_resume
-    from weread_tui.reading.source_positions import prepare_document
-    from weread_tui.storage.progress import ProgressStore
-    from weread_tui.weread.provider import WereadProvider
+    from weread_cli.core import diagnostics
+    from weread_cli.core.models import Book, Chapter, ChapterDocument
+    from weread_cli.reading.reading_resume import select_resume
+    from weread_cli.reading.source_positions import prepare_document
+    from weread_cli.storage.progress import ProgressStore
+    from weread_cli.weread.provider import WereadProvider
 
     assert diagnostics.configure(level="warning")
 
@@ -303,7 +303,7 @@ async def test_library_errors_and_resume_fallbacks_are_logged(tmp_path: Path) ->
     plan = await select_resume(offline_provider, progress, book)
     assert plan is not None
 
-    content = (tmp_path / ".local/state/weread-tui/weread.log").read_text()
+    content = (tmp_path / ".local/state/weread-cli/weread.log").read_text()
     for sensitive in (
         "secret-500",
         "secret-cat-500",
@@ -336,7 +336,7 @@ async def test_selecting_book_runs_catalogue_and_resume_concurrently_and_refresh
     tmp_path: Path,
 ) -> None:
     """选书时并发执行目录与续读决策；同会话重进复用目录缓存，按 r 刷新后清空缓存获取新目录。"""
-    from weread_tui.storage.progress import ProgressStore
+    from weread_cli.storage.progress import ProgressStore
 
     fixture = json.loads((Path(__file__).parents[1] / "fixtures/chapter.json").read_text())
     in_flight: set[str] = set()

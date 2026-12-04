@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from weread_tui.core import diagnostics
+from weread_cli.core import diagnostics
 
 
 def test_log_contains_only_safe_metadata(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -19,7 +19,7 @@ def test_log_contains_only_safe_metadata(tmp_path: Path, monkeypatch: pytest.Mon
         diagnostics.failure("render.result", error, returncode=-9)
     with diagnostics.phase("render.worker"):
         pass
-    content = (tmp_path / ".local/state/weread-tui/weread.log").read_text()
+    content = (tmp_path / ".local/state/weread-cli/weread.log").read_text()
     assert "ValueError" in content and '"signal": 9' in content
     assert "elapsed_ms" in content and "render.worker" in content
     assert "secret" not in content and "Cookie" not in content
@@ -112,7 +112,7 @@ def test_log_level_filtering_and_safe_metadata(
     with diagnostics.phase("s.phase"):
         pass
 
-    content = (tmp_path / ".local/state/weread-tui/weread.log").read_text()
+    content = (tmp_path / ".local/state/weread-cli/weread.log").read_text()
     assert "secret-exception-text" not in content
     records = [json.loads(line.split(" ", 3)[3]) for line in content.splitlines() if line.strip()]
     stages = {record["stage"] for record in records}

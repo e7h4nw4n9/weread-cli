@@ -8,8 +8,8 @@ from pathlib import Path
 import httpx
 import pytest
 
-from weread_tui.weread.chapter_protocol import ContentError
-from weread_tui.weread.web_reader import (
+from weread_cli.weread.chapter_protocol import ContentError
+from weread_cli.weread.web_reader import (
     WebSessionExpired,
     fetch_chapter,
     fetch_chapter_with_token,
@@ -164,7 +164,7 @@ async def test_chapter_or_book_mismatch_fails_and_logs_warning(
     expect_returned_uid: str,
 ) -> None:
     """tmp_path/monkeypatch 隔离日志；state 模拟错书或错章，校验 expect_book_matched/expect_returned_uid 诊断。"""
-    from weread_tui.core import diagnostics
+    from weread_cli.core import diagnostics
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     assert diagnostics.configure(level="warning")
@@ -177,7 +177,7 @@ async def test_chapter_or_book_mismatch_fails_and_logs_warning(
         with pytest.raises(ContentError, match="其他书籍或章节"):
             await fetch_chapter(client, "1", "2")
 
-    content = (tmp_path / ".local/state/weread-tui/weread.log").read_text()
+    content = (tmp_path / ".local/state/weread-cli/weread.log").read_text()
     entries = [
         (line.split(" ", 3)[2], json.loads(line.split(" ", 3)[3]))
         for line in content.splitlines()

@@ -6,7 +6,7 @@ import pytest
 from textual.geometry import Size
 from textual_image import _terminal
 
-from weread_tui.terminal import terminal
+from weread_cli.terminal import terminal
 
 
 def test_ioctl_refresh_updates_image_cache_without_reading_input(

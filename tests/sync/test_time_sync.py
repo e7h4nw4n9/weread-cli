@@ -9,13 +9,13 @@ from time import time
 import httpx
 import pytest
 
-from weread_tui.account.credentials import Credentials
-from weread_tui.core.models import Book, Chapter, ChapterDocument
-from weread_tui.reading.source_positions import prepare_document
-from weread_tui.storage.progress import ProgressStore
-from weread_tui.storage.reading_time import TimeInterval
-from weread_tui.sync.position_sync import PositionSync
-from weread_tui.weread.provider import WereadProvider
+from weread_cli.account.credentials import Credentials
+from weread_cli.core.models import Book, Chapter, ChapterDocument
+from weread_cli.reading.source_positions import prepare_document
+from weread_cli.storage.progress import ProgressStore
+from weread_cli.storage.reading_time import TimeInterval
+from weread_cli.sync.position_sync import PositionSync
+from weread_cli.weread.provider import WereadProvider
 
 
 @pytest.mark.parametrize(
@@ -133,7 +133,7 @@ async def test_current_interval_single_http_attempt(
 
 async def test_position_attempt_without_pending_is_still_reconciled(tmp_path: Path) -> None:
     """tmp_path 保存只有意图的书籍，重启书架仍应枚举并只读核实。"""
-    from weread_tui.sync.models import PendingPosition
+    from weread_cli.sync.models import PendingPosition
 
     document = ChapterDocument(Book("reader", "1", "书"), Chapter("2", "章"), "正文", "txt")
     store = ProgressStore(tmp_path / "progress.sqlite3")
@@ -168,7 +168,7 @@ async def test_time_sync_logs_transient_network_as_warning_and_http_error_as_err
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """暂态网络超时/不可达记 WARNING sync.reading_time.deferred，协议/HTTP 错误记 ERROR sync.reading_time。"""
-    from weread_tui.core import diagnostics
+    from weread_cli.core import diagnostics
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     assert diagnostics.configure(level="warning")
@@ -191,7 +191,7 @@ async def test_time_sync_logs_transient_network_as_warning_and_http_error_as_err
     )
     await sync.settle_time("i-net", lambda: True)
 
-    log = tmp_path / ".local/state/weread-tui/weread.log"
+    log = tmp_path / ".local/state/weread-cli/weread.log"
     first_entries = [
         (line.split(" ", 3)[2], json.loads(line.split(" ", 3)[3]))
         for line in log.read_text().splitlines()
@@ -596,7 +596,7 @@ async def test_time_sync_rebinds_latest_position_on_page_turn_and_chapter_switch
         cloud.update(chapterUid=uid_written, chapterOffset=int(body["co"]), updateTime=time())
         return httpx.Response(200, json={"succ": 1})
 
-    from weread_tui.weread.chapter_protocol import encode_id as encode_id_for_test
+    from weread_cli.weread.chapter_protocol import encode_id as encode_id_for_test
 
     provider = WereadProvider(
         Credentials(vid="reader", skey="test", api_key="key"), httpx.MockTransport(respond)
@@ -891,7 +891,7 @@ async def test_time_sync_manual_mode_bypasses_blocked_rejection_and_uploads_time
 
 async def test_time_sync_2054_retry_rebinds_to_new_chapter_on_switch(tmp_path: Path) -> None:
     """首次时长写回遇 -2054 后刷新上下文期间用户切章，重试自动改绑新章上下文与位置并更新区间元数据。"""
-    from weread_tui.weread.chapter_protocol import encode_id
+    from weread_cli.weread.chapter_protocol import encode_id
 
     book = Book("reader", "1", "书")
     doc2 = ChapterDocument(book, Chapter("2", "二章"), "甲😀乙", "txt")
@@ -1071,7 +1071,7 @@ async def test_unified_sync_has_no_mutable_fields_no_time_sync_module_and_reads_
     import importlib.util
     from dataclasses import FrozenInstanceError
 
-    assert importlib.util.find_spec("weread_tui.sync.time_sync") is None
+    assert importlib.util.find_spec("weread_cli.sync.time_sync") is None
 
     book = Book("reader", "1", "书")
     document = ChapterDocument(book, Chapter("2", "章"), "甲😀乙丙", "txt", verified_online=True)
@@ -1349,7 +1349,7 @@ async def test_response_account_mismatch_expires_web_session_on_write_and_keeps_
     tmp_path: Path,
 ) -> None:
     """写回响应下发跨账号 wr_vid 时穿透写回边界并标记网页会话失效，只读链路保持原 ChapterUnavailable 兼容。"""
-    from weread_tui.weread.web_reader import ChapterUnavailable
+    from weread_cli.weread.web_reader import ChapterUnavailable
 
     book = Book("reader", "1", "书")
     chapter = Chapter("2", "章")
@@ -1630,7 +1630,7 @@ async def test_no_pending_consecutive_pure_time_sync_blocked_falls_back_to_local
     """无待同步位置时连续两次纯时长同步命中同一被拒位置，第二次受阻塞不重打服务端且直接转本地保留。"""
     import sqlite3
 
-    from weread_tui.sync.models import PendingPosition
+    from weread_cli.sync.models import PendingPosition
 
     book = Book("reader", "1", "书")
     document = ChapterDocument(book, Chapter("2", "章"), "甲😀乙丙", "txt")
@@ -1802,7 +1802,7 @@ async def test_auth_rejection_does_not_write_block_and_relogin_auto_sync_succeed
     rejection_kind: str,
 ) -> None:
     """HTTP 3xx/401/403 与认证/token 失效拒绝触发会话失效时不写阻塞指纹，重登后同位置自动同步与纯时长同步均成功。"""
-    from weread_tui.sync.models import PendingPosition
+    from weread_cli.sync.models import PendingPosition
 
     book = Book("reader", "1", "书")
     document = ChapterDocument(book, Chapter("2", "章"), "甲😀乙丙", "txt", verified_online=True)

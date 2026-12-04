@@ -15,13 +15,13 @@ from textual.pilot import Pilot
 from textual_image._terminal import CellSize, get_cell_size
 from textual_image.renderable.tgp import Image as TGPRenderable
 
-from weread_tui.account.account import AccountService
-from weread_tui.account.credentials import Credentials, CredentialStore
-from weread_tui.storage.progress import ProgressStore
-from weread_tui.terminal import terminal
-from weread_tui.ui.app import WereadApp
-from weread_tui.ui.graphics_screen import GraphicsScreen
-from weread_tui.ui.library import LibraryScreen
+from weread_cli.account.account import AccountService
+from weread_cli.account.credentials import Credentials, CredentialStore
+from weread_cli.storage.progress import ProgressStore
+from weread_cli.terminal import terminal
+from weread_cli.ui.app import WereadApp
+from weread_cli.ui.graphics_screen import GraphicsScreen
+from weread_cli.ui.library import LibraryScreen
 
 
 class CloudServer:
@@ -291,8 +291,8 @@ async def test_online_time_rotates_current_interval_and_reports_unknown(
     """真实 Pilot 进入书页，60 秒轮换后新秒独立保存，未知回执显示右上角消息。"""
     from textual.widgets import Static
 
-    from weread_tui.ui.reader import ReaderScreen
-    from weread_tui.ui.task_messages import MessageHost
+    from weread_cli.ui.reader import ReaderScreen
+    from weread_cli.ui.task_messages import MessageHost
 
     class TimeServer(CloudServer):
         """沿用真实正文边界，仅增加时长报文分支。"""

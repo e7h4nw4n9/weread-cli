@@ -20,9 +20,9 @@ def test_terminal_replies_are_used_instead_of_terminal_name(
     """protocol 指定回复；initialize 确认图像库复用能力而不再查询终端。"""
     master, slave = pty.openpty()
     original = termios.tcgetattr(slave)
-    code = "from weread_tui.terminal.startup import probe_terminal, initialize_graphics; import json, sys; from dataclasses import asdict; probe=probe_terminal(timeout=.3); "
+    code = "from weread_cli.terminal.startup import probe_terminal, initialize_graphics; import json, sys; from dataclasses import asdict; probe=probe_terminal(timeout=.3); "
     if initialize:
-        code += "output=sys.__stdout__; initialize_graphics(probe); assert sys.__stdout__ is output; from weread_tui.terminal.terminal import terminal_capabilities; caps=terminal_capabilities(); assert (caps.foreground,caps.background)==('#ffeedd','#001122'); "
+        code += "output=sys.__stdout__; initialize_graphics(probe); assert sys.__stdout__ is output; from weread_cli.terminal.terminal import terminal_capabilities; caps=terminal_capabilities(); assert (caps.foreground,caps.background)==('#ffeedd','#001122'); "
     code += "print('RESULT'+json.dumps(asdict(probe)))"
     process = subprocess.Popen(
         [sys.executable, "-c", code],
@@ -72,7 +72,7 @@ def test_silent_terminal_times_out_and_restores_input_mode() -> None:
             [
                 sys.executable,
                 "-c",
-                "from weread_tui.terminal.startup import probe_terminal; from dataclasses import asdict; import json; print('RESULT'+json.dumps(asdict(probe_terminal(.05))))",
+                "from weread_cli.terminal.startup import probe_terminal; from dataclasses import asdict; import json; print('RESULT'+json.dumps(asdict(probe_terminal(.05))))",
             ],
             stdin=slave,
             stdout=slave,
@@ -144,7 +144,7 @@ def test_doctor_uses_real_terminal_replies_and_native_render(complete: bool) -> 
 def test_terminal_mode_failure_has_a_controlled_error() -> None:
     """真实非终端描述符触发 termios.error，公开探测边界应统一转为可诊断错误。"""
     code = """
-from weread_tui.terminal.startup import probe_terminal
+from weread_cli.terminal.startup import probe_terminal
 try:
     probe_terminal()
 except OSError:

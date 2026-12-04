@@ -2,7 +2,7 @@
 
 状态：deferred。本轮只保存设计，不执行发布、仓库合并或环境修改。
 
-- 目标 macOS 15+ Apple Silicon，Python 3.13；命令 weread，公式 weread-tui，计划使用 e7h4nw4n9/homebrew-tap。
+- 目标 macOS 15+ Apple Silicon，Python 3.13；命令 weread，公式 weread-cli，计划使用 e7h4nw4n9/homebrew-tap。
 - 应用和锁定的运行时 wheelhouse 打包 ARM64 归档；Homebrew 提供 Python/Pango，独立 venv 禁用系统 site-packages，pip 离线安装并检查哈希；不引入 PyPI 发布、bottle 或冻结可执行文件。
 - 保留远端 GPLv3 许可证及本地、远端双方 Git 历史，不强制推送。仓库计划为 e7h4nw4n9/py-weread。
 - Release Please v5 固定提交 45996ed1f6d02564a971a2fa1b5860e934307cf7，首次 0.1.0；fix 升补丁、feat/破坏性改动升次版本，保持 0.x，1.0 另行决定。

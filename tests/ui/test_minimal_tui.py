@@ -6,12 +6,12 @@ import httpx
 import pytest
 from textual.widgets import Footer, Header, Label, Static
 
-from weread_tui.account.account import AccountService
-from weread_tui.account.credentials import Credentials, CredentialStore
-from weread_tui.ui.app import WereadApp
-from weread_tui.ui.help_screen import HelpScreen
-from weread_tui.ui.library import LibraryScreen
-from weread_tui.ui.sync_notice import SyncNotice
+from weread_cli.account.account import AccountService
+from weread_cli.account.credentials import Credentials, CredentialStore
+from weread_cli.ui.app import WereadApp
+from weread_cli.ui.help_screen import HelpScreen
+from weread_cli.ui.library import LibraryScreen
+from weread_cli.ui.sync_notice import SyncNotice
 
 
 @pytest.mark.parametrize("debug", [False, True])
@@ -62,7 +62,7 @@ async def test_bookshelf_shows_loading_then_displays_list_at_top_without_shift()
     """书架未加载完成时隐藏列表并居中显示 loading，完成后一次性显示且无顶部空白。"""
     import asyncio
 
-    from weread_tui.ui.loading import LoadingState
+    from weread_cli.ui.loading import LoadingState
 
     started = asyncio.Event()
     release = asyncio.Event()

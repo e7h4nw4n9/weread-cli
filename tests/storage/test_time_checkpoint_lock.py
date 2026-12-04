@@ -5,8 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from weread_tui.storage.progress import ProgressStore
-from weread_tui.storage.reading_time import TimeInterval
+from weread_cli.storage.progress import ProgressStore
+from weread_cli.storage.reading_time import TimeInterval
 
 
 def test_next_reader_checkpoint_retries_original_session_snapshot(tmp_path: Path) -> None:

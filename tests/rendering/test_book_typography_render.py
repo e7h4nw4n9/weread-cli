@@ -8,8 +8,8 @@ import pypdfium2.raw as pdfium_c  # type: ignore[import-untyped]
 import pytest
 from PIL import Image
 
-from weread_tui.reading.source_positions import prepare_document
-from weread_tui.rendering.graphics_render import RenderSession
+from weread_cli.reading.source_positions import prepare_document
+from weread_cli.rendering.graphics_render import RenderSession
 
 
 def _pdf_char_fonts(pdf_path: Path) -> dict[str, str]:

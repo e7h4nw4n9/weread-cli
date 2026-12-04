@@ -9,17 +9,17 @@ import httpx
 import pytest
 from textual.app import App
 
-from weread_tui.account.credentials import Credentials
-from weread_tui.core.models import Book, Chapter, ChapterDocument
-from weread_tui.reading.reading_resume import ResumePoint
-from weread_tui.reading.source_positions import prepare_document
-from weread_tui.rendering.graphics_render import RenderWorkerProcess
-from weread_tui.terminal.terminal import TerminalCapabilities
-from weread_tui.ui.graphics_screen import GraphicsScreen
-from weread_tui.weread.chapter_protocol import ContentError
-from weread_tui.weread.provider import WereadProvider
-from weread_tui.weread.resources import ImageResources
-from weread_tui.weread.web_reader import WebSessionExpired
+from weread_cli.account.credentials import Credentials
+from weread_cli.core.models import Book, Chapter, ChapterDocument
+from weread_cli.reading.reading_resume import ResumePoint
+from weread_cli.reading.source_positions import prepare_document
+from weread_cli.rendering.graphics_render import RenderWorkerProcess
+from weread_cli.terminal.terminal import TerminalCapabilities
+from weread_cli.ui.graphics_screen import GraphicsScreen
+from weread_cli.weread.chapter_protocol import ContentError
+from weread_cli.weread.provider import WereadProvider
+from weread_cli.weread.resources import ImageResources
+from weread_cli.weread.web_reader import WebSessionExpired
 
 
 def _multi_page_document() -> ChapterDocument:

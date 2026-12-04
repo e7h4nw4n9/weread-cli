@@ -14,13 +14,13 @@ from textual.app import App
 from textual_image._terminal import CellSize, get_cell_size
 from textual_image.renderable.tgp import Image as TGPRenderable
 
-from weread_tui.account.account import AccountService
-from weread_tui.account.credentials import Credentials, CredentialStore
-from weread_tui.terminal import terminal
-from weread_tui.ui.graphics_screen import GraphicsScreen
-from weread_tui.ui.reader import ReaderScreen
-from weread_tui.weread.chapter_protocol import encode_id
-from weread_tui.weread.provider import Book, Chapter, WereadProvider
+from weread_cli.account.account import AccountService
+from weread_cli.account.credentials import Credentials, CredentialStore
+from weread_cli.terminal import terminal
+from weread_cli.ui.graphics_screen import GraphicsScreen
+from weread_cli.ui.reader import ReaderScreen
+from weread_cli.weread.chapter_protocol import encode_id
+from weread_cli.weread.provider import Book, Chapter, WereadProvider
 
 
 @pytest.fixture(autouse=True)

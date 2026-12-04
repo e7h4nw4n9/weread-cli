@@ -1,6 +1,6 @@
 """可控单调时间验证有效阅读边界，无须真实等待。"""
 
-from weread_tui.reading.reading_clock import ReadingClock
+from weread_cli.reading.reading_clock import ReadingClock
 
 
 class ControlledTime:

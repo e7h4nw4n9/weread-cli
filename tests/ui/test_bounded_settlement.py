@@ -11,14 +11,14 @@ import pytest
 from test_reader_lifecycle import reader_for, reading_app, wait_for_page
 from textual.app import App
 
-from weread_tui.account.account import AccountService
-from weread_tui.account.credentials import Credentials, CredentialStore
-from weread_tui.core.models import Book, Chapter, ChapterDocument
-from weread_tui.reading.source_positions import prepare_document
-from weread_tui.storage.progress import ProgressStore
-from weread_tui.sync.models import SyncOutcome
-from weread_tui.ui.reader import ReaderScreen
-from weread_tui.weread.provider import WereadProvider
+from weread_cli.account.account import AccountService
+from weread_cli.account.credentials import Credentials, CredentialStore
+from weread_cli.core.models import Book, Chapter, ChapterDocument
+from weread_cli.reading.source_positions import prepare_document
+from weread_cli.storage.progress import ProgressStore
+from weread_cli.sync.models import SyncOutcome
+from weread_cli.ui.reader import ReaderScreen
+from weread_cli.weread.provider import WereadProvider
 
 
 async def test_local_close_cancels_old_sync_before_freezing_generation(
@@ -265,7 +265,7 @@ async def test_http_phases_share_deadline_without_replaying_time(
     interval_id = reader.time_interval
     from textual.message import Message
 
-    from weread_tui.ui.sync_notice import SyncNotice
+    from weread_cli.ui.sync_notice import SyncNotice
 
     notices: list[SyncNotice] = []
 

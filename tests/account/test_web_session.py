@@ -5,8 +5,8 @@ from dataclasses import replace
 import httpx
 import pytest
 
-from weread_tui.account.credentials import Credentials, CredentialStore
-from weread_tui.weread.client import create_web_client
+from weread_cli.account.credentials import Credentials, CredentialStore
+from weread_cli.weread.client import create_web_client
 
 
 @pytest.mark.asyncio
@@ -228,7 +228,7 @@ async def test_multiple_auth_cookies_survive_one_response() -> None:
 
 async def test_login_captures_real_cookies_instead_of_json_only() -> None:
     """扫码Cookie优先于JSON旧值，保留仅通过Cookie返回的刷新凭据。"""
-    from weread_tui.account.auth import LoginAttempt
+    from weread_cli.account.auth import LoginAttempt
 
     def respond(request: httpx.Request) -> httpx.Response:
         """只提供合成扫码回执，不访问真实账号。"""

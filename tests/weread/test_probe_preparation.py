@@ -10,9 +10,9 @@ import httpx
 import pytest
 from keyring.backends.macOS import Keyring
 
-from weread_tui.account.credentials import Credentials
-from weread_tui.weread.chapter_protocol import encode_id
-from weread_tui.weread.client import create_web_client
+from weread_cli.account.credentials import Credentials
+from weread_cli.weread.chapter_protocol import encode_id
+from weread_cli.weread.client import create_web_client
 
 
 @pytest.mark.parametrize("pc", [0, 1700000000, "page-pc", None])

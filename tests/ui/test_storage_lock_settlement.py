@@ -11,13 +11,13 @@ import httpx
 import pytest
 from textual.app import App
 
-from weread_tui.account.account import AccountService
-from weread_tui.account.credentials import Credentials, CredentialStore
-from weread_tui.core import diagnostics
-from weread_tui.core.models import Book, Chapter, ChapterDocument
-from weread_tui.storage.progress import ProgressStore
-from weread_tui.ui.reader import ReaderScreen
-from weread_tui.weread.provider import WereadProvider
+from weread_cli.account.account import AccountService
+from weread_cli.account.credentials import Credentials, CredentialStore
+from weread_cli.core import diagnostics
+from weread_cli.core.models import Book, Chapter, ChapterDocument
+from weread_cli.storage.progress import ProgressStore
+from weread_cli.ui.reader import ReaderScreen
+from weread_cli.weread.provider import WereadProvider
 
 
 @pytest.mark.parametrize("local_only", [False, True])

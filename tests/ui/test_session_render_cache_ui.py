@@ -16,20 +16,20 @@ from textual.pilot import Pilot
 from textual_image._terminal import CellSize, get_cell_size
 from textual_image.renderable.tgp import Image as TGPRenderable
 
-from weread_tui.account.account import AccountService
-from weread_tui.account.credentials import Credentials, CredentialStore
-from weread_tui.core.models import Book, Chapter, ChapterDocument
-from weread_tui.reading.source_positions import prepare_document
-from weread_tui.rendering.graphics_render import RenderWorkerProcess
-from weread_tui.storage.progress import ProgressStore
-from weread_tui.terminal import terminal
-from weread_tui.ui.app import WereadApp
-from weread_tui.ui.graphics_screen import GraphicsScreen
-from weread_tui.ui.library import LibraryScreen
-from weread_tui.ui.login import LoginScreen
-from weread_tui.ui.reader import ReaderScreen
-from weread_tui.ui.session_recovery import SessionExpired
-from weread_tui.weread.chapter_protocol import encode_id
+from weread_cli.account.account import AccountService
+from weread_cli.account.credentials import Credentials, CredentialStore
+from weread_cli.core.models import Book, Chapter, ChapterDocument
+from weread_cli.reading.source_positions import prepare_document
+from weread_cli.rendering.graphics_render import RenderWorkerProcess
+from weread_cli.storage.progress import ProgressStore
+from weread_cli.terminal import terminal
+from weread_cli.ui.app import WereadApp
+from weread_cli.ui.graphics_screen import GraphicsScreen
+from weread_cli.ui.library import LibraryScreen
+from weread_cli.ui.login import LoginScreen
+from weread_cli.ui.reader import ReaderScreen
+from weread_cli.ui.session_recovery import SessionExpired
+from weread_cli.weread.chapter_protocol import encode_id
 
 
 def _image_archive() -> bytes:
@@ -210,7 +210,7 @@ async def open_reading_session(
 
 def _assert_disk_has_only_raw_cache(home: Path) -> None:
     """断言长期缓存目录下绝不残留任何渲染后的 PDF 或页面 PNG，仅允许原始缓存目录。"""
-    cache_root = home / ".cache/weread-tui"
+    cache_root = home / ".cache/weread-cli"
     assert list(cache_root.rglob("*.pdf")) == []
     assert list(cache_root.rglob("*.png")) == []
     render_root = cache_root / "render"
@@ -223,7 +223,7 @@ async def test_round_trip_chapter_switches_hit_session_cache_with_single_worker_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """进入阅读清理遗留临时目录并复用单长驻子进程；往返切章零重排命中会话缓存，离书后磁盘零渲染残留。"""
-    render_root = tmp_path / ".cache/weread-tui/render"
+    render_root = tmp_path / ".cache/weread-cli/render"
     orphan = render_root / "session-999999-orphan"
     orphan.mkdir(parents=True)
     (orphan / "chapter.pdf").write_bytes(b"%PDF-1.4")
@@ -273,7 +273,7 @@ async def test_round_trip_chapter_switches_hit_session_cache_with_single_worker_
         assert isinstance(app.screen, LibraryScreen)
         assert spawned[0].returncode == 0
         _assert_disk_has_only_raw_cache(tmp_path)
-        assert (tmp_path / ".cache/weread-tui/reading").is_dir()
+        assert (tmp_path / ".cache/weread-cli/reading").is_dir()
 
 
 async def test_r_force_refresh_invalidates_only_current_chapter_session_cache(
@@ -371,7 +371,7 @@ async def test_idle_prefetch_prerenders_next_chapter_pdf_and_first_two_pages_for
         '<p style="break-before:page">下一章第二页正文</p>'
         "</body></html>"
     )
-    from weread_tui.weread.provider import WereadProvider
+    from weread_cli.weread.provider import WereadProvider
 
     original_prefetch = WereadProvider.prefetch_chapter
 
@@ -439,7 +439,7 @@ async def test_foreground_actions_immediately_preempt_and_cancel_background_next
 ) -> None:
     """前台翻页、重排、切章、强刷与离书均应立即抢占取消进行中的下一章后台预渲染且不弹错误告警。"""
     scenario = SessionCacheScenario(tmp_path)
-    from weread_tui.weread.provider import WereadProvider
+    from weread_cli.weread.provider import WereadProvider
 
     original_get_chapter = WereadProvider.get_chapter
 
@@ -529,15 +529,15 @@ async def test_background_prerender_failure_stays_silent_and_logs_sanitized_warn
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """后台下一章预渲染失败仅记脱敏告警日志，不弹错误通知、不置离线标记也不打扰当前阅读。"""
-    from weread_tui.core import diagnostics
-    from weread_tui.rendering.graphics_render import RenderError
+    from weread_cli.core import diagnostics
+    from weread_cli.rendering.graphics_render import RenderError
 
     scenario = SessionCacheScenario(tmp_path)
     attempted = asyncio.Event()
 
     async with open_reading_session(tmp_path, monkeypatch, scenario, delay=0.05) as (app, pilot):
         assert diagnostics.configure()
-        log = tmp_path / ".local/state/weread-tui/weread.log"
+        log = tmp_path / ".local/state/weread-cli/weread.log"
         ch2 = await wait_for_settled_page(app, pilot, chapter_uid="2")
         reader = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
         original_request = reader.render_workspace.worker.request

@@ -7,14 +7,14 @@ from typing import Any
 
 import httpx
 
-from weread_tui.account.credentials import Credentials, CredentialStore
-from weread_tui.core.models import ChapterDocument
-from weread_tui.reading.source_positions import prepare_document
-from weread_tui.weread.client import create_web_client
-from weread_tui.weread.constants import GATEWAY, SKILL_VERSION
-from weread_tui.weread.provider import WereadProvider
-from weread_tui.weread.write_client import WriteResult, matching_account, renew_session
-from weread_tui.weread.write_protocol import WriteContext, annotation_range
+from weread_cli.account.credentials import Credentials, CredentialStore
+from weread_cli.core.models import ChapterDocument
+from weread_cli.reading.source_positions import prepare_document
+from weread_cli.weread.client import create_web_client
+from weread_cli.weread.constants import GATEWAY, SKILL_VERSION
+from weread_cli.weread.provider import WereadProvider
+from weread_cli.weread.write_client import WriteResult, matching_account, renew_session
+from weread_cli.weread.write_protocol import WriteContext, annotation_range
 
 ROOT = Path(__file__).resolve().parents[1] / ".scratch/weread-tui-interaction"
 
@@ -122,7 +122,7 @@ async def load_write_context(
     diagnostic: dict[str, Any],
 ) -> WriteContext:
     """用 client 读取 book_id/chapter_uid 的实际上下文；require_timing_token 控制计时检查，diagnostic 仅存结构。"""
-    from weread_tui.weread.write_context import position_context
+    from weread_cli.weread.write_context import position_context
 
     def report(values: dict[str, Any]) -> None:
         """将共享构建器的脱敏 values 保存到诊断。"""

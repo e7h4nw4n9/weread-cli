@@ -10,10 +10,10 @@ import httpx
 import pytest
 from PIL import Image
 
-from weread_tui.account.credentials import Credentials
-from weread_tui.core.models import Book, Chapter, ChapterDocument
-from weread_tui.weread.client import create_web_client
-from weread_tui.weread.resources import load_images, verify_image
+from weread_cli.account.credentials import Credentials
+from weread_cli.core.models import Book, Chapter, ChapterDocument
+from weread_cli.weread.client import create_web_client
+from weread_cli.weread.resources import load_images, verify_image
 
 
 async def test_zip_images_are_cached_by_account_without_extracting_paths(tmp_path: Path) -> None:
@@ -206,7 +206,7 @@ async def test_image_redirect_cannot_request_an_unapproved_host(tmp_path: Path) 
 @pytest.mark.parametrize("code", [-2012, -2010, 401])
 async def test_session_expiry_is_not_reported_as_missing_images(tmp_path: Path, code: int) -> None:
     """code 为真实业务错误，失效必须传递到登录恢复边界。"""
-    from weread_tui.weread.web_reader import WebSessionExpired
+    from weread_cli.weread.web_reader import WebSessionExpired
 
     transport = httpx.MockTransport(
         lambda request: httpx.Response(401 if code == 401 else 200, json={"errCode": code})
@@ -229,7 +229,7 @@ async def test_image_loading_logs_levels_and_redacts_sensitive_urls(
     """验证 tar 失败、单图拒绝/HTTP/解码失败及缓存命中均按级记录且不泄露完整 URL 或文件名。"""
     import json
 
-    from weread_tui.core import diagnostics
+    from weread_cli.core import diagnostics
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     assert diagnostics.configure(level="debug")
@@ -272,7 +272,7 @@ async def test_image_loading_logs_levels_and_redacts_sensitive_urls(
         resources = await load_images(client, document, tmp_path / "cache", transport)
     assert len(resources.missing) == 3
 
-    content = (tmp_path / ".local/state/weread-tui/weread.log").read_text()
+    content = (tmp_path / ".local/state/weread-cli/weread.log").read_text()
     for sensitive in (
         "secret-archive-name",
         "secret-note",
@@ -314,10 +314,10 @@ async def test_image_fetch_failure_and_provider_fallbacks_are_logged(
     """验证 chapterInfos 故障、get_images 不可用降级、离线缓存回退及账号验证告警按级记录。"""
     import json
 
-    from weread_tui.account.account import AccountService
-    from weread_tui.account.credentials import CredentialStore
-    from weread_tui.core import diagnostics
-    from weread_tui.weread.provider import WereadProvider
+    from weread_cli.account.account import AccountService
+    from weread_cli.account.credentials import CredentialStore
+    from weread_cli.core import diagnostics
+    from weread_cli.weread.provider import WereadProvider
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     assert diagnostics.configure(level="info")
@@ -378,7 +378,7 @@ async def test_image_fetch_failure_and_provider_fallbacks_are_logged(
     )
     await account.restore()
 
-    content = (tmp_path / ".local/state/weread-tui/weread.log").read_text()
+    content = (tmp_path / ".local/state/weread-cli/weread.log").read_text()
     for sensitive in ("secret-server-error", "skey-secret", "key-secret", "示例书"):
         assert sensitive not in content
     level_stages = {

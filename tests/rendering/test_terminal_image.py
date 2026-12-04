@@ -4,7 +4,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from weread_tui.rendering.terminal_image import prepare_sixel
+from weread_cli.rendering.terminal_image import prepare_sixel
 
 
 def test_sixel_only_composites_translucent_pixels(tmp_path: Path) -> None:

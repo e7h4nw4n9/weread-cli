@@ -10,12 +10,12 @@ from textual.geometry import Size
 from textual.screen import ModalScreen
 from textual.widgets import LoadingIndicator, Static
 
-from weread_tui.account.account import AccountService
-from weread_tui.account.credentials import CredentialStore
-from weread_tui.core.models import Chapter
-from weread_tui.ui.catalogue import CatalogueScreen
-from weread_tui.ui.loading import LoadingState
-from weread_tui.ui.login import MAX_QR_ROWS, ApiKeyScreen, LoginScreen, qr_box_size
+from weread_cli.account.account import AccountService
+from weread_cli.account.credentials import CredentialStore
+from weread_cli.core.models import Chapter
+from weread_cli.ui.catalogue import CatalogueScreen
+from weread_cli.ui.loading import LoadingState
+from weread_cli.ui.login import MAX_QR_ROWS, ApiKeyScreen, LoginScreen, qr_box_size
 
 
 async def test_loading_state_shows_indicator_and_updates_label() -> None:
@@ -111,7 +111,7 @@ async def test_login_graphical_qr_respects_max_size_resizes_and_cleans_up_on_unm
     from textual_image._terminal import CellSize, get_cell_size
     from textual_image.renderable.tgp import Image as TGPRenderable
 
-    from weread_tui.terminal import terminal
+    from weread_cli.terminal import terminal
 
     monkeypatch.setattr(terminal, "Image", TGPRenderable)
     monkeypatch.setattr(get_cell_size, "_result", CellSize(10, 20), raising=False)

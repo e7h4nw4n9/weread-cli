@@ -9,11 +9,11 @@ from keyring.errors import KeyringError
 from test_credentials import MemoryKeyring
 from typer.testing import CliRunner
 
-from weread_tui.account.auth import LoginAttempt
-from weread_tui.account.browser_identity import browser_user_agent, detect_browser_identity
-from weread_tui.account.credentials import Credentials, CredentialStore
-from weread_tui.cli import app as cli
-from weread_tui.weread.client import create_web_client
+from weread_cli.account.auth import LoginAttempt
+from weread_cli.account.browser_identity import browser_user_agent, detect_browser_identity
+from weread_cli.account.credentials import Credentials, CredentialStore
+from weread_cli.cli import app as cli
+from weread_cli.weread.client import create_web_client
 
 
 @pytest.mark.parametrize(
@@ -82,8 +82,8 @@ async def test_login_and_restart_keep_the_same_identity() -> None:
 
 async def test_position_signature_uses_actual_http_identity() -> None:
     """实际客户端 UA 必须与进度 appId 的输入相同。"""
-    from weread_tui.weread.write_context import position_context
-    from weread_tui.weread.write_protocol import enter_payload, web_app_id
+    from weread_cli.weread.write_context import position_context
+    from weread_cli.weread.write_protocol import enter_payload, web_app_id
 
     ua = browser_user_agent("com.google.Chrome", "158.0.8127.38")
 

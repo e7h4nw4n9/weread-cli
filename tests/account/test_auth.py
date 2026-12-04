@@ -5,7 +5,7 @@ import asyncio
 import httpx
 import pytest
 
-from weread_tui.account.auth import LoginAttempt, LoginError
+from weread_cli.account.auth import LoginAttempt, LoginError
 
 
 async def test_scan_returns_web_credentials() -> None:
@@ -95,12 +95,12 @@ async def test_poll_cannot_accept_credentials_after_total_deadline(
         await asyncio.sleep(0.1)
         return httpx.Response(200, json={"webLoginVid": "reader", "accessToken": "secret"})
 
-    monkeypatch.setattr("weread_tui.account.auth.monotonic", lambda: 100.0)
+    monkeypatch.setattr("weread_cli.account.auth.monotonic", lambda: 100.0)
     async with httpx.AsyncClient(
         base_url="https://weread.qq.com", transport=httpx.MockTransport(respond)
     ) as client:
         login = LoginAttempt(client)
         await login.start()
-        monkeypatch.setattr("weread_tui.account.auth.monotonic", lambda: 399.99)
+        monkeypatch.setattr("weread_cli.account.auth.monotonic", lambda: 399.99)
         with pytest.raises(LoginError, match="过期"):
             await login.poll()

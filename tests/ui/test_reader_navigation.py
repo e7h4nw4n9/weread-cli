@@ -12,15 +12,15 @@ from textual.pilot import Pilot
 from textual_image._terminal import CellSize, get_cell_size
 from textual_image.renderable.tgp import Image as TGPRenderable
 
-from weread_tui.account.account import AccountService
-from weread_tui.account.credentials import Credentials, CredentialStore
-from weread_tui.storage.progress import ProgressStore
-from weread_tui.terminal import terminal
-from weread_tui.ui.app import WereadApp
-from weread_tui.ui.graphics_screen import GraphicsScreen
-from weread_tui.ui.help_screen import HelpScreen
-from weread_tui.ui.library import LibraryScreen
-from weread_tui.weread.chapter_protocol import encode_id
+from weread_cli.account.account import AccountService
+from weread_cli.account.credentials import Credentials, CredentialStore
+from weread_cli.storage.progress import ProgressStore
+from weread_cli.terminal import terminal
+from weread_cli.ui.app import WereadApp
+from weread_cli.ui.graphics_screen import GraphicsScreen
+from weread_cli.ui.help_screen import HelpScreen
+from weread_cli.ui.library import LibraryScreen
+from weread_cli.weread.chapter_protocol import encode_id
 
 
 async def wait_for_page(app: WereadApp, pilot: Pilot[None]) -> GraphicsScreen:
@@ -243,7 +243,7 @@ async def test_selecting_current_chapter_in_catalogue_starts_at_its_beginning(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """同章续读锚点可恢复，但目录 Enter 明确重回章首，不复用旧锚点。"""
-    from weread_tui.reading.source_positions import prepare_document
+    from weread_cli.reading.source_positions import prepare_document
 
     async with reading_app(tmp_path, monkeypatch) as (app, pilot, store):
         original = await wait_for_page(app, pilot)

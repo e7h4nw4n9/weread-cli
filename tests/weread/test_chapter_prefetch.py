@@ -10,17 +10,17 @@ import httpx
 import pytest
 from PIL import Image
 
-from weread_tui.account.credentials import Credentials
-from weread_tui.core import diagnostics
-from weread_tui.core.models import Book, Chapter, ChapterDocument
-from weread_tui.reading.reading_resume import load_resume, select_resume
-from weread_tui.reading.source_positions import prepare_document
-from weread_tui.storage.progress import ProgressStore
-from weread_tui.sync.models import CloudProgress, ReadingProgress
-from weread_tui.sync.position_sync import PositionSync
-from weread_tui.weread.chapter_protocol import ContentError, encode_id
-from weread_tui.weread.provider import WereadProvider
-from weread_tui.weread.write_protocol import utf16_length
+from weread_cli.account.credentials import Credentials
+from weread_cli.core import diagnostics
+from weread_cli.core.models import Book, Chapter, ChapterDocument
+from weread_cli.reading.reading_resume import load_resume, select_resume
+from weread_cli.reading.source_positions import prepare_document
+from weread_cli.storage.progress import ProgressStore
+from weread_cli.sync.models import CloudProgress, ReadingProgress
+from weread_cli.sync.position_sync import PositionSync
+from weread_cli.weread.chapter_protocol import ContentError, encode_id
+from weread_cli.weread.provider import WereadProvider
+from weread_cli.weread.write_protocol import utf16_length
 
 
 def _chapter_fixture(name: str = "chapter.json") -> dict[str, object]:
@@ -204,7 +204,7 @@ def _image_archive() -> bytes:
 
 def _read_log_events(home: Path) -> list[dict[str, object]]:
     """从 home 下的本地诊断日志解析全部 JSON 事件。"""
-    log_file = home / ".local/state/weread-tui/weread.log"
+    log_file = home / ".local/state/weread-cli/weread.log"
     events: list[dict[str, object]] = []
     for line in log_file.read_text(encoding="utf-8").splitlines():
         start = line.find("{")
@@ -290,7 +290,7 @@ async def test_prefetch_chapter_caches_text_stylesheet_images_and_logs_sanitized
     assert len(completed) == 2
     assert completed[0]["from_cache"] is False and completed[0]["images_cached"] == 1
     assert completed[1]["from_cache"] is True and completed[1]["images_cached"] == 1
-    raw_logs = (tmp_path / ".local/state/weread-tui/weread.log").read_text(encoding="utf-8")
+    raw_logs = (tmp_path / ".local/state/weread-cli/weread.log").read_text(encoding="utf-8")
     for sensitive in ("secret-skey", "机密书名", "机密章节名", "图片之前"):
         assert sensitive not in raw_logs
 
@@ -651,7 +651,7 @@ async def test_get_stylesheet_reuses_short_lived_psvts_from_get_chapter_and_pref
     # 2. prefetch_chapter 同时缓存正文与样式：只请求一次 /web/reader/
     requests.clear()
     # 注意：Chapter("3") 编码后路径需与 respond 匹配，直接从 chapter_protocol 编码验证
-    from weread_tui.weread.chapter_protocol import encode_id
+    from weread_cli.weread.chapter_protocol import encode_id
 
     ch3_suffix = "k" + encode_id("3")
 

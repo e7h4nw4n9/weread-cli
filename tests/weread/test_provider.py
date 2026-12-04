@@ -8,10 +8,10 @@ import httpx
 import pytest
 from PIL import Image
 
-from weread_tui.account.credentials import Credentials
-from weread_tui.core.models import Chapter, ChapterDocument
-from weread_tui.weread.provider import Book, ProviderError, WereadProvider
-from weread_tui.weread.web_reader import ChapterUnavailable
+from weread_cli.account.credentials import Credentials
+from weread_cli.core.models import Chapter, ChapterDocument
+from weread_cli.weread.provider import Book, ProviderError, WereadProvider
+from weread_cli.weread.web_reader import ChapterUnavailable
 
 
 async def test_bookshelf_to_catalogue_preserves_account_and_chapter_uid() -> None:

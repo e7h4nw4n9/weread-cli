@@ -20,9 +20,9 @@ from cloud_probe import (
     save_report,
 )
 
-from weread_tui.reading.source_positions import prepare_document
-from weread_tui.weread.write_client import WriteClient
-from weread_tui.weread.write_protocol import enter_payload, reading_payload
+from weread_cli.reading.source_positions import prepare_document
+from weread_cli.weread.write_client import WriteClient
+from weread_cli.weread.write_protocol import enter_payload, reading_payload
 
 JOURNAL = "reading-probe-session.json"
 REPORT = "reading-probe-report.json"

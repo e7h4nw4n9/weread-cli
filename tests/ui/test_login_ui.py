@@ -5,9 +5,9 @@ import asyncio
 import httpx
 from textual.widgets import Input, Static
 
-from weread_tui.account.account import AccountService
-from weread_tui.account.credentials import Credentials, CredentialStore
-from weread_tui.ui.app import WereadApp
+from weread_cli.account.account import AccountService
+from weread_cli.account.credentials import Credentials, CredentialStore
+from weread_cli.ui.app import WereadApp
 
 
 async def test_cancel_stops_pending_login_request() -> None:
@@ -95,7 +95,7 @@ async def test_successful_scan_updates_homepage_and_preserves_web_session() -> N
         assert "官方 API Key：未提供" in status
         assert "secret" not in status
         assert "需要补充官方 API Key" in str(app.query_one("#account-status", Static).content)
-        from weread_tui.ui.login import ApiKeyScreen
+        from weread_cli.ui.login import ApiKeyScreen
 
         assert isinstance(app.screen, ApiKeyScreen)
         await pilot.press("escape")

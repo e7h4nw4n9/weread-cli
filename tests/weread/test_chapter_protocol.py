@@ -2,7 +2,7 @@
 
 import pytest
 
-from weread_tui.weread.chapter_protocol import (
+from weread_cli.weread.chapter_protocol import (
     ContentError,
     decode_content,
     encode_id,

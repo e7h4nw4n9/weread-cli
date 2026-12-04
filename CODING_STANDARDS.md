@@ -21,7 +21,7 @@
 
 ### 缓存与渲染生命周期（详见 `docs/adr/0013-session-render-cache-and-loading-pipeline.md`）
 
-- **磁盘长期仅存原始缓存**：`~/.cache/weread-tui/` 长期只保存**原始阅读缓存**（`reading/`、`resources/`）；排版产物（PDF、书页 PNG、`PageMap`）仅存活于单次阅读的**会话渲染缓存**临时目录。
+- **磁盘长期仅存原始缓存**：`~/.cache/weread-cli/` 长期只保存**原始阅读缓存**（`reading/`、`resources/`）；排版产物（PDF、书页 PNG、`PageMap`）仅存活于单次阅读的**会话渲染缓存**临时目录。
 - **离书彻底销毁**：返回书架、会话失效收口或退出应用时，必须关闭渲染子进程并彻底删除会话临时渲染目录，磁盘不得遗留渲染 PDF 或页面位图。
 
 ### 离线语义、同步与连接隔离

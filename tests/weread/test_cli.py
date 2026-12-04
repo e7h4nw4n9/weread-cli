@@ -37,7 +37,7 @@ def test_help_does_not_import_ui_or_native_libraries(tmp_path: Path) -> None:
 import sys
 class DenyNative:
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.split('.')[0] in ('weasyprint', 'pypdfium2', 'textual_image') or fullname == 'weread_tui.ui.app':
+        if fullname.split('.')[0] in ('weasyprint', 'pypdfium2', 'textual_image') or fullname == 'weread_cli.ui.app':
             raise ImportError('help imported rendering')
 sys.meta_path.insert(0, DenyNative())
 """)
@@ -105,8 +105,8 @@ def test_successful_startup_is_silent(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """monkeypatch 提供已通过的环境；capsys 验证普通启动与 doctor 的输出差异。"""
-    from weread_tui.cli import check_startup
-    from weread_tui.terminal import startup
+    from weread_cli.cli import check_startup
+    from weread_cli.terminal import startup
 
     report = startup.StartupReport(
         terminal=startup.TerminalProbe("kitty", 10, 20, "#000000", "#ffffff")
@@ -163,9 +163,9 @@ def test_doctor_supports_parent_and_subcommand_log_level(
     """arguments 覆盖父级与子命令参数位置，验证生效等级并记录 startup.doctor。"""
     from typer.testing import CliRunner
 
-    from weread_tui.cli import app
-    from weread_tui.core import diagnostics
-    from weread_tui.terminal import startup
+    from weread_cli.cli import app
+    from weread_cli.core import diagnostics
+    from weread_cli.terminal import startup
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     report = startup.StartupReport(
@@ -176,7 +176,7 @@ def test_doctor_supports_parent_and_subcommand_log_level(
     result = CliRunner().invoke(app, arguments)
     assert result.exit_code == 0, result.output
     assert diagnostics.current_level_name() == expected_level
-    content = (tmp_path / ".local/state/weread-tui/weread.log").read_text()
+    content = (tmp_path / ".local/state/weread-cli/weread.log").read_text()
     assert '"stage": "startup.doctor"' in content
 
 
@@ -186,9 +186,9 @@ def test_logout_logs_info_when_log_level_info(
     """logout 支持 --log-level 并在 info 级别记录 account.logout。"""
     from typer.testing import CliRunner
 
-    from weread_tui.account.credentials import CredentialStore
-    from weread_tui.cli import app
-    from weread_tui.core import diagnostics
+    from weread_cli.account.credentials import CredentialStore
+    from weread_cli.cli import app
+    from weread_cli.core import diagnostics
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     store = CredentialStore()
@@ -197,5 +197,5 @@ def test_logout_logs_info_when_log_level_info(
     result = CliRunner().invoke(app, ["logout", "--log-level", "info"])
     assert result.exit_code == 0, result.output
     assert diagnostics.current_level_name() == "info"
-    content = (tmp_path / ".local/state/weread-tui/weread.log").read_text()
+    content = (tmp_path / ".local/state/weread-cli/weread.log").read_text()
     assert '"stage": "account.logout"' in content

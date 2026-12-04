@@ -10,12 +10,12 @@ from textual.app import App
 from textual.pilot import Pilot
 from textual_image._terminal import CellSize, get_cell_size
 
-from weread_tui.account.credentials import Credentials
-from weread_tui.core.models import Book, Chapter, ChapterDocument
-from weread_tui.storage.progress import ProgressStore
-from weread_tui.terminal.terminal import TerminalCapabilities
-from weread_tui.ui.graphics_screen import GraphicsScreen
-from weread_tui.weread.provider import WereadProvider
+from weread_cli.account.credentials import Credentials
+from weread_cli.core.models import Book, Chapter, ChapterDocument
+from weread_cli.storage.progress import ProgressStore
+from weread_cli.terminal.terminal import TerminalCapabilities
+from weread_cli.ui.graphics_screen import GraphicsScreen
+from weread_cli.weread.provider import WereadProvider
 
 
 @pytest.fixture

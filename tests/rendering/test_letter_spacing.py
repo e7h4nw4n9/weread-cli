@@ -6,9 +6,9 @@ from pathlib import Path
 import pypdfium2  # type: ignore[import-untyped]
 import pytest
 
-from weread_tui.reading.source_positions import prepare_document
-from weread_tui.rendering.graphics_render import RenderSession
-from weread_tui.rendering.letter_spacing import (
+from weread_cli.reading.source_positions import prepare_document
+from weread_cli.rendering.graphics_render import RenderSession
+from weread_cli.rendering.letter_spacing import (
     DEFAULT_LETTER_SPACING_SCALE,
     apply_letter_spacing_spans,
     classify_spacing_char,

@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from PIL import Image
 
-from weread_tui.rendering.graphics_render import RenderSession
+from weread_cli.rendering.graphics_render import RenderSession
 
 
 async def test_graphic_pages_fit_requested_viewport(tmp_path: Path) -> None:

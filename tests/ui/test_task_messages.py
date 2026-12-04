@@ -5,10 +5,10 @@ import pytest
 from textual.screen import ModalScreen
 from textual.widgets import Static
 
-from weread_tui.account.account import AccountService
-from weread_tui.account.credentials import Credentials, CredentialStore
-from weread_tui.ui.app import WereadApp
-from weread_tui.ui.task_messages import MessageHost, TaskNotice
+from weread_cli.account.account import AccountService
+from weread_cli.account.credentials import Credentials, CredentialStore
+from weread_cli.ui.app import WereadApp
+from weread_cli.ui.task_messages import MessageHost, TaskNotice
 
 
 def message_app() -> WereadApp:

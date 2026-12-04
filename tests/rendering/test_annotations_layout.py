@@ -2,9 +2,9 @@
 
 from pathlib import Path
 
-from weread_tui.core.annotations import assign_hint_labels
-from weread_tui.reading.source_positions import prepare_document
-from weread_tui.rendering.graphics_render import RenderSession
+from weread_cli.core.annotations import assign_hint_labels
+from weread_cli.reading.source_positions import prepare_document
+from weread_cli.rendering.graphics_render import RenderSession
 
 
 def test_assign_hint_labels_uses_single_keys_then_prefix_free_pairs() -> None:

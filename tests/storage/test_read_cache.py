@@ -6,12 +6,12 @@ from pathlib import Path
 import httpx
 import pytest
 
-from weread_tui.account.credentials import Credentials
-from weread_tui.core.positions import ContentAnchor
-from weread_tui.reading.reading_resume import ResumePlan, load_resume
-from weread_tui.sync.models import CloudProgress, ReadingProgress
-from weread_tui.weread.chapter_protocol import ContentError
-from weread_tui.weread.provider import ProviderError, WereadProvider
+from weread_cli.account.credentials import Credentials
+from weread_cli.core.positions import ContentAnchor
+from weread_cli.reading.reading_resume import ResumePlan, load_resume
+from weread_cli.sync.models import CloudProgress, ReadingProgress
+from weread_cli.weread.chapter_protocol import ContentError
+from weread_cli.weread.provider import ProviderError, WereadProvider
 
 
 async def test_offline_book_catalogue_and_chapter_use_account_cache(tmp_path: Path) -> None:

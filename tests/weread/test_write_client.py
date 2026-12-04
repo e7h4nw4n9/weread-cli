@@ -5,15 +5,15 @@ import json
 import httpx
 import pytest
 
-from weread_tui.account.credentials import Credentials
-from weread_tui.weread.client import create_web_client
-from weread_tui.weread.write_client import (
+from weread_cli.account.credentials import Credentials
+from weread_cli.weread.client import create_web_client
+from weread_cli.weread.write_client import (
     WriteClient,
     is_auth_http_status,
     matching_account,
     renew_session,
 )
-from weread_tui.weread.write_protocol import WriteContext
+from weread_cli.weread.write_protocol import WriteContext
 
 CONTEXT = WriteContext("1", "2", 1, 7, "page-ps", "page-pc", "page-token")
 
@@ -298,7 +298,7 @@ async def test_write_result_classifies_429_3xx_and_exposes_sanitized_reason_and_
 
 async def test_write_client_propagates_response_account_mismatch() -> None:
     """写回响应携带其他账号 wr_vid 时，专用异常穿透写回边界且兼容 httpx.RequestError。"""
-    from weread_tui.account.web_session import ResponseAccountMismatch
+    from weread_cli.account.web_session import ResponseAccountMismatch
 
     def respond(_request: httpx.Request) -> httpx.Response:
         """模拟服务端写回响应下发跨账号 Cookie。"""
