@@ -55,6 +55,17 @@ def _cookie_material_state(
     )
 
 
+@dataclass(frozen=True)
+class SessionRenewal:
+    """记录本网页会话的最近一次续期结果、已完成前核对的 API Key 和后核对状态。"""
+
+    response: dict[str, Any] | Exception = field(repr=False)
+    generation: int
+    checked_key: str | None = field(default=None, repr=False)
+    post_checked: bool = False
+    post_error: Exception | None = field(default=None, repr=False)
+
+
 @dataclass
 class WebSessionState:
     """持有实际响应的 Cookie 元数据；保存回调仅属于当前登录账号。"""
@@ -63,12 +74,15 @@ class WebSessionState:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     save: Callable[[], Awaitable[None]] | None = field(default=None, repr=False)
     generation: int = 0
+    renewal_epoch: int = 0
+    renewal: SessionRenewal | None = field(default=None, repr=False)
     account_id: str = ""
     active: bool = True
 
     async def prepare(self, request: httpx.Request) -> None:
         """发送前使用共享状态，避免存活客户端继续发送旧认证。"""
         request.extensions["weread_generation"] = self.generation
+        request.extensions["weread_renewal_epoch"] = self.renewal_epoch
         if request.url.host != "weread.qq.com":
             request.headers.pop("X-Skey", None)
             request.headers.pop("X-Vid", None)

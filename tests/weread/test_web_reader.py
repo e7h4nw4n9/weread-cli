@@ -10,9 +10,10 @@ import pytest
 
 from weread_cli.weread.chapter_protocol import ContentError
 from weread_cli.weread.web_reader import (
+    ChapterPageState,
     WebSessionExpired,
     fetch_chapter,
-    fetch_chapter_with_token,
+    fetch_chapter_with_page_state,
     fetch_stylesheet,
 )
 
@@ -196,7 +197,7 @@ async def test_chapter_or_book_mismatch_fails_and_logs_warning(
     )
 
 
-async def test_fetch_chapter_with_token_fetches_epub_parts_concurrently_without_stylesheet(
+async def test_fetch_chapter_with_page_state_fetches_epub_parts_concurrently_without_stylesheet(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """确认 e_0 后并发请求 e_1 与 e_3，返回页面状态令牌且不请求 e_2 样式分片。"""
@@ -236,7 +237,7 @@ async def test_fetch_chapter_with_token_fetches_epub_parts_concurrently_without_
     async with httpx.AsyncClient(
         base_url="https://weread.qq.com", transport=httpx.MockTransport(respond)
     ) as client:
-        source, format_name, psvts = await fetch_chapter_with_token(client, "1", "2")
+        source, format_name, psvts = await fetch_chapter_with_page_state(client, "1", "2")
     assert source == fixture["source"]
     assert format_name == "epub"
     assert psvts.psvts == "token-ep1"
@@ -289,12 +290,16 @@ async def test_fetch_stylesheet_reuses_psvts_and_falls_back_on_stale_token() -> 
     async with httpx.AsyncClient(
         base_url="https://weread.qq.com", transport=httpx.MockTransport(respond)
     ) as client:
-        css = await fetch_stylesheet(client, "1", "2", psvts="valid-ps")
+        css = await fetch_stylesheet(
+            client, "1", "2", page_state=ChapterPageState.from_token("valid-ps")
+        )
         assert css == style["source"]
         assert requested == [("POST", "/web/book/chapter/e_2")]
 
         requested.clear()
-        recovered = await fetch_stylesheet(client, "1", "2", psvts="stale-ps")
+        recovered = await fetch_stylesheet(
+            client, "1", "2", page_state=ChapterPageState.from_token("stale-ps")
+        )
         assert recovered == style["source"]
         assert requested[0] == ("POST", "/web/book/chapter/e_2")
         assert requested[1][0] == "GET" and requested[1][1].startswith("/web/reader/")
@@ -302,5 +307,30 @@ async def test_fetch_stylesheet_reuses_psvts_and_falls_back_on_stale_token() -> 
 
         requested.clear()
         with pytest.raises(WebSessionExpired):
-            await fetch_stylesheet(client, "1", "2", psvts="expired-session-ps")
+            await fetch_stylesheet(
+                client, "1", "2", page_state=ChapterPageState.from_token("expired-session-ps")
+            )
         assert requested == [("POST", "/web/book/chapter/e_2")]
+
+
+@pytest.mark.parametrize(
+    "status,body",
+    [(403, "denied"), (503, "unavailable"), (200, "{"), (200, "bad-fragment")],
+)
+async def test_stylesheet_other_failures_do_not_refresh_page(status: int, body: str) -> None:
+    """status 和 body 模拟非旧页面状态故障，只允许发出一次样式请求。"""
+    requests: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """记录 request，阅读页刷新会使断言失败。"""
+        requests.append(request.url.path)
+        return httpx.Response(status, text=body)
+
+    async with httpx.AsyncClient(
+        base_url="https://weread.qq.com", transport=httpx.MockTransport(respond)
+    ) as client:
+        with pytest.raises(ContentError):
+            await fetch_stylesheet(
+                client, "1", "2", page_state=ChapterPageState.from_token("cached")
+            )
+    assert requests == ["/web/book/chapter/e_2"]

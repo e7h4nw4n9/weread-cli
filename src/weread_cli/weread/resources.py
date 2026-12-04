@@ -198,7 +198,7 @@ async def load_images(
             check_response(response)
             records = response.json()
             if isinstance(records, dict):
-                check_service_error(records)
+                check_service_error(records, target=response.request.url.path, response=response)
                 records = records.get("data", [records])
             if isinstance(records, dict):
                 records = [records]

@@ -24,32 +24,56 @@ from weread_cli.weread.constants import WEB_ORIGIN
 class WebSessionExpired(ContentError):
     """认证被拒绝，由账号会话协调器判断续期或重新扫码。"""
 
-    def __init__(self, message: str, *, code: int | None = None, target: str = "") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: int | None = None,
+        target: str = "",
+        renewal_epoch: int | None = None,
+    ) -> None:
         """code/target 仅供续期协调，不携带响应正文或凭据。"""
         super().__init__(message)
         self.code, self.target = code, target
+        self.renewal_epoch = renewal_epoch
 
 
 class ChapterUnavailable(ContentError):
     """网络无法访问正文或样式，可尝试本人已有的阅读缓存。"""
 
 
+class StaleStyleState(ContentError):
+    """样式请求的旧页面状态遭遇兼容性拒绝。"""
+
+
 def check_response(response: httpx.Response) -> None:
     """区分 response 的登录失效和访问拒绝，其他 HTTP 错误由上层显示。"""
     if response.status_code == 401:
         raise WebSessionExpired(
-            "网页会话已失效，请重新扫码登录。", code=401, target=response.request.url.path
+            "网页会话已失效，请重新扫码登录。",
+            code=401,
+            target=response.request.url.path,
+            renewal_epoch=response.request.extensions.get("weread_renewal_epoch"),
         )
     if response.status_code == 403:
         raise ContentError("该章节被拒绝访问，请在官方网页端确认阅读权限。")
     response.raise_for_status()
 
 
-def check_service_error(data: dict[str, Any], *, target: str = "") -> None:
+def check_service_error(
+    data: dict[str, Any], *, target: str = "", response: httpx.Response | None = None
+) -> None:
     """识别正文端点在 HTTP 成功响应 data 中返回的错误。"""
     code = data.get("errCode", data.get("errcode", 0))
     if code in (-2010, -2012, -2013):
-        raise WebSessionExpired("网页会话已失效，请重新扫码登录。", code=code, target=target)
+        raise WebSessionExpired(
+            "网页会话已失效，请重新扫码登录。",
+            code=code,
+            target=target,
+            renewal_epoch=response.request.extensions.get("weread_renewal_epoch")
+            if response
+            else None,
+        )
     if code:
         detail = f"（{code}）" if type(code) is int else ""
         raise ContentError(f"正文服务拒绝请求{detail}，请检查官方网页端的访问权限。")
@@ -89,11 +113,12 @@ class ChapterPageState:
 
     psvts: str
     pclts: str
+    renewal_epoch: int | None = None
 
     @classmethod
-    def from_token(cls, psvts: str) -> "ChapterPageState":
-        """用 psvts 建立页面状态，初始化时钟只取一次。"""
-        return cls(psvts, encode_id(str(int(time()))))
+    def from_token(cls, psvts: str, *, renewal_epoch: int | None = None) -> "ChapterPageState":
+        """用 psvts 和阅读页请求代次建立页面状态，初始化时钟只取一次。"""
+        return cls(psvts, encode_id(str(int(time()))), renewal_epoch)
 
 
 async def chapter_part(
@@ -125,12 +150,14 @@ async def chapter_part(
     text = response.text
     if text.lstrip().startswith("{"):
         data: dict[str, Any] = response.json()
-        check_service_error(data, target=f"/web/book/chapter/{endpoint}")
+        if endpoint == "e_2" and data.get("errCode", data.get("errcode")) == -1:
+            raise StaleStyleState("原书样式的页面状态不可用。")
+        check_service_error(data, target=f"/web/book/chapter/{endpoint}", response=response)
         return data
     return verify_fragment(text)
 
 
-async def fetch_chapter_with_token(
+async def fetch_chapter_with_page_state(
     client: httpx.AsyncClient, book_id: str, chapter_uid: str
 ) -> tuple[str, str, ChapterPageState]:
     """获取 book_id/chapter_uid 的正文、格式与短期页面状态；client 仅使用本人授权会话。"""
@@ -140,7 +167,9 @@ async def fetch_chapter_with_token(
         response = await client.get(path)
         check_response(response)
         state = reader_state(response.text, book_id, chapter_uid)
-        page = ChapterPageState.from_token(state["psvts"])
+        page = ChapterPageState.from_token(
+            state["psvts"], renewal_epoch=response.request.extensions.get("weread_renewal_epoch")
+        )
         first = await chapter_part(client, "e_0", book_id, chapter_uid, page, referer)
         format_name = "epub"
         parts: list[str] = []
@@ -184,7 +213,7 @@ async def fetch_chapter(
     client: httpx.AsyncClient, book_id: str, chapter_uid: str
 ) -> tuple[str, str]:
     """获取 book_id/chapter_uid 的正文与格式；client 仅使用本人授权会话。"""
-    source, format_name, _ = await fetch_chapter_with_token(client, book_id, chapter_uid)
+    source, format_name, _ = await fetch_chapter_with_page_state(client, book_id, chapter_uid)
     return source, format_name
 
 
@@ -205,25 +234,24 @@ async def fetch_stylesheet(
     book_id: str,
     chapter_uid: str,
     *,
-    psvts: str | ChapterPageState | None = None,
+    page_state: ChapterPageState | None = None,
 ) -> str:
-    """读取 book_id/chapter_uid 的原书 CSS；传入短期页面状态或 psvts 时直取 e_2，异常则回退重取阅读页一次。"""
+    """读取 book_id/chapter_uid 的原书 CSS；传入短期 page_state 时直取 e_2，仅 -1 拒绝时回退重取阅读页一次。"""
     path = f"/web/reader/{encode_id(book_id)}k{encode_id(chapter_uid)}"
     referer = WEB_ORIGIN + path
     try:
-        if psvts:
+        if page_state is not None:
             try:
-                page = ChapterPageState.from_token(psvts) if isinstance(psvts, str) else psvts
-                return await _fetch_style_part(client, book_id, chapter_uid, page, referer)
-            except (WebSessionExpired, ChapterUnavailable):
-                raise
-            except (ContentError, httpx.HTTPStatusError, json.JSONDecodeError, UnicodeError):
-                # 短期状态令牌可能已过期或失效，回退拉取阅读页刷新 psvts 后重试一次。
+                return await _fetch_style_part(client, book_id, chapter_uid, page_state, referer)
+            except StaleStyleState:
+                # 仅保留既有 -1 回执的单次兼容刷新。
                 pass
         response = await client.get(path)
         check_response(response)
         state = reader_state(response.text, book_id, chapter_uid)
-        page = ChapterPageState.from_token(state["psvts"])
+        page = ChapterPageState.from_token(
+            state["psvts"], renewal_epoch=response.request.extensions.get("weread_renewal_epoch")
+        )
         return await _fetch_style_part(client, book_id, chapter_uid, page, referer)
     except httpx.RequestError:
         raise ChapterUnavailable("原书样式网络不可用。") from None

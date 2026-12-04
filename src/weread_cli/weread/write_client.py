@@ -72,7 +72,9 @@ async def renew_session(client: httpx.AsyncClient, target_path: str) -> dict[str
         follow_redirects=False,
     )
     response.raise_for_status()
-    data: dict[str, Any] = response.json()
+    data = response.json()
+    if not isinstance(data, dict):
+        raise ValueError("网页续期回执不是对象。")
     return data
 
 

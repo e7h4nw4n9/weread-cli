@@ -903,6 +903,7 @@ class PositionSync:
         require_timing_token: bool,
     ) -> WriteContext:
         """通过 client 拉取并缓存 book_id/chapter_uid 的写回上下文；拉取失败时立即清除旧缓存。"""
+        renewal_epoch = self.provider.renewal_epoch
         try:
             context = await position_context(
                 client, book_id, chapter_uid, require_timing_token=require_timing_token
@@ -910,6 +911,8 @@ class PositionSync:
         except BaseException:
             self.provider.invalidate_write_context(book_id, chapter_uid)
             raise
+        if self.provider.renewal_epoch != renewal_epoch:
+            raise ProviderError("网页会话已更新，请重试同步。")
         self.provider.store_write_context(context)
         return context
 
@@ -931,33 +934,16 @@ class PositionSync:
         if isinstance(prefetched, WriteContext):
             self.provider.store_write_context(prefetched)
             return prefetched, renewed_this_sync, False
-        renewal_epoch = self.provider.write_renewal_epoch
-        if (
-            isinstance(prefetched, WebSessionExpired)
-            and not renewed_this_sync
-            and prefetched.code != -2013
-        ):
-            await self.provider.renew_write_session(
-                expected_epoch=renewal_epoch,
-                rejection_code=prefetched.code,
-                target_path=prefetched.target or "/web/reader/",
-            )
-            return (
-                await self._fetch_and_store_context(
-                    client, book_id, chapter_uid, require_timing_token=require_timing_token
-                ),
-                True,
-                False,
-            )
-        if isinstance(prefetched, BaseException):
-            self.provider.invalidate_write_context(book_id, chapter_uid)
-            raise prefetched
-        cached = self.provider.cached_write_context(
-            book_id, chapter_uid, require_timing_token=require_timing_token
-        )
-        if cached is not None:
-            return cached, renewed_this_sync, True
+        renewal_epoch = self.provider.renewal_epoch
         try:
+            if isinstance(prefetched, BaseException):
+                self.provider.invalidate_write_context(book_id, chapter_uid)
+                raise prefetched
+            cached = self.provider.cached_write_context(
+                book_id, chapter_uid, require_timing_token=require_timing_token
+            )
+            if cached is not None:
+                return cached, renewed_this_sync, True
             context = await self._fetch_and_store_context(
                 client, book_id, chapter_uid, require_timing_token=require_timing_token
             )
@@ -965,17 +951,16 @@ class PositionSync:
             if renewed_this_sync or error.code == -2013:
                 raise
             await self.provider.renew_write_session(
-                expected_epoch=renewal_epoch,
+                expected_epoch=(
+                    error.renewal_epoch if error.renewal_epoch is not None else renewal_epoch
+                ),
                 rejection_code=error.code,
                 target_path=error.target or "/web/reader/",
             )
-            return (
-                await self._fetch_and_store_context(
-                    client, book_id, chapter_uid, require_timing_token=require_timing_token
-                ),
-                True,
-                False,
+            context = await self._fetch_and_store_context(
+                client, book_id, chapter_uid, require_timing_token=require_timing_token
             )
+            renewed_this_sync = True
         return context, renewed_this_sync, False
 
     def _abort_rejected_attempt(
@@ -1012,7 +997,7 @@ class PositionSync:
         auth_retried = renewed_this_sync
         token_retried = False
         while True:
-            renewal_epoch = self.provider.write_renewal_epoch
+            renewal_epoch = self.provider.renewal_epoch
             send_context, payload = _build_write_payload(context, send_event, percentage, interval)
             state.context_diagnostics = _ContextDiagnostics(
                 cached=context_cached,
@@ -1054,30 +1039,14 @@ class PositionSync:
                     context_cached = False
                 else:
                     token_retried = True
-                    try:
-                        context = await self._fetch_and_store_context(
-                            client,
-                            book_id,
-                            chapter_uid,
-                            require_timing_token=True,
-                        )
-                        context_cached = False
-                    except WebSessionExpired as error:
-                        if auth_retried or error.code == -2013:
-                            raise
-                        auth_retried = True
-                        await self.provider.renew_write_session(
-                            expected_epoch=renewal_epoch,
-                            rejection_code=error.code,
-                            target_path=error.target or "/web/getConfig",
-                        )
-                        context = await self._fetch_and_store_context(
-                            client,
-                            book_id,
-                            chapter_uid,
-                            require_timing_token=True,
-                        )
-                        context_cached = False
+                    context, auth_retried, context_cached = await self._obtain_write_context(
+                        client,
+                        book_id,
+                        chapter_uid,
+                        require_timing_token=True,
+                        renewed_this_sync=auth_retried,
+                        prefetched=None,
+                    )
                 if not current():
                     self._abort_rejected_attempt(send_event, interval)
                     return None, send_event

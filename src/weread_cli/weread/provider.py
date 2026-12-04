@@ -11,7 +11,11 @@ from typing import Any, TypeVar
 import httpx
 
 from weread_cli.account.credentials import Credentials
-from weread_cli.account.web_session import AUTH_COOKIE_NAMES
+from weread_cli.account.web_session import (
+    AUTH_COOKIE_NAMES,
+    ResponseAccountMismatch,
+    SessionRenewal,
+)
 from weread_cli.core.diagnostics import debug, failure, info, warning
 from weread_cli.core.models import Book as Book
 from weread_cli.core.models import Chapter as Chapter
@@ -29,7 +33,7 @@ from weread_cli.weread.web_reader import (
     ChapterPageState,
     ChapterUnavailable,
     WebSessionExpired,
-    fetch_chapter_with_token,
+    fetch_chapter_with_page_state,
     fetch_stylesheet,
 )
 from weread_cli.weread.write_client import (
@@ -109,7 +113,8 @@ class WereadProvider:
         self._tar_cache: dict[str, dict[str, str]] = {}
         self._write_contexts: dict[tuple[str, str], tuple[WriteContext, float]] = {}
         self._write_context_epoch = 0
-        self._write_renewal_epoch = 0
+        self._observed_renewal_epoch = self.renewal_epoch
+
         self._last_write_account_check_at: float | None = None
         self._checked_write_account_generation = -1
 
@@ -117,12 +122,17 @@ class WereadProvider:
         """清空当前会话内存中的书籍目录、短期页面状态令牌、写回上下文与资源包索引缓存。"""
         self._chapters_cache.clear()
         self._chapter_page_cache.clear()
-        self._tar_cache.clear()
+        self._tar_cache = {}
         self.invalidate_write_context()
 
     def _store_chapter_page(self, book_id: str, chapter_uid: str, page: ChapterPageState) -> None:
         """在内存中短期保存 book_id/chapter_uid 的页面状态及页面时钟，供紧随的样式请求复用。"""
-        self._chapter_page_cache[(book_id, chapter_uid)] = (page, monotonic() + PSVTS_TTL_SECONDS)
+        self._observe_renewal()
+        if page.renewal_epoch is None or page.renewal_epoch == self.renewal_epoch:
+            self._chapter_page_cache[(book_id, chapter_uid)] = (
+                page,
+                monotonic() + PSVTS_TTL_SECONDS,
+            )
 
     def _pop_chapter_page(self, book_id: str, chapter_uid: str) -> ChapterPageState | None:
         """取出并返回 book_id/chapter_uid 尚未过期的短期页面状态；过期或缺失返回 None。"""
@@ -140,6 +150,7 @@ class WereadProvider:
 
     def web_client(self) -> httpx.AsyncClient:
         """惰性创建并复用共享网页会话连接池，会话代次变化时原地同步认证 Cookie 与 X-Skey。"""
+        self._observe_renewal()
         if self._web_client is None or self._web_client.is_closed:
             self._web_client = create_web_client(self.credentials, self.transport)
             self._web_client_generation = self.credentials.session.generation
@@ -163,17 +174,18 @@ class WereadProvider:
         return bool(self.credentials.skey)
 
     @property
-    def write_context_epoch(self) -> int:
-        """返回写回上下文缓存代次；每次续期、清空或会话重置时递增，用于丢弃跨续期预取结果。"""
-        return self._write_context_epoch
+    def write_context_epoch(self) -> tuple[int, int]:
+        """返回共享续期和本地缓存两种代次，供调用方丢弃过期预取结果。"""
+        return self.renewal_epoch, self._write_context_epoch
 
     @property
-    def write_renewal_epoch(self) -> int:
-        """返回写回续期成功代次，供并发写回在锁内判重。"""
-        return self._write_renewal_epoch
+    def renewal_epoch(self) -> int:
+        """返回共享续期代次，供原请求记录是否已有其他请求续期。"""
+        return self.credentials.session.renewal_epoch
 
     def needs_write_account_check(self) -> bool:
         """判断首次写回、会话代次变化或超出 10 分钟窗口时是否需要核对账号。"""
+        self._observe_renewal()
         return (
             self._last_write_account_check_at is None
             or self._checked_write_account_generation != self.credentials.session.generation
@@ -184,6 +196,7 @@ class WereadProvider:
         self, book_id: str, chapter_uid: str, *, require_timing_token: bool = False
     ) -> WriteContext | None:
         """读取同会话已缓存的 book_id/chapter_uid 写回上下文；require_timing_token 为真且缺少 token 时返回 None。"""
+        self._observe_renewal()
         entry = self._write_contexts.get((book_id, chapter_uid))
         if entry is None:
             return None
@@ -194,6 +207,7 @@ class WereadProvider:
 
     def write_context_age(self, book_id: str, chapter_uid: str) -> float | None:
         """返回 book_id/chapter_uid 已缓存写回上下文的存活秒数（取整 1 位小数），未命中返回 None。"""
+        self._observe_renewal()
         entry = self._write_contexts.get((book_id, chapter_uid))
         if entry is None:
             return None
@@ -202,6 +216,7 @@ class WereadProvider:
 
     def store_write_context(self, context: WriteContext) -> None:
         """将 context 及其写入单调时间缓存在当前会话内存中，供同章后续写回复用。"""
+        self._observe_renewal()
         self._write_contexts[(context.book_id, context.chapter_uid)] = (context, monotonic())
 
     def invalidate_write_context(
@@ -253,58 +268,152 @@ class WereadProvider:
                 self._last_write_account_check_at = monotonic()
                 self._checked_write_account_generation = session.generation
 
-    async def renew_write_session(
-        self, *, expected_epoch: int, rejection_code: int | None, target_path: str
-    ) -> None:
-        """收到明确拒绝后，按 expected_epoch 合并续期并在续期前后核对账号。"""
+    async def _renew_web_session(
+        self,
+        *,
+        expected_epoch: int,
+        rejection_code: int | None,
+        target_path: str,
+        writing: bool = False,
+    ) -> tuple[dict[str, Any], bool]:
+        """在同一会话锁内协调续期；writing 为真时复用前必须已做同账号双重核对。"""
         session = self.credentials.session
-        if not session.active:
-            await self._close_web_client()
-            raise WebSessionExpired("网页会话已失效。")
+        key = self.credentials.api_key if writing else None
         async with session.lock:
             if not session.active:
                 await self._close_web_client()
-                raise WebSessionExpired("网页会话已失效。")
-            if self._write_renewal_epoch != expected_epoch:
-                return
-            # 一旦进入续期流程即先失效旧上下文，避免续期中途失败残留陈旧状态。
-            self._last_write_account_check_at = None
-            self.invalidate_write_context()
-            self._chapter_page_cache.clear()
-            client = self.web_client()
-            await self._verify_write_account(client, "读写账号核对已失效。", "读写账号未匹配。")
-            renewal = await self._call_write_auth(
-                lambda: renew_session(client, target_path), "网页会话续期已失效。"
-            )
-            code = renewal.get("errCode", renewal.get("errcode"))
-            if type(code) is int and code in AUTH_ERROR_CODES:
-                raise WebSessionExpired("网页会话续期已失效。")
-            success = renewal.get("succ")
-            if not renewal_allows_retry(
-                renewal, rejection_code=rejection_code, target_path=target_path
+                if writing:
+                    raise WebSessionExpired("网页会话已失效。")
+                raise ChapterUnavailable("账号会话已变化，请重新打开书籍。")
+            previous = session.renewal
+            if (
+                session.renewal_epoch != expected_epoch
+                and previous is not None
+                and previous.generation == session.generation
             ):
-                if "succ" not in renewal:
-                    success_state = "missing"
-                elif success == 1:
-                    success_state = "confirmed"
-                elif success == 0:
-                    success_state = "failed"
-                elif success == "1":
-                    success_state = "string_one"
-                else:
-                    success_state = "other"
-                warning(
-                    "web_session.write_renewal_unconfirmed",
-                    succ_state=success_state,
-                    response_empty=not renewal,
-                    has_error_code=bool(code),
-                    error_code=code if type(code) is int else None,
+                self._observe_renewal()
+                response = previous.response
+                if isinstance(response, Exception):
+                    raise self._renewal_error(response)
+                allowed = renewal_allows_retry(
+                    response, rejection_code=rejection_code, target_path=target_path
                 )
-                raise ValueError("网页会话续期未确认，未写入位置。")
-            await self._verify_write_account(client, "续期后账号核对已失效。", "续期后账号未匹配。")
-            self._write_renewal_epoch += 1
-            self._last_write_account_check_at = monotonic()
-            self._checked_write_account_generation = session.generation
+                if not writing or not allowed:
+                    return response, allowed
+                if previous.checked_key == key:
+                    await self._verify_after_renewal(previous)
+                    return response, True
+
+            self._invalidate_renewal_caches()
+            client = self.web_client()
+            if writing:
+                await self._verify_write_account(client, "读写账号核对已失效。", "读写账号未匹配。")
+            generation = session.generation
+            try:
+                response = await renew_session(client, target_path)
+            except (httpx.HTTPError, ValueError) as error:
+                session.renewal_epoch += 1
+                self._observed_renewal_epoch = session.renewal_epoch
+                session.renewal = SessionRenewal(self._renewal_error(error), session.generation)
+                raise
+            allowed = renewal_allows_retry(
+                response, rejection_code=rejection_code, target_path=target_path
+            )
+            if allowed and generation == session.generation:
+                session.generation += 1
+            session.renewal_epoch += 1
+            self._observed_renewal_epoch = session.renewal_epoch
+            renewal = SessionRenewal(response, session.generation, key)
+            session.renewal = renewal
+            if allowed and writing:
+                await self._verify_after_renewal(renewal)
+            return response, allowed
+
+    async def _verify_after_renewal(self, renewal: SessionRenewal) -> None:
+        """在续期锁内完成同轮后核对，等待者复用核对结果。"""
+        if renewal.post_error is not None:
+            raise self._renewal_error(renewal.post_error)
+        if renewal.post_checked:
+            return
+        session = self.credentials.session
+        try:
+            await self._verify_write_account(
+                self.web_client(), "续期后账号核对已失效。", "续期后账号未匹配。"
+            )
+        except (httpx.HTTPError, ValueError, WebSessionExpired) as error:
+            session.renewal = replace(
+                renewal, generation=session.generation, post_error=self._renewal_error(error)
+            )
+            raise
+        session.renewal = replace(renewal, generation=session.generation, post_checked=True)
+
+    @staticmethod
+    def _renewal_error(error: Exception) -> Exception:
+        """重建续期异常供等待者使用，保留 HTTP 分类并避免共享堆栈。"""
+        if isinstance(error, httpx.HTTPStatusError):
+            return httpx.HTTPStatusError(
+                "网页续期请求失败。", request=error.request, response=error.response
+            )
+        if isinstance(error, ResponseAccountMismatch):
+            return ResponseAccountMismatch("网页续期响应的账号不匹配。")
+        if isinstance(error, httpx.RequestError):
+            return httpx.RequestError("网页续期网络不可用。")
+        if isinstance(error, WebSessionExpired):
+            return WebSessionExpired("续期后账号核对已失效。")
+        return ValueError("网页续期回执无效。")
+
+    def _observe_renewal(self) -> None:
+        """首次使用其他 Provider 续期后的会话时，使本地上下文缓存失效。"""
+        epoch = self.renewal_epoch
+        if self._observed_renewal_epoch != epoch:
+            self._observed_renewal_epoch = epoch
+            self._invalidate_renewal_caches()
+
+    def _invalidate_renewal_caches(self) -> None:
+        """丢弃此 Provider 续期前的上下文和资源索引。"""
+        self._last_write_account_check_at = None
+        self.invalidate_write_context()
+        self._chapter_page_cache.clear()
+        self._tar_cache = {}
+
+    async def renew_write_session(
+        self, *, expected_epoch: int, rejection_code: int | None, target_path: str
+    ) -> None:
+        """收到明确拒绝后续期，只有账号已核对且本请求可重试才返回。"""
+        renewal, allowed = await self._call_write_auth(
+            lambda: self._renew_web_session(
+                expected_epoch=expected_epoch,
+                rejection_code=rejection_code,
+                target_path=target_path,
+                writing=True,
+            ),
+            "网页会话续期已失效。",
+        )
+        code = renewal.get("errCode", renewal.get("errcode"))
+        if type(code) is int and code in AUTH_ERROR_CODES:
+            raise WebSessionExpired("网页会话续期已失效。")
+        success = renewal.get("succ")
+        if not allowed:
+            if "succ" not in renewal:
+                success_state = "missing"
+            elif success == 1:
+                success_state = "confirmed"
+            elif success == 0:
+                success_state = "failed"
+            elif success == "1":
+                success_state = "string_one"
+            else:
+                success_state = "other"
+            warning(
+                "web_session.write_renewal_unconfirmed",
+                succ_state=success_state,
+                response_empty=not renewal,
+                has_error_code=bool(code),
+                error_code=code if type(code) is int else None,
+            )
+            raise ValueError("网页会话续期未确认，未写入位置。")
+        self._last_write_account_check_at = monotonic()
+        self._checked_write_account_generation = self.credentials.session.generation
 
     async def _close_web_client(self) -> None:
         """关闭并清除当前网页会话连接池、写回续期窗口及短期状态令牌。"""
@@ -357,7 +466,7 @@ class WereadProvider:
         if not session.active:
             await self._close_web_client()
             raise ChapterUnavailable("账号会话已变化，请重新打开书籍。")
-        generation = session.generation
+        renewal_epoch = session.renewal_epoch
         try:
             return await operation(self.web_client())
         except WebSessionExpired as error:
@@ -365,31 +474,22 @@ class WereadProvider:
                 raise
             target_path = error.target or target_path
             rejection_code = error.code
+            if error.renewal_epoch is not None:
+                renewal_epoch = error.renewal_epoch
             warning("web_session.authentication", code=error.code, generation=session.generation)
-        if not session.active:
-            await self._close_web_client()
-            raise ChapterUnavailable("账号会话已变化，请重新打开书籍。")
         try:
-            async with session.lock:
-                if generation == session.generation:
-                    try:
-                        result = await renew_session(self.web_client(), target_path)
-                        renewed = renewal_allows_retry(
-                            result, rejection_code=rejection_code, target_path=target_path
-                        )
-                    except httpx.HTTPStatusError as error:
-                        if error.response.status_code != 401:
-                            raise
-                        renewed = False
-                    if renewed and generation == session.generation:
-                        session.generation += 1
-                    debug("web_session.renewal", confirmed=renewed, generation=session.generation)
-                else:
-                    renewed = True
+            try:
+                _, renewed = await self._renew_web_session(
+                    expected_epoch=renewal_epoch,
+                    rejection_code=rejection_code,
+                    target_path=target_path,
+                )
+            except httpx.HTTPStatusError as error:
+                if error.response.status_code != 401:
+                    raise
+                renewed = False
+            debug("web_session.renewal", confirmed=renewed, generation=session.generation)
             if renewed:
-                self._chapter_page_cache.clear()
-                self._tar_cache.clear()
-                self.invalidate_write_context()
                 try:
                     return await operation(self.web_client())
                 except WebSessionExpired as error:
@@ -550,7 +650,7 @@ class WereadProvider:
             self._chapter_page_cache.pop((book.book_id, chapter.uid), None)
         try:
             source, format_name, page = await self._read_web(
-                lambda client: fetch_chapter_with_token(client, book.book_id, chapter.uid),
+                lambda client: fetch_chapter_with_page_state(client, book.book_id, chapter.uid),
                 "/web/reader/",
             )
         except ChapterUnavailable:
@@ -661,7 +761,7 @@ class WereadProvider:
                     client,
                     document.book.book_id,
                     document.chapter.uid,
-                    psvts=self._pop_chapter_page(document.book.book_id, document.chapter.uid),
+                    page_state=self._pop_chapter_page(document.book.book_id, document.chapter.uid),
                 ),
                 "/web/book/chapter/e_2",
             )
@@ -697,7 +797,7 @@ class WereadProvider:
                 from_cache = True
             else:
                 source, format_name, page = await self._read_web(
-                    lambda client: fetch_chapter_with_token(client, book.book_id, chapter.uid),
+                    lambda client: fetch_chapter_with_page_state(client, book.book_id, chapter.uid),
                     "/web/reader/",
                 )
                 self._store_chapter_page(book.book_id, chapter.uid, page)
@@ -713,7 +813,7 @@ class WereadProvider:
                                 client,
                                 book.book_id,
                                 chapter.uid,
-                                psvts=self._pop_chapter_page(book.book_id, chapter.uid),
+                                page_state=self._pop_chapter_page(book.book_id, chapter.uid),
                             ),
                             "/web/book/chapter/e_2",
                         )

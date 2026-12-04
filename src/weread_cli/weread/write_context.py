@@ -53,7 +53,7 @@ async def position_context(
         check_response(response)
         data = response.json()
         if isinstance(data, dict):
-            check_service_error(data, target="/web/getConfig")
+            check_service_error(data, target="/web/getConfig", response=response)
         token = data.get("token") if isinstance(data, dict) else None
         report(
             config_fields=sorted(data) if isinstance(data, dict) else [], config_token=shape(token)
