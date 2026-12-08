@@ -1,10 +1,19 @@
 """通过已安装的命令入口验证用户可见行为。"""
 
+import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _strip_ansi(text: str) -> str:
+    """移除 text 中的 ANSI 终端转义序列，避免 CI 强制彩色输出拆断选项名。"""
+    return _ANSI_ESCAPE_RE.sub("", text)
 
 
 def test_installed_command_shows_help_without_starting_ui() -> None:
@@ -13,10 +22,11 @@ def test_installed_command_shows_help_without_starting_ui() -> None:
     result = subprocess.run([str(command), "--help"], capture_output=True, text=True, timeout=10)
 
     assert result.returncode == 0, result.stderr
-    assert "微信读书" in result.stdout
-    assert "--help" in result.stdout
-    assert "--debug" in result.stdout
-    assert "--version" in result.stdout
+    stdout = _strip_ansi(result.stdout)
+    assert "微信读书" in stdout
+    assert "--help" in stdout
+    assert "--debug" in stdout
+    assert "--version" in stdout
 
 
 @pytest.mark.parametrize("flag", ["--version", "-V"])
@@ -77,7 +87,7 @@ sys.meta_path.insert(0, DenyNative())
         timeout=10,
     )
     assert result.returncode == 0, result.stderr
-    assert "doctor" in result.stdout
+    assert "doctor" in _strip_ansi(result.stdout)
 
 
 def test_doctor_reports_native_import_failure_without_traceback(tmp_path: Path) -> None:
@@ -219,7 +229,20 @@ def test_commands_expose_log_level_help(arguments: list[str]) -> None:
     command = Path(sys.executable).parent / "weread"
     result = subprocess.run([str(command), *arguments], capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
-    assert "--log-level" in result.stdout
+    assert "--log-level" in _strip_ansi(result.stdout)
+
+
+def test_help_output_contains_options_under_github_actions_ansi() -> None:
+    """CI 强制彩色输出使 Rich 给选项加 ANSI 转义时，去转义后的帮助文本仍完整包含选项名。"""
+    command = Path(sys.executable).parent / "weread"
+    env = {**os.environ, "GITHUB_ACTIONS": "true", "TERM": "xterm-256color"}
+    result = subprocess.run(
+        [str(command), "--help"], env=env, capture_output=True, text=True, timeout=10
+    )
+    assert result.returncode == 0, result.stderr
+    stdout = _strip_ansi(result.stdout)
+    assert "--help" in stdout
+    assert "--log-level" in stdout
 
 
 @pytest.mark.parametrize(

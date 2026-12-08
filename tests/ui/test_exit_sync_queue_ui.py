@@ -366,16 +366,26 @@ async def test_library_pending_sync_skips_active_exit_book_and_other_book_opens_
         assert [bid for bid, _ in server.book_writes if bid == "1"] == ["1"]
         assert [bid for bid, _ in server.book_writes if bid == "2"] == ["2"]
 
-        # 书籍 1 仍在途离书时，选择打开书籍 2 不被阻塞。
-        started = monotonic()
-        await pilot.press("down", "enter")
-        page2 = await wait_for_chapter(app, pilot, "2", exclude=page1)
-        assert page2.document.book.book_id == "2"
-        assert monotonic() - started < 2.0
+        # 书籍 1 仍在途离书时，选择打开书籍 2 不被前书离书任务阻塞（不等待前书 5 秒重开上限即可进入书籍 2 阅读页）。
+        try:
+            started = monotonic()
+            await pilot.press("down", "enter")
+            async with asyncio.timeout(2.0):
+                while not any(
+                    isinstance(screen, ReaderScreen) and screen.book.book_id == "2"
+                    for screen in app.screen_stack
+                ):
+                    await pilot.pause(0.02)
+            assert monotonic() - started < 2.0
+            assert app.exit_sync_queue.is_active("reader", "1")
 
-        # 放行书籍 1 离书任务并验证收口成功。
-        server.book_read_gates.pop("1", None)
-        gate1_release.set()
+            page2 = await wait_for_chapter(app, pilot, "2", exclude=page1)
+            assert page2.document.book.book_id == "2"
+            assert app.exit_sync_queue.is_active("reader", "1")
+        finally:
+            # 放行书籍 1 离书任务，避免任意断言失败时退出阶段误触离书超时。
+            server.book_read_gates.pop("1", None)
+            gate1_release.set()
         await asyncio.wait_for(app.exit_sync_queue.wait_for_book("reader", "1", timeout=5.0), 5)
         assert [
             item.seconds
