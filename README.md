@@ -4,6 +4,26 @@
 
 ## 安装与运行
 
+### 方式一：GitHub Release 离线安装包（macOS 15+ Apple Silicon）
+
+从 [GitHub Releases](https://github.com/e7h4nw4n9/weread-cli/releases) 下载对应版本的 `weread-cli-<version>-macos-arm64.tar.gz` 与 `.sha256` 校验文件。需预先安装系统 Pango 与 Python 3.13（例如 `brew install pango python@3.13`）：
+
+```bash
+shasum -a 256 -c weread-cli-0.1.0-macos-arm64.tar.gz.sha256
+tar -xzf weread-cli-0.1.0-macos-arm64.tar.gz
+./weread-cli-0.1.0-macos-arm64/install.sh
+
+weread --version
+weread doctor
+weread
+```
+
+- 归档内包含应用与按 `uv.lock` 锁定的全部运行时 wheel，安装过程完全离线并逐一校验 SHA-256，写入隔离虚拟环境 `~/.local/share/weread-cli/venv/` 与入口 `~/.local/bin/weread`（若提示未加入 `PATH`，按提示将 `~/.local/bin` 加入 `~/.zshrc`）。
+- **升级**：下载新版本归档并重新运行 `./install.sh` 即可原子原地升级，阅读进度、缓存、日志与 Keychain 凭据完整保留。
+- **卸载**：运行 `~/.local/share/weread-cli/uninstall.sh` 移除程序与入口（默认保留进度库、缓存、日志与 Keychain 凭据）；如需连同本地数据目录一并清除，可先执行 `weread logout` 再运行 `~/.local/share/weread-cli/uninstall.sh --purge-data`。
+
+### 方式二：源码运行（开发与贡献）
+
 需要 Python 3.12+ 和 uv。Python 依赖安装在项目的 `.venv` 中。
 
 图形排版额外需要系统 Pango：在 macOS 使用 `brew install pango` 安装。程序仅为图形子进程补充 Homebrew 库搜索路径，不修改 shell 配置。
@@ -11,13 +31,14 @@
 ```bash
 uv sync --dev
 uv run weread --help
+uv run weread --version
 uv run weread --debug
 uv run weread --log-level info
 uv run weread doctor
 uv run weread
 ```
 
-也可使用 `uv run python -m weread_cli`。书架首页按 `?` 查看帮助，按 `q` 或 Esc 退出。
+也可使用 `uv run python -m weread_cli`。书架首页按 `?` 查看帮助，按 `q` 或 Esc 退出。发版与验收流程见 [RELEASING.md](RELEASING.md)。
 
 ## 启动检查与诊断
 

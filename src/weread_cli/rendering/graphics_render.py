@@ -47,18 +47,33 @@ def is_active_render_dir(directory: Path) -> bool:
     return directory.resolve() in _ACTIVE_RENDER_DIRS
 
 
+HOMEBREW_LIB_ENV = "WEREAD_CLI_HOMEBREW_LIB"
+
+
 def render_environment() -> dict[str, str]:
     """返回原生子进程环境，补充 Homebrew 库路径并透传当前生效日志等级。"""
     environment = os.environ.copy()
     environment[LOG_LEVEL_ENV] = current_level_name()
     if sys.platform == "darwin":
-        libraries = [
-            path for path in ("/opt/homebrew/lib", "/usr/local/lib") if Path(path).is_dir()
-        ]
+        candidates: list[str] = []
+        # 优先采用包装脚本透传的普通环境变量，避免 macOS SIP 剥离外层 DYLD_* 变量。
+        configured = environment.get(HOMEBREW_LIB_ENV, "")
+        if configured:
+            candidates.extend(path for path in configured.split(os.pathsep) if path)
+        homebrew_prefix = environment.get("HOMEBREW_PREFIX", "")
+        if homebrew_prefix:
+            candidates.append(str(Path(homebrew_prefix) / "lib"))
+        candidates.extend(("/opt/homebrew/lib", "/usr/local/lib"))
         existing = environment.get("DYLD_FALLBACK_LIBRARY_PATH", "")
-        environment["DYLD_FALLBACK_LIBRARY_PATH"] = os.pathsep.join(
-            filter(None, [existing, *libraries])
-        )
+        if existing:
+            candidates.extend(path for path in existing.split(os.pathsep) if path)
+
+        libraries: list[str] = []
+        for path in candidates:
+            if path not in libraries and Path(path).is_dir():
+                libraries.append(path)
+        if libraries:
+            environment["DYLD_FALLBACK_LIBRARY_PATH"] = os.pathsep.join(libraries)
     return environment
 
 

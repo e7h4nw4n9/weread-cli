@@ -8,6 +8,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from time import monotonic
+from typing import Literal
 
 
 @dataclass(frozen=True)
@@ -144,18 +145,30 @@ def check_environment() -> StartupReport:
                         "排版引擎缺少测试中文字符的字形；请用 macOS 字体册启用或下载宋体 Songti SC 后重试。"
                     )
                 else:
-                    report.issues.append(
-                        "Pango/WeasyPrint/PDFium 图形排版或栅格化失败；请执行 brew install pango 和 uv sync --dev 后重试。"
-                    )
+                    report.issues.append(_native_dependency_guidance("render"))
         except subprocess.TimeoutExpired:
             report.issues.append(
                 "中文图形小页渲染超过 20 秒；请检查本机字体与 Pango 安装，然后重新运行 weread doctor。"
             )
         except (OSError, ValueError):
-            report.issues.append(
-                "原生渲染检查无法完成；请执行 uv sync --dev 并核对 Pango 安装后重试。"
-            )
+            report.issues.append(_native_dependency_guidance("exec"))
     return report
+
+
+def _native_dependency_guidance(kind: Literal["render", "exec"]) -> str:
+    """按安装来源返回原生图形依赖缺失时的中文排障建议。"""
+    install_source = os.environ.get("WEREAD_CLI_INSTALL_SOURCE", "").strip().lower()
+    if install_source == "homebrew":
+        if kind == "exec":
+            return "原生渲染检查无法完成；请执行 brew reinstall pango 和 brew reinstall weread-cli 后重试。"
+        return "Pango/WeasyPrint/PDFium 图形排版或栅格化失败；请执行 brew reinstall pango 和 brew reinstall weread-cli 后重试。"
+    if install_source == "bundle":
+        if kind == "exec":
+            return "原生渲染检查无法完成；请先核对 brew install pango，并重新运行安装包内的 ./install.sh 后重试。"
+        return "Pango/WeasyPrint/PDFium 图形排版或栅格化失败；请执行 brew install pango 并重新运行安装包内的 ./install.sh 后重试。"
+    if kind == "exec":
+        return "原生渲染检查无法完成；请执行 uv sync --dev 并核对 Pango 安装后重试。"
+    return "Pango/WeasyPrint/PDFium 图形排版或栅格化失败；请执行 brew install pango 和 uv sync --dev 后重试。"
 
 
 def initialize_graphics(terminal: TerminalProbe) -> None:

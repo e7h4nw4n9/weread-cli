@@ -1,0 +1,412 @@
+name: Release Draft
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-draft-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    name: 自动计算版本、生成更新说明并维护 Release PR
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+      version: ${{ steps.release.outputs.version }}
+      release_id: ${{ steps.release.outputs.id }}
+    steps:
+      - name: 运行 release-please
+        id: release
+        uses: googleapis/release-please-action@v4
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+      - name: 检测是否存在待合并的 Release PR 分支
+        id: check_pr
+        if: steps.release.outputs.release_created != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PR_BRANCH="release-please--branches--main"
+          if git ls-remote --exit-code --heads "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "${PR_BRANCH}" >/dev/null 2>&1; then
+            echo "exists=true" >> "${GITHUB_OUTPUT}"
+            echo "branch=${PR_BRANCH}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "exists=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: 检出 Release PR 分支同步 uv.lock
+        if: steps.check_pr.outputs.exists == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.check_pr.outputs.branch }}
+          fetch-depth: 0
+
+      - name: 安装 uv
+        if: steps.check_pr.outputs.exists == 'true'
+        uses: astral-sh/setup-uv@v5
+
+      - name: 同步并校验 Release PR 中的 uv.lock 版本
+        if: steps.check_pr.outputs.exists == 'true'
+        env:
+          PR_BRANCH: ${{ steps.check_pr.outputs.branch }}
+        run: |
+          uv lock
+          if ! git diff --quiet uv.lock; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add uv.lock
+            git commit -m "chore: 同步 uv.lock 项目版本号"
+            git push origin "HEAD:${PR_BRANCH}"
+          fi
+          uv lock --check
+
+  resolve-target:
+    name: 解析发布目标并校验草稿状态
+    needs: release-please
+    if: >-
+      always() && (
+        github.event_name == 'workflow_dispatch' ||
+        (needs.release-please.result == 'success' && needs.release-please.outputs.release_created == 'true')
+      )
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.target.outputs.version }}
+      tag_name: ${{ steps.target.outputs.tag_name }}
+      release_id: ${{ steps.target.outputs.release_id }}
+      commit_sha: ${{ steps.target.outputs.commit_sha }}
+    steps:
+      - name: 强制校验仅限 main 分支触发
+        env:
+          CURRENT_REF: ${{ github.ref }}
+        run: |
+          if [[ "${CURRENT_REF}" != "refs/heads/main" ]]; then
+            echo "错误：发版工作流仅允许在 main 分支运行（当前：${CURRENT_REF}）。" >&2
+            exit 1
+          fi
+
+      - name: 检出当前提交
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: 定位或创建 Draft Release 并保护已公开资产
+        id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          RP_VERSION: ${{ needs.release-please.outputs.version }}
+          RP_TAG: ${{ needs.release-please.outputs.tag_name }}
+          RP_RELEASE_ID: ${{ needs.release-please.outputs.release_id }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, str(Path("scripts").resolve()))
+          from build_release_bundle import BundleBuildError, ensure_version_alignment
+
+          repo = os.environ["REPO"]
+          event_name = os.environ["EVENT_NAME"]
+          commit_sha = os.environ["COMMIT_SHA"]
+
+          try:
+              pyproject_version = ensure_version_alignment(Path("."))
+          except BundleBuildError as error:
+              sys.exit(f"错误：{error}")
+
+          if event_name == "push":
+              version = os.environ["RP_VERSION"]
+              tag_name = os.environ["RP_TAG"]
+              release_id = os.environ["RP_RELEASE_ID"].strip()
+              if not release_id:
+                  sys.exit("错误：release-please 未返回有效的 release_id。")
+              if version != pyproject_version:
+                  sys.exit(
+                      f"错误：release-please 版本 ({version}) 与 pyproject.toml ({pyproject_version}) 不一致。"
+                  )
+          else:
+              version = pyproject_version
+              tag_name = f"v{version}"
+              raw = subprocess.check_output(
+                  ["gh", "api", "--paginate", "--slurp", f"/repos/{repo}/releases?per_page=100"],
+                  text=True,
+              )
+              pages = json.loads(raw)
+              releases = [item for page in pages for item in page]
+              matching = [item for item in releases if item.get("tag_name") == tag_name]
+              published = [item for item in matching if not item.get("draft")]
+              if published:
+                  sys.exit(f"错误：版本 {tag_name} 已正式公开，禁止覆盖或重新写入。")
+              drafts = [item for item in matching if item.get("draft")]
+              if drafts:
+                  release_id = str(drafts[0]["id"])
+              else:
+                  body = f"## {tag_name}\n\n手动恢复创建的草稿发布。"
+                  changelog_path = Path("CHANGELOG.md")
+                  if changelog_path.is_file():
+                      content = changelog_path.read_text(encoding="utf-8")
+                      pattern = re.compile(
+                          rf"^##\s+\[?{re.escape(version)}\]?.*?(?=^##\s+|\Z)",
+                          re.MULTILINE | re.DOTALL,
+                      )
+                      match = pattern.search(content)
+                      if match:
+                          body = match.group(0).strip()
+                  payload = json.dumps(
+                      {
+                          "tag_name": tag_name,
+                          "target_commitish": commit_sha,
+                          "name": f"weread-cli {tag_name}",
+                          "body": body,
+                          "draft": True,
+                          "prerelease": False,
+                      },
+                      ensure_ascii=False,
+                  )
+                  created = json.loads(
+                      subprocess.check_output(
+                          [
+                              "gh",
+                              "api",
+                              "--method",
+                              "POST",
+                              f"/repos/{repo}/releases",
+                              "--input",
+                              "-",
+                          ],
+                          input=payload,
+                          text=True,
+                      )
+                  )
+                  release_id = str(created["id"])
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"version={version}\n")
+              output.write(f"tag_name={tag_name}\n")
+              output.write(f"release_id={release_id}\n")
+              output.write(f"commit_sha={commit_sha}\n")
+          PY
+
+  build-and-verify:
+    name: 构建并验证离线锁定归档 (macOS 15 ARM64)
+    needs: resolve-target
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: 检出锁定提交
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-target.outputs.commit_sha }}
+
+      - name: 安装 uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: 安装 Pango 与 Python 3.13 并预热字体缓存
+        run: |
+          brew install pango python@3.13
+          fc-cache -f || true
+
+      - name: 同步开发依赖（Python 3.13）
+        run: uv sync --locked --dev --python /opt/homebrew/opt/python@3.13/bin/python3.13
+
+      - name: 运行全量静态检查、类型检查与测试
+        run: |
+          .venv/bin/ruff check .
+          .venv/bin/ruff format --check .
+          .venv/bin/mypy
+          .venv/bin/pytest -q
+
+      - name: 构建锁定发布归档与校验文件
+        env:
+          TARGET_VERSION: ${{ needs.resolve-target.outputs.version }}
+          TARGET_SHA: ${{ needs.resolve-target.outputs.commit_sha }}
+        run: |
+          .venv/bin/python scripts/build_release_bundle.py \
+            --python /opt/homebrew/opt/python@3.13/bin/python3.13 \
+            --expected-version "${TARGET_VERSION}" \
+            --commit-sha "${TARGET_SHA}" \
+            --output-dir dist
+
+      - name: 端到端验证归档安装、防篡改、原生排版、升级与卸载
+        env:
+          TARGET_VERSION: ${{ needs.resolve-target.outputs.version }}
+        run: |
+          .venv/bin/python scripts/verify_release_bundle.py \
+            --bundle "dist/weread-cli-${TARGET_VERSION}-macos-arm64.tar.gz" \
+            --expected-version "${TARGET_VERSION}" \
+            --python /opt/homebrew/opt/python@3.13/bin/python3.13
+
+      - name: 暂存归档产物至工作流 Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle-macos-arm64
+          path: |
+            dist/weread-cli-${{ needs.resolve-target.outputs.version }}-macos-arm64.tar.gz
+            dist/weread-cli-${{ needs.resolve-target.outputs.version }}-macos-arm64.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  upload-draft-assets:
+    name: 校验并上传资产至 Draft Release
+    needs:
+      - resolve-target
+      - build-and-verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: 下载构建产物
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle-macos-arm64
+          path: dist
+
+      - name: 复核校验文件并幂等上传至 Draft Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RELEASE_ID: ${{ needs.resolve-target.outputs.release_id }}
+          TARGET_VERSION: ${{ needs.resolve-target.outputs.version }}
+          TARGET_SHA: ${{ needs.resolve-target.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          ARCHIVE="weread-cli-${TARGET_VERSION}-macos-arm64.tar.gz"
+          SHA_FILE="${ARCHIVE}.sha256"
+          (cd dist && sha256sum -c "${SHA_FILE}")
+
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          repo = os.environ["REPO"]
+          release_id = os.environ["RELEASE_ID"]
+          version = os.environ["TARGET_VERSION"]
+          commit_sha = os.environ["TARGET_SHA"]
+          archive_name = f"weread-cli-{version}-macos-arm64.tar.gz"
+          sha_name = f"{archive_name}.sha256"
+          sha_digest = (Path("dist") / sha_name).read_text(encoding="utf-8").split()[0]
+
+          release = json.loads(
+              subprocess.check_output(
+                  ["gh", "api", f"/repos/{repo}/releases/{release_id}"], text=True
+              )
+          )
+          if not release.get("draft"):
+              sys.exit(f"错误：Release #{release_id} 已被公开，拒绝上传或覆盖资产。")
+
+          # 更新草稿正文中的提交 SHA 与归档校验块（支持失败重跑幂等更新）
+          marker_start = "<!-- release-bundle-metadata:start -->"
+          marker_end = "<!-- release-bundle-metadata:end -->"
+          metadata_block = (
+              f"{marker_start}\n"
+              "### 构建与校验信息\n\n"
+              f"- **提交 SHA**：`{commit_sha}`\n"
+              f"- **平台**：macOS 15+ Apple Silicon (arm64) / Python 3.13\n"
+              f"- **归档文件**：`{archive_name}`\n"
+              f"- **SHA-256**：`{sha_digest}`\n"
+              f"{marker_end}"
+          )
+          current_body = (release.get("body") or "").strip()
+          pattern = re.compile(
+              rf"{re.escape(marker_start)}.*?{re.escape(marker_end)}", re.DOTALL
+          )
+          if pattern.search(current_body):
+              updated_body = pattern.sub(metadata_block, current_body)
+          elif current_body:
+              updated_body = f"{current_body}\n\n{metadata_block}"
+          else:
+              updated_body = metadata_block
+
+          patch_payload = json.dumps(
+              {"target_commitish": commit_sha, "body": updated_body}, ensure_ascii=False
+          )
+          subprocess.check_output(
+              [
+                  "gh",
+                  "api",
+                  "--method",
+                  "PATCH",
+                  f"/repos/{repo}/releases/{release_id}",
+                  "--input",
+                  "-",
+              ],
+              input=patch_payload,
+              text=True,
+          )
+
+          # 删除草稿内同名旧资产，保证失败重跑时安全续传
+          existing_assets = json.loads(
+              subprocess.check_output(
+                  ["gh", "api", f"/repos/{repo}/releases/{release_id}/assets?per_page=100"],
+                  text=True,
+              )
+          )
+          target_names = {archive_name, sha_name}
+          for asset in existing_assets:
+              if asset.get("name") in target_names:
+                  subprocess.check_call(
+                      [
+                          "gh",
+                          "api",
+                          "--method",
+                          "DELETE",
+                          f"/repos/{repo}/releases/assets/{asset['id']}",
+                      ]
+                  )
+
+          upload_base = release["upload_url"].split("{", maxsplit=1)[0]
+          token = os.environ["GH_TOKEN"]
+          for filename, content_type in (
+              (archive_name, "application/gzip"),
+              (sha_name, "text/plain"),
+          ):
+              subprocess.check_call(
+                  [
+                      "curl",
+                      "--fail",
+                      "--silent",
+                      "--show-error",
+                      "-X",
+                      "POST",
+                      "-H",
+                      f"Authorization: Bearer {token}",
+                      "-H",
+                      "Accept: application/vnd.github+json",
+                      "-H",
+                      f"Content-Type: {content_type}",
+                      "--data-binary",
+                      f"@dist/{filename}",
+                      f"{upload_base}?name={filename}",
+                  ]
+              )
+          PY

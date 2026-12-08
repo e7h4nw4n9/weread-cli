@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify-macos-arm64:
+    name: 静态检查、测试与离线归档验证 (macOS 15 ARM64)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+
+      - name: 安装 uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: 安装 Pango 与 Python 3.13 并预热字体缓存
+        run: |
+          brew install pango python@3.13
+          fc-cache -f || true
+
+      - name: 同步开发依赖（Python 3.13）
+        run: uv sync --locked --dev --python /opt/homebrew/opt/python@3.13/bin/python3.13
+
+      - name: 运行 Ruff 检查与格式检查
+        run: |
+          .venv/bin/ruff check .
+          .venv/bin/ruff format --check .
+
+      - name: 运行全量 Mypy 类型检查
+        run: .venv/bin/mypy
+
+      - name: 运行全量 Pytest 测试
+        run: .venv/bin/pytest -q
+
+      - name: 试打包离线锁定归档并端到端验证安装与卸载
+        env:
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          VERSION="$(.venv/bin/python -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"])')"
+          .venv/bin/python scripts/build_release_bundle.py \
+            --python /opt/homebrew/opt/python@3.13/bin/python3.13 \
+            --expected-version "${VERSION}" \
+            --commit-sha "${COMMIT_SHA}" \
+            --output-dir dist
+          .venv/bin/python scripts/verify_release_bundle.py \
+            --bundle "dist/weread-cli-${VERSION}-macos-arm64.tar.gz" \
+            --expected-version "${VERSION}" \
+            --python /opt/homebrew/opt/python@3.13/bin/python3.13

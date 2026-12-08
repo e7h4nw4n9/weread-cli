@@ -1,0 +1,28 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "bootstrap-sha": "219f405c4edb5cbd64d8ca269a4f740aee72dde6",
+  "include-component-in-tag": false,
+  "draft": true,
+  "draft-pull-request": false,
+  "bump-minor-pre-major": true,
+  "bump-patch-for-minor-pre-major": false,
+  "changelog-sections": [
+    { "type": "feat", "section": "新功能", "hidden": false },
+    { "type": "fix", "section": "问题修复", "hidden": false },
+    { "type": "perf", "section": "性能优化", "hidden": false },
+    { "type": "refactor", "section": "重构优化", "hidden": false },
+    { "type": "docs", "section": "文档", "hidden": false },
+    { "type": "chore", "section": "杂项", "hidden": true },
+    { "type": "style", "section": "代码格式", "hidden": true },
+    { "type": "test", "section": "测试", "hidden": true },
+    { "type": "ci", "section": "持续集成", "hidden": true }
+  ],
+  "packages": {
+    ".": {
+      "release-type": "python",
+      "package-name": "weread-cli",
+      "initial-version": "0.1.0",
+      "changelog-path": "CHANGELOG.md"
+    }
+  }
+}

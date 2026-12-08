@@ -1,6 +1,7 @@
 """通过真实 WeasyPrint/PDFium 分页验证原书字体映射、正文还原、相对字号、行距与单色透明约束。"""
 
 import ctypes
+import subprocess
 from pathlib import Path
 
 import pypdfium2 as pdfium  # type: ignore[import-untyped]
@@ -10,6 +11,26 @@ from PIL import Image
 
 from weread_cli.reading.source_positions import prepare_document
 from weread_cli.rendering.graphics_render import RenderSession
+
+
+def _installed_font_families() -> set[str]:
+    """查询当前系统 Fontconfig 可见字族名集合，区分按需下载字体与回退断言。"""
+    result = subprocess.run(
+        ["fc-list", ":", "family"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    if result.returncode != 0:
+        return set()
+    families: set[str] = set()
+    for line in result.stdout.splitlines():
+        for name in line.split(","):
+            cleaned = name.strip()
+            if cleaned:
+                families.add(cleaned)
+    return families
 
 
 def _pdf_char_fonts(pdf_path: Path) -> dict[str, str]:
@@ -86,12 +107,23 @@ async def test_book_annotations_render_with_mapped_fonts_relative_sizes_and_term
         assert small_cell.width / note_cell.width == pytest.approx(0.8, abs=0.02)
         assert prepared.source_offset(small_cell.anchor) == source.index("章")
 
+        families = _installed_font_families()
+        has_kaiti = bool(families & {"Kaiti SC", "STKaiti"})
+        has_sans_cjk = bool(families & {"PingFang SC", "STHeiti", "Hiragino Sans GB"})
+
         char_fonts = _pdf_char_fonts(await session.export_pdf())
-        assert "Songti" not in char_fonts["兄"] and "Kaiti" not in char_fonts["兄"], char_fonts
+        if has_sans_cjk:
+            assert "Songti" not in char_fonts["兄"] and "Kaiti" not in char_fonts["兄"], char_fonts
+        else:
+            assert char_fonts["兄"] and "Kaiti" not in char_fonts["兄"], char_fonts
         assert "Verdana" in char_fonts["A"] and "Verdana" in char_fonts["1"], char_fonts
-        assert "Kaiti" in char_fonts["賢"], char_fonts
+        if has_kaiti:
+            assert "Kaiti" in char_fonts["賢"], char_fonts
+            assert "Kaiti" in char_fonts["章"], char_fonts
+        else:
+            assert "Songti" in char_fonts["賢"], char_fonts
+            assert "Songti" in char_fonts["章"], char_fonts
         assert "Verdana" in char_fonts["C"] and "Verdana" in char_fonts["3"], char_fonts
-        assert "Kaiti" in char_fonts["章"], char_fonts
         assert "Verdana" in char_fonts["B"] and "Verdana" in char_fonts["2"], char_fonts
 
         with Image.open(await session.page(0)) as page:
@@ -148,9 +180,60 @@ async def test_inline_styles_follow_font_zoom_and_user_line_height(tmp_path: Pat
             tight_lines[1].top - tight_lines[0].top
         ) * 1.5
 
+        families = _installed_font_families()
         char_fonts = _pdf_char_fonts(await session_tight.export_pdf())
-        assert "Fangsong" in char_fonts["仿"] or "FANGSO" in char_fonts["仿"].upper(), char_fonts
+        if "STFangsong" in families:
+            assert "Fangsong" in char_fonts["仿"] or "FANGSO" in char_fonts["仿"].upper(), (
+                char_fonts
+            )
+        else:
+            assert "Songti" in char_fonts["仿"], char_fonts
         assert "Verdana" in char_fonts["D"] and "Verdana" in char_fonts["4"], char_fonts
     finally:
         await session_tight.close()
         await session_loose.close()
+
+
+async def test_kaiti_and_fangsong_fallback_to_songti_when_mobile_assets_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """模拟无按需下载字体的干净 macOS 环境，楷体与仿宋映射应平滑回退到 Songti SC。"""
+    supplemental = Path("/System/Library/Fonts/Supplemental")
+    if not (supplemental / "Songti.ttc").exists() or not (supplemental / "Verdana.ttf").exists():
+        pytest.skip("当前环境缺少系统内建 Songti.ttc 或 Verdana.ttf")
+
+    fonts_dir = tmp_path / "fonts"
+    fonts_dir.mkdir()
+    (fonts_dir / "Songti.ttc").symlink_to(supplemental / "Songti.ttc")
+    (fonts_dir / "Verdana.ttf").symlink_to(supplemental / "Verdana.ttf")
+    cache_dir = tmp_path / "fc-cache"
+    cache_dir.mkdir()
+    fonts_conf = tmp_path / "fonts.conf"
+    fonts_conf.write_text(
+        f"<fontconfig><dir>{fonts_dir}</dir><cachedir>{cache_dir}</cachedir></fontconfig>",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("FONTCONFIG_FILE", str(fonts_conf))
+
+    source = (
+        "<html><head><style>"
+        '.kaiti { font-family: "汉仪楷体"; }'
+        '.fangsong { font-family: "DK-FANGSONG"; }'
+        "</style></head><body>"
+        '<p class="kaiti">楷体回退 A1</p>'
+        '<p class="fangsong">仿宋回退 B2</p>'
+        "</body></html>"
+    )
+    prepared = prepare_document(source)
+    session = RenderSession(tmp_path / "render")
+    try:
+        count = await session.paginate(
+            prepared, stylesheet="", images={}, width=360, height=400, font_size=20, line_height=1.5
+        )
+        assert count == 1
+        char_fonts = _pdf_char_fonts(await session.export_pdf())
+        assert "Songti" in char_fonts["楷"], char_fonts
+        assert "Songti" in char_fonts["仿"], char_fonts
+        assert "Verdana" in char_fonts["A"] and "Verdana" in char_fonts["B"], char_fonts
+    finally:
+        await session.close()

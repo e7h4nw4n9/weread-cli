@@ -57,6 +57,20 @@ def _subcommand_logging(context: typer.Context, log_level: str | None) -> None:
     _configure_logging(bool(parent.get("debug", False)), effective_level)
 
 
+def _print_version(show_version: bool) -> None:
+    """show_version 为真时打印已安装版本并退出，不加载界面或原生库。"""
+    if not show_version:
+        return
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        installed_version = version("weread-cli")
+    except PackageNotFoundError:
+        installed_version = "0.0.0+unknown"
+    typer.echo(f"weread-cli {installed_version}")
+    raise typer.Exit(0)
+
+
 @app.callback()
 def launch(
     context: typer.Context,
@@ -64,8 +78,17 @@ def launch(
     log_level: str | None = typer.Option(
         None, "--log-level", help="设置日志等级（error/warning/info/debug）"
     ),
+    version: bool = typer.Option(
+        False,
+        "--version",
+        "-V",
+        callback=_print_version,
+        is_eager=True,
+        help="显示已安装版本并退出",
+    ),
 ) -> None:
     """context 无子命令时先检测再启动，debug 开启首页诊断，log_level 显式控制日志等级。"""
+    _ = version
     _validate_log_level(log_level)
     context.obj = {"debug": debug, "log_level": log_level}
     if context.invoked_subcommand is not None:
@@ -145,4 +168,4 @@ def logout(
 
 def main() -> None:
     """解析帮助或子命令，然后执行相应入口。"""
-    app()
+    app(prog_name="weread")

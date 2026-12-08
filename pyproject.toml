@@ -7,6 +7,8 @@ name = "weread-cli"
 version = "0.1.0"
 description = "macOS 微信读书终端阅读器"
 readme = "README.md"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
     "textual>=6,<7",
@@ -19,6 +21,11 @@ dependencies = [
     "weasyprint==70.0",
     "pypdfium2>=5.15,<6",
 ]
+
+[project.urls]
+Homepage = "https://github.com/e7h4nw4n9/weread-cli"
+Repository = "https://github.com/e7h4nw4n9/weread-cli"
+Issues = "https://github.com/e7h4nw4n9/weread-cli/issues"
 
 [project.scripts]
 weread = "weread_cli.cli:main"

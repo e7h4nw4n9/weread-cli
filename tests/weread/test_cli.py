@@ -16,6 +16,34 @@ def test_installed_command_shows_help_without_starting_ui() -> None:
     assert "微信读书" in result.stdout
     assert "--help" in result.stdout
     assert "--debug" in result.stdout
+    assert "--version" in result.stdout
+
+
+@pytest.mark.parametrize("flag", ["--version", "-V"])
+def test_version_flag_outputs_package_version_without_native_imports(
+    tmp_path: Path, flag: str
+) -> None:
+    """flag 触发版本输出，须返回已安装版本号且不导入界面或原生排版库。"""
+    import os
+    from importlib.metadata import version
+
+    (tmp_path / "sitecustomize.py").write_text("""
+import sys
+class DenyNative:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split('.')[0] in ('weasyprint', 'pypdfium2', 'textual_image') or fullname == 'weread_cli.ui.app':
+            raise ImportError('version imported rendering')
+sys.meta_path.insert(0, DenyNative())
+""")
+    result = subprocess.run(
+        [str(Path(sys.executable).parent / "weread"), flag],
+        env={**os.environ, "PYTHONPATH": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == f"weread-cli {version('weread-cli')}"
 
 
 @pytest.mark.parametrize("arguments", [[], ["doctor"]])
@@ -77,6 +105,73 @@ sys.meta_path.insert(0, DenyNative())
     assert "brew install pango" in result.stdout and "uv sync --dev" in result.stdout
     assert "synthetic" not in result.stdout + result.stderr
     assert "Traceback" not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    ("install_source", "expected_snippet", "unexpected_snippet"),
+    [
+        ("bundle", "install.sh", "uv sync --dev"),
+        ("homebrew", "brew reinstall weread-cli", "uv sync --dev"),
+    ],
+)
+def test_doctor_tailors_native_failure_guidance_by_install_source(
+    tmp_path: Path,
+    install_source: str,
+    expected_snippet: str,
+    unexpected_snippet: str,
+) -> None:
+    """非源码安装入口的 doctor 故障提示应匹配其安装来源，不出现 uv 源码指引。"""
+    import os
+
+    if sys.platform != "darwin":
+        return
+    (tmp_path / "sitecustomize.py").write_text("""
+import sys
+class DenyNative:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == 'weasyprint':
+            raise ImportError('synthetic native dependency failure')
+sys.meta_path.insert(0, DenyNative())
+""")
+    result = subprocess.run(
+        [str(Path(sys.executable).parent / "weread"), "doctor"],
+        env={
+            **os.environ,
+            "PYTHONPATH": str(tmp_path),
+            "WEREAD_CLI_INSTALL_SOURCE": install_source,
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 1
+    assert expected_snippet in result.stdout
+    assert unexpected_snippet not in result.stdout
+    assert "Traceback" not in result.stdout + result.stderr
+
+
+def test_render_environment_includes_custom_homebrew_lib_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """render_environment 应优先合并自定义 Homebrew 库路径并去重。"""
+    import os
+
+    from weread_cli.rendering.graphics_render import render_environment
+
+    custom_lib = tmp_path / "custom-lib"
+    prefix_lib = tmp_path / "custom-prefix" / "lib"
+    custom_lib.mkdir(parents=True)
+    prefix_lib.mkdir(parents=True)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setenv("WEREAD_CLI_HOMEBREW_LIB", f"{custom_lib}:{custom_lib}")
+    monkeypatch.setenv("HOMEBREW_PREFIX", str(tmp_path / "custom-prefix"))
+    monkeypatch.delenv("DYLD_FALLBACK_LIBRARY_PATH", raising=False)
+
+    env = render_environment()
+    entries = env["DYLD_FALLBACK_LIBRARY_PATH"].split(os.pathsep)
+    assert entries[0] == str(custom_lib)
+    assert str(prefix_lib) in entries
+    assert entries.count(str(custom_lib)) == 1
 
 
 def test_doctor_reports_missing_chinese_glyphs(tmp_path: Path) -> None:
