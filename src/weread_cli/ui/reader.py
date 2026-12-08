@@ -462,11 +462,7 @@ class ReaderScreen(Screen[None]):
                     graphic.line_height,
                     graphic.letter_spacing_scale,
                 )
-                anchor = graphic.reading_anchor
-                if graphic.has_displayed_content and graphic.pages.session is not None:
-                    lines = graphic.pages.lines_at(graphic.pages.displayed_row)
-                    if lines:
-                        anchor = lines[0].anchor
+                anchor = graphic.recovery_anchor()
                 if anchor is not None:
                     stamp = graphic.saved_progress.updated_at if graphic.saved_progress else None
                     self.recovery_point = ResumePoint(anchor, stamp, "local", "")

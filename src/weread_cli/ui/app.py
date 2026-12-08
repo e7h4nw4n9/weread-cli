@@ -371,11 +371,7 @@ class WereadApp(App[None]):
         if graphic is not None:
             settings = (graphic.font_scale, graphic.line_height, graphic.letter_spacing_scale)
             point = graphic.resume_position
-            anchor = graphic.reading_anchor
-            if graphic.has_displayed_content and graphic.pages.session is not None:
-                lines = graphic.pages.lines_at(graphic.pages.displayed_row)
-                if lines:
-                    anchor = lines[0].anchor
+            anchor = graphic.recovery_anchor()
             if anchor is not None:
                 stamp = graphic.saved_progress.updated_at if graphic.saved_progress else None
                 point = ResumePoint(anchor, stamp, "local", "恢复重新登录前的位置。")

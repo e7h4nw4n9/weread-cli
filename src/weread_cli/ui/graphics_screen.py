@@ -1013,6 +1013,14 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         if self.catalogue_closed is not None:
             self.catalogue_closed()
 
+    def recovery_anchor(self) -> ContentAnchor | None:
+        """返回会话恢复或强制刷新应保留的阅读锚点；优先保留精确锚点，缺失时再回退至当前可见首行或首图。"""
+        if self.reading_anchor is not None:
+            return self.reading_anchor
+        if self.has_displayed_content and self.pages.session is not None:
+            return self._current_visible_anchor()
+        return None
+
     def _current_visible_anchor(self) -> ContentAnchor | None:
         """返回当前显示视口顶部的精确阅读锚点，优先取首行正文，纯图页回退为首图锚点。"""
         if self.session.page_map is None or not self.pages.page_rows:

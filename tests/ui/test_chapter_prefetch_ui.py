@@ -229,7 +229,7 @@ async def test_r_key_in_graphics_screen_force_refreshes_and_preserves_anchor_and
     book = Book("reader", "1", "预取测试书")
     chapter2 = Chapter("2", "第一章")
     doc2 = ChapterDocument(book, chapter2, scenario.chapter["source"], "epub")
-    saved_anchor = prepare_document(doc2.source).anchor_from_source(doc2.source.index("你好"))
+    saved_anchor = prepare_document(doc2.source).anchor_from_source(doc2.source.index("微信读书"))
     scenario.store.save(doc2, saved_anchor, updated_at=100)
 
     async with open_book(tmp_path, monkeypatch, scenario, delay=5.0) as (app, pilot):
