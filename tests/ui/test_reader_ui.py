@@ -106,6 +106,7 @@ async def test_returning_to_catalogue_cancels_chapter_request() -> None:
         await asyncio.wait_for(cancelled.wait(), timeout=2)
 
 
+@pytest.mark.macos_native
 async def test_illustrated_chapter_displays_image_in_original_order(tmp_path: Path) -> None:
     """tmp_path 隔离缓存；正文图片从资源包参与真实排版，生成书页中能看到红色插图。"""
     fixture = json.loads(

@@ -126,25 +126,22 @@ async def test_page_jump_followed_immediately_by_reflow_keeps_the_requested_cont
 
 async def test_failed_far_page_returns_to_last_displayed_content(
     continuous_view: tuple[App[None], Pilot[None], GraphicsScreen, ProgressStore],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """外部栅格进程失败时恢复最后成功画面，不把空白目标记成阅读进度。"""
-    import sys
-    from typing import Any
+    """渲染执行器失败时恢复最后成功画面，不把空白目标记成阅读进度。"""
+    from support.fake_render_worker import FakeRenderWorker
+
+    from weread_cli.rendering.graphics_render import RenderError
 
     app, pilot, screen, store = continuous_view
     before = screen.pages.scroll_offset.y
     saved = store.load("reader", "1")
-    await screen.render_worker.close()
-    spawn = asyncio.create_subprocess_exec
+    assert isinstance(screen.render_worker, FakeRenderWorker)
 
-    async def fail(*command: str, **options: Any) -> asyncio.subprocess.Process:
-        """仅替换真实进程边界，保留管道与进程回收。"""
-        return await spawn(
-            sys.executable, "-c", "import sys; sys.stdin.readline(); raise SystemExit(1)", **options
-        )
+    def fail_request(job: dict[str, object]) -> None:
+        """在渲染接缝处模拟远页栅格化失败。"""
+        raise RenderError("模拟远页栅格失败")
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fail)
+    screen.render_worker.on_request = fail_request
     for _ in range(5):
         app.simulate_key("l")
     await pilot.pause()

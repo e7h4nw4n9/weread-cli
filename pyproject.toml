@@ -44,13 +44,17 @@ packages = ["src/weread_cli"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 addopts = "--tb=short"
+markers = [
+    "macos_native: 依赖 macOS 原生字体、Pango/WeasyPrint/PDFium 排版子进程或 macOS 离线安装脚本的测试",
+]
 
 [tool.mypy]
 files = ["src", "tests", "scripts"]
-mypy_path = "src"
+mypy_path = ["src", "tests"]
 strict = true
 
 [tool.ruff]

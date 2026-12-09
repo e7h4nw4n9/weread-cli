@@ -10,7 +10,9 @@ import pytest
 from PIL import Image
 
 from weread_cli.reading.source_positions import prepare_document
-from weread_cli.rendering.graphics_render import RenderSession
+from weread_cli.rendering.graphics_render import RenderSession, RenderWorkerProcess
+
+pytestmark = pytest.mark.macos_native
 
 
 def _installed_font_families() -> set[str]:
@@ -58,8 +60,10 @@ def _pdf_char_fonts(pdf_path: Path) -> dict[str, str]:
     return result
 
 
+@pytest.mark.asyncio(loop_scope="module")
 async def test_book_annotations_render_with_mapped_fonts_relative_sizes_and_terminal_color(
     tmp_path: Path,
+    native_render_worker: RenderWorkerProcess,
 ) -> None:
     """《资治通鉴》式批注应保留正文清晰黑体与宽大英文，胡注/章校中文为楷体且英文为 Verdana，同时保持终端前景色与锚点准确。"""
     stylesheet = """
@@ -79,7 +83,7 @@ async def test_book_annotations_render_with_mapped_fonts_relative_sizes_and_term
     note_anchor = prepared.anchor_from_source(source.index("賢"))
     small_anchor = prepared.anchor_from_source(source.index("章"))
 
-    session = RenderSession(tmp_path)
+    session = RenderSession(tmp_path, worker=native_render_worker)
     try:
         count = await session.paginate(
             prepared,
@@ -137,7 +141,11 @@ async def test_book_annotations_render_with_mapped_fonts_relative_sizes_and_term
         await session.close()
 
 
-async def test_inline_styles_follow_font_zoom_and_user_line_height(tmp_path: Path) -> None:
+@pytest.mark.asyncio(loop_scope="module")
+async def test_inline_styles_follow_font_zoom_and_user_line_height(
+    tmp_path: Path,
+    native_render_worker: RenderWorkerProcess,
+) -> None:
     """文档内 <style> 与内联 style 的绝对像素字号应随用户字号等比缩放，且原书 line-height 不覆盖用户行距。"""
     source = (
         "<html><head><style>"
@@ -153,8 +161,8 @@ async def test_inline_styles_follow_font_zoom_and_user_line_height(tmp_path: Pat
     px_anchor = prepared.anchor_from_source(source.index("仿"))
     large_anchor = prepared.anchor_from_source(source.index("大"))
 
-    session_tight = RenderSession(tmp_path / "tight")
-    session_loose = RenderSession(tmp_path / "loose")
+    session_tight = RenderSession(tmp_path / "tight", worker=native_render_worker)
+    session_loose = RenderSession(tmp_path / "loose", worker=native_render_worker)
     try:
         await session_tight.paginate(
             prepared, stylesheet="", images={}, width=240, height=600, font_size=20, line_height=1.2

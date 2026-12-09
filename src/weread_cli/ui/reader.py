@@ -24,6 +24,7 @@ from weread_cli.reading.reading_clock import ReadingClock
 from weread_cli.reading.reading_resume import ResumePlan, ResumePoint, load_resume
 from weread_cli.reading.source_positions import prepare_document
 from weread_cli.reading.time_ledger import BookTimeLedger
+from weread_cli.rendering.graphics_render import RenderWorkerFactory
 from weread_cli.rendering.letter_spacing import DEFAULT_LETTER_SPACING_SCALE
 from weread_cli.rendering.session_render_cache import SessionRenderWorkspace
 from weread_cli.storage.progress import ProgressStore
@@ -72,11 +73,13 @@ class ReaderScreen(Screen[None]):
         load_notice: tuple[str, int] | None = None,
         owns_provider: bool = False,
         recover_time: bool = True,
+        render_worker_factory: RenderWorkerFactory | None = None,
     ) -> None:
-        """provider/account 提供账号，book/chapter/chapters 指定内容，progress/resume_plan 控制续读，owns_provider 控制连接池回收，recover_time 控制进入时是否回收历史未收口时长。"""
+        """provider/account 提供账号，book/chapter/chapters 指定内容，progress/resume_plan 控制续读，owns_provider 控制连接池回收，recover_time 控制进入时是否回收历史未收口时长，render_worker_factory 可选注入渲染执行器工厂。"""
         super().__init__()
         self.provider, self.account, self.book = provider, account, book
         self._owns_provider = owns_provider
+        self._render_worker_factory = render_worker_factory
         self.chapter_target = ChapterTarget(chapter)
         self.chapter = chapter
         self.chapters = chapters if chapters is not None else [chapter]
@@ -168,7 +171,8 @@ class ReaderScreen(Screen[None]):
         """返回绑定本次阅读生命周期的会话渲染工作区，首次访问时按需初始化并清理遗留临时目录。"""
         if self._render_workspace is None:
             self._render_workspace = SessionRenderWorkspace(
-                self.provider.cache_root.parent / "render"
+                self.provider.cache_root.parent / "render",
+                worker_factory=self._render_worker_factory,
             )
         return self._render_workspace
 

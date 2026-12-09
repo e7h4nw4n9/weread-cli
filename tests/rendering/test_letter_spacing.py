@@ -7,7 +7,7 @@ import pypdfium2  # type: ignore[import-untyped]
 import pytest
 
 from weread_cli.reading.source_positions import prepare_document
-from weread_cli.rendering.graphics_render import RenderSession
+from weread_cli.rendering.graphics_render import RenderSession, RenderWorkerProcess
 from weread_cli.rendering.letter_spacing import (
     DEFAULT_LETTER_SPACING_SCALE,
     apply_letter_spacing_spans,
@@ -145,7 +145,12 @@ def _dash_ink_segments(pdf_path: Path) -> int:
     )
 
 
-async def test_render_scales_cjk_and_latin_spacing_and_strips_book_override(tmp_path: Path) -> None:
+@pytest.mark.macos_native
+@pytest.mark.asyncio(loop_scope="module")
+async def test_render_scales_cjk_and_latin_spacing_and_strips_book_override(
+    tmp_path: Path,
+    native_render_worker: RenderWorkerProcess,
+) -> None:
     """真实排版下中英文按各自基准随倍率同步变化，且原书 letter-spacing 覆盖被剥离。"""
     source = (
         '<p class="tight">甲乙丙丁</p>'
@@ -158,7 +163,7 @@ async def test_render_scales_cjk_and_latin_spacing_and_strips_book_override(tmp_
     measurements: dict[float, tuple[float, float]] = {}
 
     for scale in (0.0, 1.0, 2.0):
-        session = RenderSession(tmp_path / f"scale-{scale}")
+        session = RenderSession(tmp_path / f"scale-{scale}", worker=native_render_worker)
         try:
             await session.paginate(
                 prepared,
@@ -189,13 +194,16 @@ async def test_render_scales_cjk_and_latin_spacing_and_strips_book_override(tmp_
     assert latin_2 - latin_0 == pytest.approx(0.8, abs=0.05)
 
 
+@pytest.mark.macos_native
+@pytest.mark.asyncio(loop_scope="module")
 async def test_render_keeps_em_dash_connected_and_exempts_code_and_footnotes(
     tmp_path: Path,
+    native_render_worker: RenderWorkerProcess,
 ) -> None:
     """破折号在多倍字间距下保持单一连通墨迹，代码块与脚注角标不受字间距拉宽且锚点注释准确。"""
     dash_prepared = prepare_document("<p>——</p>")
     for scale in (1.0, 2.0):
-        session = RenderSession(tmp_path / f"dash-{scale}")
+        session = RenderSession(tmp_path / f"dash-{scale}", worker=native_render_worker)
         try:
             await session.paginate(
                 dash_prepared,
@@ -225,7 +233,7 @@ async def test_render_keeps_em_dash_connected_and_exempts_code_and_footnotes(
     code_anchor = mixed_prepared.anchor_from_source(mixed_source.index("庚"))
     exempt_metrics: dict[float, tuple[float, float, float]] = {}
     for scale in (0.0, 2.0):
-        session = RenderSession(tmp_path / f"mixed-{scale}")
+        session = RenderSession(tmp_path / f"mixed-{scale}", worker=native_render_worker)
         try:
             await session.paginate(
                 mixed_prepared,

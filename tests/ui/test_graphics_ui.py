@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -66,28 +65,23 @@ async def test_graphics_pages_can_turn_and_close(tmp_path: Path) -> None:
         assert not directory.exists()
 
 
-@pytest.mark.parametrize("delayed_handle", [False, True])
-async def test_graphics_view_closes_during_native_render(
+async def test_graphics_view_closes_during_in_flight_render(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    delayed_handle: bool,
 ) -> None:
-    """tmp_path 隔离会话；monkeypatch 模拟长进程，delayed_handle 延迟系统句柄交付。"""
-    spawn = asyncio.create_subprocess_exec
-    started = asyncio.Event()
-    release = asyncio.Event()
-    children: list[asyncio.subprocess.Process] = []
+    """tmp_path 隔离会话；渲染在途按 Esc 关闭图形页须主动取消在途任务、关闭执行器并清理临时目录。"""
+    from support.fake_render_worker import FakeRenderWorker
 
-    async def slow_process(*command: str, **options: Any) -> asyncio.subprocess.Process:
-        """command 来自被测服务；options 保留真实进程管道和回收机制。"""
-        process = await spawn(
-            sys.executable, "-c", "import sys,time; sys.stdin.read(); time.sleep(60)", **options
-        )
-        children.append(process)
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def slow_request(job: dict[str, Any]) -> None:
+        """挂起首次分页任务，直到关闭书页触发在途取消。"""
         started.set()
-        if delayed_handle:
-            await release.wait()
-        return process
+        try:
+            await asyncio.Future[None]()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
 
     def respond(request: httpx.Request) -> httpx.Response:
         """原书无额外 CSS，request 返回最小章节状态。"""
@@ -104,31 +98,26 @@ async def test_graphics_view_closes_during_native_render(
             )
         return httpx.Response(200, json={})
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", slow_process)
     account = AccountService(CredentialStore(), transport=httpx.MockTransport(respond))
     provider = WereadProvider(
         Credentials(vid="reader", skey="session"), account.transport, tmp_path
     )
     document = ChapterDocument(Book("reader", "1", "书"), Chapter("2", "章"), "<p>中文</p>", "epub")
+    worker = FakeRenderWorker(on_request=slow_request)
     app = App[None]()
     async with app.run_test(size=(100, 40)) as pilot:
-        screen = GraphicsScreen(provider, document, TerminalCapabilities(8, 16, True))
+        screen = GraphicsScreen(
+            provider, document, TerminalCapabilities(8, 16, True), worker_factory=lambda: worker
+        )
         await app.push_screen(screen)
         await asyncio.wait_for(started.wait(), timeout=5)
-        try:
-            app.simulate_key("escape")
-            if delayed_handle:
-
-                async def wait_for_close() -> None:
-                    """等界面进入关闭流程后再交付进程句柄。"""
-                    while not screen.closing:
-                        await asyncio.sleep(0.01)
-
-                await asyncio.wait_for(wait_for_close(), 3)
-        finally:
-            release.set()
+        await pilot.press("escape")
+        await asyncio.wait_for(cancelled.wait(), timeout=5)
         await pilot.pause()
-        assert children[0].returncode is not None
+        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=5)
+        assert cancelled.is_set()
+        assert worker.pid is None
+        assert worker.close_count >= 1
         assert not screen.session.directory.exists()
 
 
@@ -236,19 +225,17 @@ async def test_font_and_spacing_keep_current_character(
         assert screen.rendered_settings == (1.3, 1.6, 0.2)
         previous = screen.session
         previous_page = screen.current_page
-        await screen.render_worker.close()
-        spawn = asyncio.create_subprocess_exec
+        from support.fake_render_worker import FakeRenderWorker
 
-        async def failed_render(*command: str, **options: Any) -> asyncio.subprocess.Process:
-            """command 是外部渲染调用；options 保留进程管道与回收行为。"""
-            return await spawn(
-                sys.executable,
-                "-c",
-                'import sys; sys.stdin.readline(); print(\'{"error":"测试排版失败"}\', flush=True)',
-                **options,
-            )
+        from weread_cli.rendering.graphics_render import RenderError
 
-        monkeypatch.setattr(asyncio, "create_subprocess_exec", failed_render)
+        assert isinstance(screen.render_worker, FakeRenderWorker)
+
+        def failed_render(job: dict[str, Any]) -> None:
+            """在渲染接缝处模拟排版失败。"""
+            raise RenderError("测试排版失败")
+
+        screen.render_worker.on_request = failed_render
         await pilot.press("plus")
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=15)
         assert screen.session is previous

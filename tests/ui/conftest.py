@@ -7,6 +7,20 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 import pytest
+from support.fake_render_worker import FakeRenderWorker
+
+from weread_cli.rendering import graphics_render
+
+
+@pytest.fixture(autouse=True)
+def render_worker_boundary(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """未标记 macos_native 的界面测试默认跨 RenderWorker 接缝使用内存分页适配器；原生冒烟用例放行真实子进程。"""
+    if request.node.get_closest_marker("macos_native") is not None:
+        return
+    monkeypatch.setattr(graphics_render, "create_render_worker", FakeRenderWorker)
 
 
 @pytest.fixture(autouse=True)

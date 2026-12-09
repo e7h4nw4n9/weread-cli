@@ -14,9 +14,11 @@ from uuid import uuid4
 
 from weread_cli.core.diagnostics import debug, warning
 from weread_cli.core.positions import PageMap, PreparedDocument
+from weread_cli.rendering import graphics_render
 from weread_cli.rendering.graphics_render import (
     RenderError,
-    RenderWorkerProcess,
+    RenderWorker,
+    RenderWorkerFactory,
     is_active_render_dir,
     register_active_render_dir,
     unregister_active_render_dir,
@@ -173,8 +175,10 @@ class SessionRenderWorkspace:
         render_root: Path,
         *,
         max_entries: int = DEFAULT_MAX_ENTRIES,
+        worker: RenderWorker | None = None,
+        worker_factory: RenderWorkerFactory | None = None,
     ) -> None:
-        """render_root 存放会话临时目录，max_entries 限制有界缓存容量。"""
+        """render_root 存放会话临时目录，max_entries 限制有界缓存容量，worker/worker_factory 可注入自定义渲染执行器。"""
         self.render_root = render_root
         self.render_root.mkdir(parents=True, exist_ok=True)
         cleanup_orphan_render_dirs(self.render_root)
@@ -187,7 +191,12 @@ class SessionRenderWorkspace:
         self._entries: OrderedDict[RenderFingerprint, CachedRenderEntry] = OrderedDict()
         self._chapter_versions: dict[tuple[str, str], int] = {}
         self._counter = 0
-        self.worker = RenderWorkerProcess()
+        if worker is not None:
+            self.worker: RenderWorker = worker
+        elif worker_factory is not None:
+            self.worker = worker_factory()
+        else:
+            self.worker = graphics_render.create_render_worker()
         self._closed = False
         self._close_lock = asyncio.Lock()
         self._warmup_task: asyncio.Task[object] | None = None

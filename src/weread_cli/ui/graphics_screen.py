@@ -28,7 +28,13 @@ from weread_cli.reading.navigation import ChapterTarget, JumpOrigin
 from weread_cli.reading.reading_clock import ReadingClock
 from weread_cli.reading.reading_resume import ResumePoint
 from weread_cli.reading.source_positions import prepare_document
-from weread_cli.rendering.graphics_render import RenderError, RenderSession, RenderWorkerProcess
+from weread_cli.rendering import graphics_render
+from weread_cli.rendering.graphics_render import (
+    RenderError,
+    RenderSession,
+    RenderWorker,
+    RenderWorkerFactory,
+)
 from weread_cli.rendering.letter_spacing import DEFAULT_LETTER_SPACING_SCALE
 from weread_cli.rendering.session_render_cache import SessionRenderWorkspace
 from weread_cli.storage.progress import ProgressStore
@@ -95,10 +101,11 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         load_notice: tuple[str, int] | None = None,
         prefer_cache: bool = True,
         reading_ready: Callable[[], None] | None = None,
-        worker: RenderWorkerProcess | None = None,
+        worker: RenderWorker | None = None,
         workspace: SessionRenderWorkspace | None = None,
+        worker_factory: RenderWorkerFactory | None = None,
     ) -> None:
-        """provider/document 提供正文，capabilities 描述终端，progress/resume 控制保存及续读，from_start 忽略旧进度，landing 指定无锚点时的首尾落点，chapters 提供目录导航；sync/record_start 控制实际阅读入队，reading_clock/reading_time_status 提供本地计时及状态，prefer_cache 控制原书样式是否优先读取本地缓存，reading_ready 在首帧安装完成后触发一次回调，worker/workspace 可注入跨章复用的长驻子进程与会话渲染工作区，阅读及会话回调交由阅读控制器处理，catalogue_closed 通知目录取消。"""
+        """provider/document 提供正文，capabilities 描述终端，progress/resume 控制保存及续读，from_start 忽略旧进度，landing 指定无锚点时的首尾落点，chapters 提供目录导航；sync/record_start 控制实际阅读入队，reading_clock/reading_time_status 提供本地计时及状态，prefer_cache 控制原书样式是否优先读取本地缓存，reading_ready 在首帧安装完成后触发一次回调，worker/workspace/worker_factory 可注入跨章复用或自定义渲染执行器与会话渲染工作区，阅读及会话回调交由阅读控制器处理，catalogue_closed 通知目录取消。"""
         super().__init__()
         self.landing = landing
         self.prefer_cache = prefer_cache
@@ -117,13 +124,17 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         self.capabilities = capabilities
         self.render_workspace = workspace
         if worker is not None:
-            self.render_worker = worker
+            self.render_worker: RenderWorker = worker
             self._owns_render_worker = False
         elif workspace is not None:
             self.render_worker = workspace.worker
             self._owns_render_worker = False
         else:
-            self.render_worker = RenderWorkerProcess()
+            self.render_worker = (
+                worker_factory()
+                if worker_factory is not None
+                else graphics_render.create_render_worker()
+            )
             self._owns_render_worker = True
         self.session = RenderSession(
             provider.cache_root.parent / "render",

@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -126,38 +125,39 @@ async def test_graphic_progress_is_isolated_between_accounts(tmp_path: Path) -> 
 
 async def test_progress_is_committed_before_neighbour_render_finishes(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """tmp_path 隔离数据库；monkeypatch 延迟原生邻页，已显示位置仍须立即提交。"""
+    """tmp_path 隔离数据库；在渲染接缝延迟邻页预加载时，已显示位置仍须立即提交。"""
+    from support.fake_render_worker import FakeRenderWorker
+
     path = tmp_path / "progress.sqlite3"
     store = ProgressStore(path)
     async with graphic_view(tmp_path, sample_document(), store) as (app, pilot, screen):
-        await screen.render_worker.close()
-        spawn = asyncio.create_subprocess_exec
+        assert isinstance(screen.render_worker, FakeRenderWorker)
         started = asyncio.Event()
-        children: list[asyncio.subprocess.Process] = []
+        cancelled = asyncio.Event()
 
-        async def slow_neighbour(*command: str, **options: Any) -> asyncio.subprocess.Process:
-            """command/options 来自邻页任务，只替换系统进程以暂停预加载。"""
-            child = await spawn(
-                sys.executable,
-                "-c",
-                "import sys,time; sys.stdin.readline(); time.sleep(60)",
-                **options,
-            )
-            children.append(child)
-            started.set()
-            return child
+        async def slow_neighbour(job: dict[str, Any]) -> None:
+            """仅暂停邻页栅格化预加载，验证已显示位置无需等待邻页即已提交。"""
+            if job.get("action") == "rasterize":
+                started.set()
+                try:
+                    await asyncio.Future[None]()
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    raise
 
-        monkeypatch.setattr(asyncio, "create_subprocess_exec", slow_neighbour)
+        screen.render_worker.on_request = slow_neighbour
         app.simulate_key("l")
-        await asyncio.wait_for(started.wait(), 1)
+        await asyncio.wait_for(started.wait(), 2)
         assert screen.current_page == 1
         saved = ProgressStore(path).load("reader", "1")
         assert saved is not None and saved.anchor == screen.reading_anchor
         assert saved.anchor.text_offset > 0
         await pilot.press("escape")
-        assert all(child.returncode is not None for child in children)
+        await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        assert cancelled.is_set()
+        assert screen.render_worker.pid is None
     assert ProgressStore(path).load("reader", "1") == saved
 
 

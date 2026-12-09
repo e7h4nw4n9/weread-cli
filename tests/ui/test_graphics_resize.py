@@ -1,8 +1,6 @@
 """从真实界面和原生输出验证窗口重排。"""
 
 import asyncio
-import json
-import sys
 from collections.abc import AsyncIterator
 from contextlib import suppress
 from pathlib import Path
@@ -46,6 +44,7 @@ async def reading_view(
         yield app, pilot, screen
 
 
+@pytest.mark.macos_native
 async def test_resize_updates_real_page_and_keeps_character(
     reading_view: tuple[App[None], Pilot[None], GraphicsScreen],
 ) -> None:
@@ -103,74 +102,54 @@ async def test_pixel_size_poll_detects_changes_without_resize_event(
 
 async def test_rapid_settings_only_launch_final_render(
     reading_view: tuple[App[None], Pilot[None], GraphicsScreen],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """reading_view 连续调整字号；monkeypatch 统计真实外部进程，验证防抖效果与长驻复用。"""
+    """reading_view 连续调整字号；在渲染接缝统计任务，验证防抖合并与执行器复用。"""
+    from support.fake_render_worker import FakeRenderWorker
+
     app, pilot, screen = reading_view
-    await screen.render_worker.close()
-    spawn = asyncio.create_subprocess_exec
-    children: list[asyncio.subprocess.Process] = []
-    actions: list[str] = []
-
-    async def tracked_spawn(*command: str, **options: Any) -> asyncio.subprocess.Process:
-        """按 command/options 启动真实长驻子进程并在管道边界记录逐行任务动作。"""
-        process = await spawn(*command, **options)
-        children.append(process)
-        stdin = process.stdin
-        assert stdin is not None
-        original_write = stdin.write
-
-        def record_write(data: bytes) -> None:
-            """在真实进程输入边界区分分页与按需邻页任务，不限制合法的栅格化数量。"""
-            for raw in data.splitlines():
-                if raw.strip():
-                    actions.append(json.loads(raw)["action"])
-            original_write(data)
-
-        monkeypatch.setattr(stdin, "write", record_write)
-        return process
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", tracked_spawn)
+    assert isinstance(screen.render_worker, FakeRenderWorker)
+    jobs_before = len(screen.render_worker.jobs)
+    pid_before = screen.render_worker.pid
     for key in ("plus", "plus", "minus", "plus"):
         app.simulate_key(key)
     await pilot.pause()
     await asyncio.wait_for(app.workers.wait_for_complete(), 15)
     assert screen.rendered_settings == (1.2, 1.6, 1.0)
+    actions = [job["action"] for job in screen.render_worker.jobs[jobs_before:]]
     assert actions.count("paginate") == 1
-    assert len(children) == 1
+    assert screen.render_worker.pid == pid_before
     await pilot.press("escape")
     await pilot.pause()
-    assert all(child.returncode == 0 for child in children)
+    assert screen.render_worker.pid is None
+    assert screen.render_worker.close_count >= 1
 
 
 @pytest.mark.parametrize("partial_output", [False, True])
 async def test_native_crash_keeps_current_page_and_next_attempt_recovers(
     reading_view: tuple[App[None], Pilot[None], GraphicsScreen],
-    monkeypatch: pytest.MonkeyPatch,
     partial_output: bool,
 ) -> None:
-    """reading_view 保留可读页；monkeypatch 模拟崩溃，partial_output 决定是否输出半截结果。"""
+    """reading_view 保留可读页；在渲染接缝模拟失败与非法返回，下一次调整可透明恢复。"""
+    from support.fake_render_worker import FakeRenderWorker
+
+    from weread_cli.rendering.graphics_render import RenderError
+
     app, pilot, screen = reading_view
-    await screen.render_worker.close()
-    spawn = asyncio.create_subprocess_exec
-    children: list[asyncio.subprocess.Process] = []
+    assert isinstance(screen.render_worker, FakeRenderWorker)
     previous = screen.session
+    failed_once = False
 
-    async def crash_once(*command: str, **options: Any) -> asyncio.subprocess.Process:
-        """第一次 command 用异常退出进程代替，后续 options 交给真实渲染器。"""
-        if not children:
-            program = (
-                'import sys; sys.stdin.readline(); print("{", end="", flush=True); raise SystemExit(1)'
-                if partial_output
-                else "import sys; sys.stdin.readline(); raise SystemExit(1)"
-            )
-            process = await spawn(sys.executable, "-c", program, **options)
-        else:
-            process = await spawn(*command, **options)
-        children.append(process)
-        return process
+    def crash_once(job: dict[str, Any]) -> dict[str, Any] | None:
+        """首次任务模拟崩溃或返回残缺结果，后续任务恢复正常内存排版。"""
+        nonlocal failed_once
+        if not failed_once:
+            failed_once = True
+            if partial_output:
+                return {"page_count": 0}
+            raise RenderError("图形渲染进程异常退出，请重新打开章节。")
+        return None
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", crash_once)
+    screen.render_worker.on_request = crash_once
     await pilot.press("plus")
     await asyncio.wait_for(app.workers.wait_for_complete(), 15)
     assert screen.session is previous
@@ -184,7 +163,8 @@ async def test_native_crash_keeps_current_page_and_next_attempt_recovers(
     assert not previous.directory.exists()
     await pilot.press("escape")
     await pilot.pause()
-    assert all(child.returncode is not None for child in children)
+    assert screen.render_worker.pid is None
+    assert screen.render_worker.close_count >= 1
 
 
 @pytest.mark.parametrize("old_error", [False, True])
@@ -245,16 +225,18 @@ async def test_late_result_cannot_replace_new_settings(
 
 async def test_close_during_debounce_does_not_launch_process(
     reading_view: tuple[App[None], Pilot[None], GraphicsScreen],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """reading_view 刚收到设置就返回；monkeypatch 确保取消后不启动系统进程。"""
+    """reading_view 刚收到设置就返回；防抖取消后不得再向渲染执行器发送任何任务。"""
+    from support.fake_render_worker import FakeRenderWorker
+
     app, pilot, screen = reading_view
+    assert isinstance(screen.render_worker, FakeRenderWorker)
 
-    async def forbidden_spawn(*command: str, **options: Any) -> asyncio.subprocess.Process:
-        """command/options 代表不应发生的原生启动。"""
-        raise AssertionError("已关闭的阅读界面不能启动渲染进程")
+    def forbidden_request(job: dict[str, Any]) -> None:
+        """关闭后的渲染请求属于违规调用。"""
+        raise AssertionError("已关闭的阅读界面不能再调度渲染任务")
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden_spawn)
+    screen.render_worker.on_request = forbidden_request
     app.simulate_key("plus")
     app.simulate_key("escape")
     await pilot.pause()
@@ -348,11 +330,15 @@ async def test_resize_and_pixel_poll_during_dismiss_unmount_window_do_not_rerend
         await asyncio.wait_for(app.workers.wait_for_complete(), 15)
         assert screen.session.page_count == 1
 
-        async def forbidden_spawn(*command: str, **options: Any) -> asyncio.subprocess.Process:
-            """command/options 代表关闭书页后不应发生的渲染子进程启动。"""
-            raise AssertionError("关闭卸载窗口期不应再启动渲染子进程")
+        from support.fake_render_worker import FakeRenderWorker
 
-        monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden_spawn)
+        assert isinstance(screen.render_worker, FakeRenderWorker)
+
+        def forbidden_request(job: dict[str, Any]) -> None:
+            """关闭卸载窗口期不应再向渲染执行器提交任何任务。"""
+            raise AssertionError("关闭卸载窗口期不应再启动渲染任务")
+
+        screen.render_worker.on_request = forbidden_request
         monkeypatch.setattr(terminal, "get_tiocgwinsz", lambda: (30, 80, 960, 720))
         version_before = screen.render_version
 

@@ -18,6 +18,8 @@ from weread_cli.rendering.graphics_render import (
     render_environment,
 )
 
+pytestmark = pytest.mark.macos_native
+
 
 async def test_persistent_worker_handles_multiple_requests_and_exits_cleanly_on_eof(
     tmp_path: Path,

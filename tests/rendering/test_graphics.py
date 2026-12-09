@@ -8,12 +8,17 @@ from typing import Any
 import pytest
 from PIL import Image
 
-from weread_cli.rendering.graphics_render import RenderSession
+from weread_cli.rendering.graphics_render import RenderSession, RenderWorkerProcess
 
 
-async def test_graphic_pages_fit_requested_viewport(tmp_path: Path) -> None:
+@pytest.mark.macos_native
+@pytest.mark.asyncio(loop_scope="module")
+async def test_graphic_pages_fit_requested_viewport(
+    tmp_path: Path,
+    native_render_worker: RenderWorkerProcess,
+) -> None:
     """tmp_path 隔离图形缓存，固定分页样本应生成两张精确尺寸书页。"""
-    session = RenderSession(tmp_path)
+    session = RenderSession(tmp_path, worker=native_render_worker)
     try:
         count = await session.paginate(
             '<html><body><p>第一页 First page</p><p style="break-before:page">第二页 Second page</p></body></html>',
@@ -105,13 +110,19 @@ async def test_cancelling_during_process_creation_reaps_child(
         await session.close()
 
 
+@pytest.mark.macos_native
+@pytest.mark.asyncio(loop_scope="module")
 @pytest.mark.parametrize("approved", [True, False])
-async def test_renderer_only_reads_explicit_image_mapping(tmp_path: Path, approved: bool) -> None:
+async def test_renderer_only_reads_explicit_image_mapping(
+    tmp_path: Path,
+    native_render_worker: RenderWorkerProcess,
+    approved: bool,
+) -> None:
     """tmp_path 保存红色样本图；approved 决定是否显式提供给排版器。"""
     path = tmp_path / "private-picture.png"
     Image.new("RGB", (100, 100), "red").save(path)
     reference = "image.png" if approved else path.as_uri()
-    session = RenderSession(tmp_path / "render")
+    session = RenderSession(tmp_path / "render", worker=native_render_worker)
     try:
         await session.paginate(
             f'<html><body><img src="{reference}" style="position:fixed;left:0;top:0;width:100px;height:100px"></body></html>',

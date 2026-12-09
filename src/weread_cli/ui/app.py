@@ -19,6 +19,7 @@ from weread_cli.account.account import AccountService
 from weread_cli.account.credentials import Credentials, CredentialStore
 from weread_cli.core.diagnostics import failure, info, warning
 from weread_cli.reading.reading_resume import ResumePoint
+from weread_cli.rendering.graphics_render import RenderWorkerFactory
 from weread_cli.storage.progress import ProgressStore
 from weread_cli.sync.exit_queue import BookExitSyncQueue
 from weread_cli.terminal.terminal import refresh_terminal_capabilities
@@ -62,12 +63,14 @@ class WereadApp(App[None]):
         progress: ProgressStore | None = None,
         *,
         debug_mode: bool = False,
+        render_worker_factory: RenderWorkerFactory | None = None,
     ) -> None:
-        """account 提供账号边界；progress 按账号保存本地位置，正式入口提供实际数据库，debug_mode 仅控制诊断展示。"""
+        """account 提供账号边界；progress 按账号保存本地位置，正式入口提供实际数据库，debug_mode 仅控制诊断展示，render_worker_factory 可选注入渲染执行器工厂。"""
         super().__init__()
         self.theme = "textual-ansi"
         self.account = account if account is not None else AccountService(CredentialStore.system())
         self.progress = progress
+        self._render_worker_factory = render_worker_factory
         self.recovery: ReadingRecovery | None = None
         self.stay_on_login_cancel = False
         self.recovery_loading = False
@@ -268,7 +271,13 @@ class WereadApp(App[None]):
             self.push_screen(ApiKeyScreen(), self.key_submitted)
         else:
             self.push_screen(
-                LibraryScreen(self.account, self.progress, home=True, debug_mode=self.debug_mode)
+                LibraryScreen(
+                    self.account,
+                    self.progress,
+                    home=True,
+                    debug_mode=self.debug_mode,
+                    render_worker_factory=self._render_worker_factory,
+                )
             )
             if self.recovery is not None:
                 self.run_worker(self.resume_reading(), group="recovery", exclusive=True)
@@ -423,6 +432,7 @@ class WereadApp(App[None]):
                 self.progress,
                 old.resume_plan if recovery.point is None else None,
                 owns_provider=True,
+                render_worker_factory=self._render_worker_factory,
             )
             reader.recovery_point = recovery.point
             reader.recovery_settings = (

@@ -117,6 +117,7 @@ async def test_cross_chapter_only_page_notifies_explicit_reason(tmp_path: Path) 
         assert notices == ["当前页注释为跨章链接，暂不支持跨章跳转。"]
 
 
+@pytest.mark.macos_native
 async def test_c_key_hint_mode_escape_cancels_and_opens_scrollable_popup_modal(
     tmp_path: Path,
 ) -> None:

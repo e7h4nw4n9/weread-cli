@@ -2,9 +2,12 @@
 
 from pathlib import Path
 
+import pypdfium2 as pdfium  # type: ignore[import-untyped]
+import pytest
+
 from weread_cli.core.annotations import assign_hint_labels
 from weread_cli.reading.source_positions import prepare_document
-from weread_cli.rendering.graphics_render import RenderSession
+from weread_cli.rendering.graphics_render import RenderSession, RenderWorkerProcess
 
 
 def test_assign_hint_labels_uses_single_keys_then_prefix_free_pairs() -> None:
@@ -31,21 +34,26 @@ def test_assign_hint_labels_uses_single_keys_then_prefix_free_pairs() -> None:
     assert thirty_six[:2] == ["aa", "ab"]
 
 
+@pytest.mark.macos_native
+@pytest.mark.asyncio(loop_scope="module")
 async def test_qqreader_footnote_extracts_popup_annotation_and_preserves_anchors(
     tmp_path: Path,
+    native_render_worker: RenderWorkerProcess,
 ) -> None:
-    """情况 1：非空 qqreader-footnote 提取为弹窗注释，且不破坏原文锚点与有效插图统计。"""
+    """情况 1：非空 qqreader-footnote 排为紧凑 [注] 角标并提取为弹窗注释，且不破坏原文锚点与有效插图统计。"""
     source = '<p>前文<img alt="详细注释文本" class="qqreader-footnote" src="../Images/note.png"/>后文</p>'
     prepared = prepare_document(source)
     before_anchor = prepared.anchor_from_source(source.index("前文"))
     after_anchor = prepared.anchor_from_source(source.index("后文"))
-    session = RenderSession(tmp_path)
+    session = RenderSession(tmp_path, worker=native_render_worker)
     try:
         count = await session.paginate(prepared, stylesheet="", images={}, width=320, height=400)
         assert count == 1
         assert session.page_map is not None
         assert session.page_map.locate(before_anchor) == 0
         assert session.page_map.locate(after_anchor) == 0
+        assert prepared.source_offset(before_anchor) == source.index("前文")
+        assert prepared.source_offset(after_anchor) == source.index("后文")
         assert not session.page_map.readable_images(0, 0, 400)
 
         annotations = session.page_map.annotations
@@ -57,12 +65,26 @@ async def test_qqreader_footnote_extracts_popup_annotation_and_preserves_anchors
         assert note.width > 0 and note.height > 0
         assert session.page_map.visible_annotations(0, 0, 400) == [note]
         assert session.page_map.visible_annotations(0, 300, 400) == []
+        with pdfium.PdfDocument(await session.export_pdf()) as document:
+            page = document[0]
+            text = page.get_textpage()
+            try:
+                rendered = text.get_text_range()
+                assert "[注]" in rendered
+                assert "图片未加载" not in rendered
+                assert "详细注释文本" not in rendered
+            finally:
+                text.close()
+                page.close()
     finally:
         await session.close()
 
 
+@pytest.mark.macos_native
+@pytest.mark.asyncio(loop_scope="module")
 async def test_anchor_links_resolve_jump_hidden_popup_and_filter_non_interactive_markers(
     tmp_path: Path,
+    native_render_worker: RenderWorkerProcess,
 ) -> None:
     """覆盖情况 1（隐藏脚注兼容）、情况 2（章内可见与空锚点跳转）及情况 3（仅标记与不可解析链接过滤）。"""
     source = (
@@ -85,7 +107,7 @@ async def test_anchor_links_resolve_jump_hidden_popup_and_filter_non_interactive
         '<aside id="hidden-fn" style="display: none;">这是隐藏的 EPUB3 脚注正文。</aside>'
     )
     prepared = prepare_document(source)
-    session = RenderSession(tmp_path)
+    session = RenderSession(tmp_path, worker=native_render_worker)
     try:
         count = await session.paginate(prepared, stylesheet="", images={}, width=320, height=300)
         assert count >= 2
@@ -109,7 +131,12 @@ async def test_anchor_links_resolve_jump_hidden_popup_and_filter_non_interactive
         await session.close()
 
 
-async def test_relative_xhtml_href_targeting_same_chapter_resolves_as_jump(tmp_path: Path) -> None:
+@pytest.mark.macos_native
+@pytest.mark.asyncio(loop_scope="module")
+async def test_relative_xhtml_href_targeting_same_chapter_resolves_as_jump(
+    tmp_path: Path,
+    native_render_worker: RenderWorkerProcess,
+) -> None:
     """带自身相对路径前缀的同章锚点（如 ../Text/ch01.xhtml#b1）应识别为章内跳转，跨章链接记录为跨章页。"""
     source = (
         "<p>正文"
@@ -120,7 +147,7 @@ async def test_relative_xhtml_href_targeting_same_chapter_resolves_as_jump(tmp_p
         '<p><a id="b1"></a>1. 本章尾注内容。</p>'
     )
     prepared = prepare_document(source)
-    session = RenderSession(tmp_path)
+    session = RenderSession(tmp_path, worker=native_render_worker)
     try:
         count = await session.paginate(prepared, stylesheet="", images={}, width=320, height=300)
         assert count >= 2

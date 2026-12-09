@@ -12,6 +12,7 @@ from typing import Any
 import httpx
 import pytest
 from PIL import Image
+from support.fake_render_worker import FakeRenderWorker, track_fake_workers
 from textual.pilot import Pilot
 from textual_image._terminal import CellSize, get_cell_size
 from textual_image.renderable.tgp import Image as TGPRenderable
@@ -20,7 +21,7 @@ from weread_cli.account.account import AccountService
 from weread_cli.account.credentials import Credentials, CredentialStore
 from weread_cli.core.models import Book, Chapter, ChapterDocument
 from weread_cli.reading.source_positions import prepare_document
-from weread_cli.rendering.graphics_render import RenderWorkerProcess
+from weread_cli.rendering.graphics_render import RenderWorkerFactory
 from weread_cli.storage.progress import ProgressStore
 from weread_cli.terminal import terminal
 from weread_cli.ui.app import WereadApp
@@ -40,36 +41,6 @@ def _image_archive() -> bytes:
     with zipfile.ZipFile(archive, "w") as bundle:
         bundle.writestr("Images/picture-key", image.getvalue())
     return archive.getvalue()
-
-
-def _track_worker_jobs(
-    monkeypatch: pytest.MonkeyPatch,
-) -> tuple[list[asyncio.subprocess.Process], list[dict[str, Any]]]:
-    """在真实渲染子进程管道边界记录进程实例与全部逐行 JSON 任务。"""
-    spawn = asyncio.create_subprocess_exec
-    spawned: list[asyncio.subprocess.Process] = []
-    sent_jobs: list[dict[str, Any]] = []
-
-    async def tracked_spawn(*command: str, **options: Any) -> asyncio.subprocess.Process:
-        """启动真实子进程并记录每行发往 stdin 的 JSON 任务。"""
-        process = await spawn(*command, **options)
-        spawned.append(process)
-        stdin = process.stdin
-        if stdin is not None:
-            original_write = stdin.write
-
-            def record_write(data: bytes) -> None:
-                """解析逐行 JSON 请求供测试断言缓存命中与预渲染行为。"""
-                for raw in data.splitlines():
-                    if raw.strip():
-                        sent_jobs.append(json.loads(raw))
-                original_write(data)
-
-            monkeypatch.setattr(stdin, "write", record_write)
-        return process
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", tracked_spawn)
-    return spawned, sent_jobs
 
 
 async def wait_for_settled_page(
@@ -192,14 +163,17 @@ async def open_reading_session(
     scenario: SessionCacheScenario,
     *,
     delay: float = 5.0,
+    render_worker_factory: RenderWorkerFactory | None = None,
 ) -> AsyncIterator[tuple[WereadApp, Pilot[None]]]:
-    """隔离主目录、图形终端能力与预取延迟并进入测试书籍。"""
+    """隔离主目录、图形终端能力与预取延迟并进入测试书籍；可选注入自定义渲染执行器工厂。"""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(terminal, "Image", TGPRenderable)
     monkeypatch.setattr(get_cell_size, "_result", CellSize(8, 16), raising=False)
     monkeypatch.setattr(ReaderScreen, "PREFETCH_DELAY_SECONDS", delay)
     app = WereadApp(
-        AccountService(scenario.credentials, httpx.MockTransport(scenario.respond)), scenario.store
+        AccountService(scenario.credentials, httpx.MockTransport(scenario.respond)),
+        scenario.store,
+        render_worker_factory=render_worker_factory,
     )
     async with app.run_test(size=(100, 40)) as pilot:
         await pilot.pause()
@@ -229,7 +203,7 @@ async def test_round_trip_chapter_switches_hit_session_cache_with_single_worker_
     (orphan / "chapter.pdf").write_bytes(b"%PDF-1.4")
     (orphan / "page-0.png").write_bytes(b"png")
 
-    spawned, sent_jobs = _track_worker_jobs(monkeypatch)
+    spawned, sent_jobs = track_fake_workers(monkeypatch)
     scenario = SessionCacheScenario(tmp_path)
     async with open_reading_session(tmp_path, monkeypatch, scenario, delay=5.0) as (app, pilot):
         ch2 = await wait_for_settled_page(app, pilot, chapter_uid="2")
@@ -266,12 +240,13 @@ async def test_round_trip_chapter_switches_hit_session_cache_with_single_worker_
         assert sum(1 for job in sent_jobs if job["action"] == "paginate") == paginate_before
         assert len(spawned) == 1
 
-        # Esc 返回书架：立刻关闭长驻渲染进程并彻底删除整个会话渲染目录。
+        # Esc 返回书架：立刻关闭渲染执行器并彻底删除整个会话渲染目录。
         await pilot.press("escape")
         await pilot.pause()
         await asyncio.wait_for(app.workers.wait_for_complete(), 5)
         assert isinstance(app.screen, LibraryScreen)
-        assert spawned[0].returncode == 0
+        assert spawned[0].pid is None
+        assert spawned[0].close_count >= 1
         _assert_disk_has_only_raw_cache(tmp_path)
         assert (tmp_path / ".cache/weread-cli/reading").is_dir()
 
@@ -281,7 +256,7 @@ async def test_r_force_refresh_invalidates_only_current_chapter_session_cache(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """按 r 强刷当前章应失效该章会话渲染缓存并重新联网排版，同时保留锚点/排版设置且不影响其他已缓存章节。"""
-    _, sent_jobs = _track_worker_jobs(monkeypatch)
+    _, sent_jobs = track_fake_workers(monkeypatch)
     scenario = SessionCacheScenario(tmp_path)
     book = Book("reader", "1", "会话缓存测试书")
     chapter2 = Chapter("2", "第一章")
@@ -328,13 +303,13 @@ async def test_all_reader_exit_paths_destroy_worker_and_session_render_files(
     exit_mode: str,
 ) -> None:
     """离书、正常退出、会话失效收口与退出登录四条路径均彻底关闭渲染子进程并清空所有会话 PDF/PNG。"""
-    spawned, _ = _track_worker_jobs(monkeypatch)
+    spawned, _ = track_fake_workers(monkeypatch)
     scenario = SessionCacheScenario(tmp_path)
     async with open_reading_session(tmp_path, monkeypatch, scenario, delay=5.0) as (app, pilot):
         await wait_for_settled_page(app, pilot, chapter_uid="2")
         reader = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
         assert len(spawned) == 1
-        assert spawned[0].returncode is None
+        assert spawned[0].pid is not None
 
         if exit_mode == "escape":
             await pilot.press("escape")
@@ -352,7 +327,8 @@ async def test_all_reader_exit_paths_destroy_worker_and_session_render_files(
             await pilot.pause()
             assert isinstance(app.screen, LoginScreen)
 
-        assert spawned[0].returncode is not None
+        assert spawned[0].pid is None
+        assert spawned[0].close_count >= 1
         _assert_disk_has_only_raw_cache(tmp_path)
 
 
@@ -361,7 +337,7 @@ async def test_idle_prefetch_prerenders_next_chapter_pdf_and_first_two_pages_for
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """停稳后后台预取除原始缓存外还低优先级预渲染下一章临时 PDF、PageMap 与首 2 页 PNG，切入下一章与翻至次页均零重排零渲染 IPC。"""
-    spawned, sent_jobs = _track_worker_jobs(monkeypatch)
+    spawned, sent_jobs = track_fake_workers(monkeypatch)
     scenario = SessionCacheScenario(tmp_path)
     # 替换第 3 章正文为稳定 3 页，用于验证首 2 页预栅格化与第 3 页按需复用临时 PDF。
     multi_page_ch3 = (
@@ -460,11 +436,10 @@ async def test_foreground_actions_immediately_preempt_and_cancel_background_next
 
     prerender_started = asyncio.Event()
     prerender_cancelled = asyncio.Event()
-    original_request = RenderWorkerProcess.request
     block_prerender = True
 
-    async def gated_request(self: RenderWorkerProcess, job: dict[str, Any]) -> dict[str, Any]:
-        """仅挂起后台预渲染任务（write_pdf=True），其余前台渲染走真实子进程。"""
+    async def gated_request(job: dict[str, Any]) -> None:
+        """仅挂起后台预渲染任务（write_pdf=True），其余前台渲染走默认内存排版。"""
         if block_prerender and job.get("action") == "paginate" and job.get("write_pdf") is True:
             prerender_started.set()
             try:
@@ -472,11 +447,14 @@ async def test_foreground_actions_immediately_preempt_and_cancel_background_next
             except asyncio.CancelledError:
                 prerender_cancelled.set()
                 raise
-        return await original_request(self, job)
 
-    monkeypatch.setattr(RenderWorkerProcess, "request", gated_request)
-
-    async with open_reading_session(tmp_path, monkeypatch, scenario, delay=0.05) as (app, pilot):
+    async with open_reading_session(
+        tmp_path,
+        monkeypatch,
+        scenario,
+        delay=0.05,
+        render_worker_factory=lambda: FakeRenderWorker(on_request=gated_request),
+    ) as (app, pilot):
         ch2 = await wait_for_settled_page(app, pilot, chapter_uid="2")
         assert ch2.session.page_count >= 3
 
@@ -534,24 +512,28 @@ async def test_background_prerender_failure_stays_silent_and_logs_sanitized_warn
 
     scenario = SessionCacheScenario(tmp_path)
     attempted = asyncio.Event()
+    allow_prerender = asyncio.Event()
 
-    async with open_reading_session(tmp_path, monkeypatch, scenario, delay=0.05) as (app, pilot):
+    async def fail_prerender(job: dict[str, Any]) -> None:
+        """在配置好诊断日志后让后台预渲染抛出携带敏感文本的 RenderError，验证静默与脱敏。"""
+        if job.get("action") == "paginate" and job.get("write_pdf") is True:
+            await allow_prerender.wait()
+            attempted.set()
+            raise RenderError("secret-prerender-payload")
+
+    async with open_reading_session(
+        tmp_path,
+        monkeypatch,
+        scenario,
+        delay=0.05,
+        render_worker_factory=lambda: FakeRenderWorker(on_request=fail_prerender),
+    ) as (app, pilot):
         assert diagnostics.configure()
         log = tmp_path / ".local/state/weread-cli/weread.log"
         ch2 = await wait_for_settled_page(app, pilot, chapter_uid="2")
-        reader = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
-        original_request = reader.render_workspace.worker.request
-
-        async def fail_prerender(job: dict[str, Any]) -> dict[str, Any]:
-            """仅让后台预渲染抛出携带敏感文本的 RenderError，验证静默与脱敏。"""
-            if job.get("action") == "paginate" and job.get("write_pdf") is True:
-                attempted.set()
-                raise RenderError("secret-prerender-payload")
-            return await original_request(job)
-
-        monkeypatch.setattr(reader.render_workspace.worker, "request", fail_prerender)
         before_entries = set(app.task_entries.keys())
         before_size = log.stat().st_size
+        allow_prerender.set()
 
         await asyncio.wait_for(attempted.wait(), 5)
         await asyncio.wait_for(app.workers.wait_for_complete(), 10)
@@ -575,7 +557,7 @@ async def test_chapter_switch_loads_target_without_settlement_and_reuses_session
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """切章不触发阻塞结算，直接加载目标章并落盘新章位置；切回已访章零网络且零重排命中会话缓存。"""
-    _, sent_jobs = _track_worker_jobs(monkeypatch)
+    _, sent_jobs = track_fake_workers(monkeypatch)
     scenario = SessionCacheScenario(tmp_path)
 
     async with open_reading_session(tmp_path, monkeypatch, scenario, delay=5.0) as (app, pilot):
@@ -611,7 +593,7 @@ async def test_chapter_switch_loads_target_without_settlement_and_reuses_session
         assert not settle_called
         assert ch2_again.document.chapter.uid == "2"
         assert scenario.requests == []
-        assert not any(job == "paginate" for job, _ in sent_jobs)
+        assert not any(job["action"] == "paginate" for job in sent_jobs)
 
 
 @pytest.mark.parametrize("interruption", ["reselect", "leave"])
@@ -673,7 +655,7 @@ async def test_custom_font_scale_persists_across_chapter_switch_and_hits_prerend
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """调整字号后后台预渲染按当前字号生成下一章缓存；切入下一章应保留字号并零 paginate 命中预渲染缓存。"""
-    _, sent_jobs = _track_worker_jobs(monkeypatch)
+    _, sent_jobs = track_fake_workers(monkeypatch)
     scenario = SessionCacheScenario(tmp_path)
     async with open_reading_session(tmp_path, monkeypatch, scenario, delay=0.05) as (app, pilot):
         ch2 = await wait_for_settled_page(app, pilot, chapter_uid="2")

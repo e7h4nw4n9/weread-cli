@@ -6,7 +6,9 @@ import pytest
 from PIL import Image
 
 from weread_cli.reading.source_positions import prepare_document
-from weread_cli.rendering.graphics_render import RenderSession
+from weread_cli.rendering.graphics_render import RenderSession, RenderWorkerProcess
+
+pytestmark = [pytest.mark.macos_native, pytest.mark.asyncio(loop_scope="module")]
 
 
 @pytest.mark.parametrize(
@@ -18,6 +20,7 @@ from weread_cli.rendering.graphics_render import RenderSession
 )
 async def test_page_uses_terminal_colors_and_keeps_images_unchanged(
     tmp_path: Path,
+    native_render_worker: RenderWorkerProcess,
     foreground: str,
     background: str,
     paper: tuple[int, int, int],
@@ -26,7 +29,7 @@ async def test_page_uses_terminal_colors_and_keeps_images_unchanged(
     """tmp_path 隔离原图；foreground/background 为终端颜色，paper/ink 是独立预期像素。"""
     picture = tmp_path / "red.png"
     Image.new("RGB", (32, 32), "red").save(picture)
-    session = RenderSession(tmp_path / "render")
+    session = RenderSession(tmp_path / "render", worker=native_render_worker)
     try:
         await session.paginate(
             prepare_document(
@@ -50,13 +53,14 @@ async def test_page_uses_terminal_colors_and_keeps_images_unchanged(
 
 async def test_visible_lines_match_final_layout_and_count_only_nonblank_characters(
     tmp_path: Path,
+    native_render_worker: RenderWorkerProcess,
 ) -> None:
     """合并同一行的不同源片段；可见行统计不能把空格当阅读字符。"""
     import pypdfium2 as pdfium  # type: ignore[import-untyped]
 
     source = "<p>甲 乙<span>丙</span></p><p>丁戊</p>"
     prepared = prepare_document(source)
-    session = RenderSession(tmp_path)
+    session = RenderSession(tmp_path, worker=native_render_worker)
     try:
         await session.paginate(prepared, stylesheet="", images={}, width=320, height=400)
         mapping = session.page_map
@@ -83,11 +87,12 @@ async def test_visible_lines_match_final_layout_and_count_only_nonblank_characte
 
 async def test_viewport_showing_only_inline_image_does_not_count_text_below_it(
     tmp_path: Path,
+    native_render_worker: RenderWorkerProcess,
 ) -> None:
     """同行高图上半部分可见时，不能把下方尚未露出的文字计为可见字符。"""
     picture = tmp_path / "tall.png"
     Image.new("RGB", (32, 160), "red").save(picture)
-    session = RenderSession(tmp_path / "render")
+    session = RenderSession(tmp_path / "render", worker=native_render_worker)
     try:
         await session.paginate(
             prepare_document('<p><img src="tall.png">甲乙</p>'),
@@ -107,9 +112,12 @@ async def test_viewport_showing_only_inline_image_does_not_count_text_below_it(
         await session.close()
 
 
-async def test_inline_svg_keeps_its_original_current_color(tmp_path: Path) -> None:
+async def test_inline_svg_keeps_its_original_current_color(
+    tmp_path: Path,
+    native_render_worker: RenderWorkerProcess,
+) -> None:
     """SVG 插图的 currentColor 属于原图，不应被书页文字配色重写。"""
-    session = RenderSession(tmp_path)
+    session = RenderSession(tmp_path, worker=native_render_worker)
     try:
         await session.paginate(
             '<svg width="32" height="32" style="color:red"><rect width="32" height="32" fill="currentColor"/></svg>',
@@ -125,10 +133,13 @@ async def test_inline_svg_keeps_its_original_current_color(tmp_path: Path) -> No
         await session.close()
 
 
-async def test_character_cells_follow_native_graphemes_and_original_source(tmp_path: Path) -> None:
+async def test_character_cells_follow_native_graphemes_and_original_source(
+    tmp_path: Path,
+    native_render_worker: RenderWorkerProcess,
+) -> None:
     """逐字光标使用原生字符矩形，组合字符不拆开，重复文字/实体仍有独立源身份。"""
     prepared = prepare_document("<p>甲乙 e\u0301 😀 &amp;甲</p>")
-    session = RenderSession(tmp_path)
+    session = RenderSession(tmp_path, worker=native_render_worker)
     try:
         await session.paginate(prepared, stylesheet="", images={}, width=320, height=400)
         mapping = session.page_map
@@ -149,11 +160,14 @@ async def test_character_cells_follow_native_graphemes_and_original_source(tmp_p
         await session.close()
 
 
-async def test_native_cursor_rectangles_contain_the_actual_pdf_characters(tmp_path: Path) -> None:
+async def test_native_cursor_rectangles_contain_the_actual_pdf_characters(
+    tmp_path: Path,
+    native_render_worker: RenderWorkerProcess,
+) -> None:
     """Pango 矩形必须包住 PDF 中实际绘制的字，不只验证元数据自洽。"""
     import pypdfium2 as pdfium
 
-    session = RenderSession(tmp_path)
+    session = RenderSession(tmp_path, worker=native_render_worker)
     try:
         await session.paginate(
             prepare_document("<p>甲乙</p>"), stylesheet="", images={}, width=320, height=400
@@ -177,10 +191,15 @@ async def test_native_cursor_rectangles_contain_the_actual_pdf_characters(tmp_pa
 
 @pytest.mark.parametrize("cell_width", [8, 12, 20])
 @pytest.mark.parametrize("zoom", [1.0, 1.1])
-async def test_cjk_size_matches_terminal_grid(tmp_path: Path, cell_width: int, zoom: float) -> None:
+async def test_cjk_size_matches_terminal_grid(
+    tmp_path: Path,
+    native_render_worker: RenderWorkerProcess,
+    cell_width: int,
+    zoom: float,
+) -> None:
     """cell_width/zoom 确定字号，零字间距下真实字素宽度与终端列数对应，默认倍率下包含中文字间距。"""
     font_size = 1.8 * cell_width * zoom
-    session = RenderSession(tmp_path)
+    session = RenderSession(tmp_path, worker=native_render_worker)
     try:
         await session.paginate(
             prepare_document("<p>甲乙丙丁</p>"),

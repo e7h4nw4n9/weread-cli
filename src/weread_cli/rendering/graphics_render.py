@@ -4,11 +4,11 @@ import asyncio
 import json
 import os
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from weread_cli.core.annotations import Annotation
 from weread_cli.core.diagnostics import LOG_LEVEL_ENV, current_level_name, failure, phase
@@ -95,9 +95,8 @@ async def _read_response_line(reader: asyncio.StreamReader) -> bytes:
             return b"".join(chunks)
 
 
-def _validate_result(action: str, output: bytes) -> dict[str, Any]:
-    """解析并校验原生子进程返回的 JSON 结果 output 是否符合 action 契约。"""
-    result = json.loads(output)
+def validate_render_result(action: str, result: object) -> dict[str, Any]:
+    """校验渲染执行器返回的 result 是否符合 action 契约，供生产与内存适配器共同遵守。"""
     if not isinstance(result, dict):
         raise ValueError("result")
     if action == "paginate":
@@ -116,6 +115,39 @@ def _validate_result(action: str, output: bytes) -> dict[str, Any]:
         if not isinstance(raw_cross, list) or not all(type(page) is int for page in raw_cross):
             raise ValueError("cross_chapter_pages")
     return result
+
+
+def _validate_result(action: str, output: bytes) -> dict[str, Any]:
+    """解析并校验原生子进程返回的 JSON 结果 output 是否符合 action 契约。"""
+    return validate_render_result(action, json.loads(output))
+
+
+class RenderWorker(Protocol):
+    """受控渲染执行器协议，作为原生子进程与内存分页适配器的单一渲染接缝。"""
+
+    @property
+    def pid(self) -> int | None:
+        """返回当前存活工作进程 PID；无外部进程或已退出时返回 None。"""
+        ...
+
+    async def warm_up(self) -> None:
+        """预热渲染执行器以隐藏首次初始化开销。"""
+        ...
+
+    async def request(self, job: dict[str, Any]) -> dict[str, Any]:
+        """串行执行单条渲染任务 job 并返回通过结果契约校验的字典。"""
+        ...
+
+    async def cancel_directory(self, directory: Path) -> None:
+        """取消针对 directory 的在途渲染写入，避免删除临时目录时发生竞态。"""
+        ...
+
+    async def close(self) -> None:
+        """幂等停止并回收渲染执行器。"""
+        ...
+
+
+RenderWorkerFactory = Callable[[], RenderWorker]
 
 
 class RenderWorkerProcess:
@@ -330,6 +362,11 @@ class RenderWorkerProcess:
         await self._discard_process(force=self._busy)
 
 
+def create_render_worker() -> RenderWorker:
+    """构造默认渲染执行器；生产路径始终返回长驻原生子进程 RenderWorkerProcess。"""
+    return RenderWorkerProcess()
+
+
 def build_paginate_job(
     source: str | PreparedDocument,
     *,
@@ -398,10 +435,11 @@ class RenderSession:
         self,
         cache_root: Path,
         *,
-        worker: RenderWorkerProcess | None = None,
+        worker: RenderWorker | None = None,
         workspace: "SessionRenderWorkspace | None" = None,
+        worker_factory: RenderWorkerFactory | None = None,
     ) -> None:
-        """cache_root 保存临时分页文件；worker/workspace 可传入共享长驻子进程与会话渲染工作区。"""
+        """cache_root 保存临时分页文件；worker/workspace/worker_factory 可注入共享或自定义渲染执行器与会话工作区。"""
         self._workspace = workspace
         temp_root = (
             workspace.directory
@@ -421,13 +459,15 @@ class RenderSession:
         self._cache_generation: int | None = None
         self._last_paginate_job: dict[str, Any] | None = None
         if worker is not None:
-            self._worker = worker
+            self._worker: RenderWorker = worker
             self._owns_worker = False
         elif workspace is not None:
             self._worker = workspace.worker
             self._owns_worker = False
         else:
-            self._worker = RenderWorkerProcess()
+            self._worker = (
+                worker_factory() if worker_factory is not None else create_render_worker()
+            )
             self._owns_worker = True
 
     @property

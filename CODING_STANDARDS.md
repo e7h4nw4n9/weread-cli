@@ -19,7 +19,7 @@
 
 ## 3. 项目硬性边界（审查必检）
 
-### 缓存与渲染生命周期（详见 `docs/adr/0013-session-render-cache-and-loading-pipeline.md`）
+### 缓存与渲染生命周期
 
 - **磁盘长期仅存原始缓存**：`~/.cache/weread-cli/` 长期只保存**原始阅读缓存**（`reading/`、`resources/`）；排版产物（PDF、书页 PNG、`PageMap`）仅存活于单次阅读的**会话渲染缓存**临时目录。
 - **离书彻底销毁**：返回书架、会话失效收口或退出应用时，必须关闭渲染子进程并彻底删除会话临时渲染目录，磁盘不得遗留渲染 PDF 或页面位图。
@@ -32,6 +32,9 @@
 
 ## 4. 测试规范
 
-- **行为接缝优先**：优先在最高层可观察行为接缝（受控 HTTP 传输桩、真实排版子进程、Textual Pilot）验证可观察行为、关键边界与错误处理。
+- **行为接缝优先**：优先在最高层可观察行为接缝（受控 HTTP 传输桩、`RenderWorker` 渲染接缝、Textual Pilot）验证可观察行为、关键边界与错误处理。
+- **原生渲染与内存适配分层（详见 `docs/adr/0019-render-worker-seam-and-native-test-boundary.md`）**：
+  - 真实 WeasyPrint/Pango/PDFium 排版子进程验证收口于标记 `macos_native` 的原生排版契约测试（通过模块级共享长驻进程复用子进程）、1 条**会话渲染缓存**真实子进程集成冒烟，以及 3 条界面端到端冒烟（图文混排真实红像素与顺序、真实窗口缩放 PNG 尺寸同步、真实排版**可交互注释**角标坐标与弹窗）；
+  - 其余界面状态、键位交互、同步与**会话渲染缓存**策略测试统一跨 `RenderWorker` 接缝使用确定性内存分页适配器（`FakeRenderWorker`），继续运行真实的缓存驱逐、指纹区分、锚点定位与离书销毁逻辑，不得绕过 `SessionRenderWorkspace` 或 `RenderSession`。
 - **生产级异步调度**：UI 测试依托 `tests/ui/conftest.py` 全局开启的 `asyncio.eager_task_factory`，确保覆盖与正式运行一致的同步协程执行路径。
 - **缺陷回归**：修复缺陷时先补充可稳定复现问题的回归测试；提交前按影响面运行相关检查，说明任何未执行的验证及原因。

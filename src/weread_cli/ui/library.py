@@ -15,6 +15,7 @@ from textual.widgets import Label, ListItem, ListView, Static
 from weread_cli.account.account import AccountService
 from weread_cli.core.diagnostics import failure, info, warning
 from weread_cli.reading.reading_resume import ResumePlan, select_resume
+from weread_cli.rendering.graphics_render import RenderWorkerFactory
 from weread_cli.storage.progress import ProgressStore
 from weread_cli.sync.exit_queue import BookExitSyncQueue
 from weread_cli.sync.position_sync import PositionSync
@@ -78,13 +79,15 @@ class LibraryScreen(Screen[None]):
         *,
         home: bool = False,
         debug_mode: bool = False,
+        render_worker_factory: RenderWorkerFactory | None = None,
     ) -> None:
-        """account 提供账号边界，progress 为隔离的位置存储，home 表示书架是首页，debug_mode 控制诊断信息。"""
+        """account 提供账号边界，progress 为隔离的位置存储，home 表示书架是首页，debug_mode 控制诊断信息，render_worker_factory 可选注入渲染执行器工厂。"""
         super().__init__()
         self.account = account
         self.home = home
         self.debug_mode = debug_mode
         self.progress = progress
+        self._render_worker_factory = render_worker_factory
         self.provider = WereadProvider(
             account.credentials, account.transport, cache_reads=progress is not None
         )
@@ -442,6 +445,7 @@ class LibraryScreen(Screen[None]):
                                 resume_plan=plan,
                                 load_notice=self.load_notice,
                                 recover_time=not still_exiting,
+                                render_worker_factory=self._render_worker_factory,
                             )
                         )
                         return
@@ -463,6 +467,7 @@ class LibraryScreen(Screen[None]):
                     progress=self.progress,
                     load_notice=self.load_notice,
                     recover_time=not still_exiting,
+                    render_worker_factory=self._render_worker_factory,
                 )
             )
         except sqlite3.Error as error:

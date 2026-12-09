@@ -7,13 +7,13 @@ from typing import Any
 
 import httpx
 import pytest
+from support.fake_render_worker import FakeRenderWorker, track_fake_workers
 from textual.app import App
 
 from weread_cli.account.credentials import Credentials
 from weread_cli.core.models import Book, Chapter, ChapterDocument
 from weread_cli.reading.reading_resume import ResumePoint
 from weread_cli.reading.source_positions import prepare_document
-from weread_cli.rendering.graphics_render import RenderWorkerProcess
 from weread_cli.terminal.terminal import TerminalCapabilities
 from weread_cli.ui.graphics_screen import GraphicsScreen
 from weread_cli.weread.chapter_protocol import ContentError
@@ -60,42 +60,12 @@ def _empty_stylesheet_provider(tmp_path: Path) -> WereadProvider:
     )
 
 
-def _track_worker_jobs(
-    monkeypatch: pytest.MonkeyPatch,
-) -> tuple[list[asyncio.subprocess.Process], list[dict[str, Any]]]:
-    """在真实子进程管道边界记录启动次数及逐行发送的渲染任务。"""
-    spawn = asyncio.create_subprocess_exec
-    spawned: list[asyncio.subprocess.Process] = []
-    sent_jobs: list[dict[str, Any]] = []
-
-    async def tracked_spawn(*command: str, **options: Any) -> asyncio.subprocess.Process:
-        """启动真实子进程并记录每行发往 stdin 的 JSON 任务。"""
-        process = await spawn(*command, **options)
-        spawned.append(process)
-        stdin = process.stdin
-        if stdin is not None:
-            original_write = stdin.write
-
-            def record_write(data: bytes) -> None:
-                """解析逐行 JSON 请求供测试观测行为边界。"""
-                for raw in data.splitlines():
-                    if raw.strip():
-                        sent_jobs.append(json.loads(raw))
-                original_write(data)
-
-            monkeypatch.setattr(stdin, "write", record_write)
-        return process
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", tracked_spawn)
-    return spawned, sent_jobs
-
-
 async def test_mid_chapter_anchor_renders_target_page_directly_without_wasting_first_page(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """中后段续读打开图形页时，首帧直出目标页不浪费首页出图，同进程完成归档与后续翻页。"""
-    spawned, sent_jobs = _track_worker_jobs(monkeypatch)
+    spawned, sent_jobs = track_fake_workers(monkeypatch)
     document = _multi_page_document()
     prepared = prepare_document(document.source, document.format)
     anchor = prepared.anchor_from_source(document.source.index("目标锚点"))
@@ -144,7 +114,8 @@ async def test_mid_chapter_anchor_renders_target_page_directly_without_wasting_f
         await pilot.press("escape")
         await pilot.pause()
     assert len(spawned) == 1
-    assert spawned[0].returncode == 0
+    assert spawned[0].pid is None
+    assert spawned[0].close_count >= 1
 
 
 async def test_landing_end_renders_last_page_directly_and_turns_back_with_same_worker(
@@ -152,7 +123,7 @@ async def test_landing_end_renders_last_page_directly_and_turns_back_with_same_w
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """以章末落点打开图形页时首帧直出末页不生成无关首页，向前回翻复用同一长驻进程。"""
-    spawned, sent_jobs = _track_worker_jobs(monkeypatch)
+    spawned, sent_jobs = track_fake_workers(monkeypatch)
     document = _multi_page_document()
     provider = _empty_stylesheet_provider(tmp_path)
 
@@ -194,18 +165,17 @@ async def test_landing_end_renders_last_page_directly_and_turns_back_with_same_w
 
         await pilot.press("escape")
         await pilot.pause()
-    assert spawned[0].returncode == 0
+    assert spawned[0].pid is None
+    assert spawned[0].close_count >= 1
 
 
 async def test_shared_worker_passed_to_graphics_screen_survives_unmount(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """外部传入共享长驻子进程句柄时，关闭单章图形页不得销毁该共享进程，供跨章复用。"""
-    spawned, _ = _track_worker_jobs(monkeypatch)
+    """外部传入共享渲染执行器时，关闭单章图形页不得销毁该共享执行器，供跨章复用。"""
     document = _multi_page_document()
     provider = _empty_stylesheet_provider(tmp_path)
-    shared_worker = RenderWorkerProcess()
+    shared_worker = FakeRenderWorker()
 
     app = App[None]()
     try:
@@ -219,17 +189,18 @@ async def test_shared_worker_passed_to_graphics_screen_survives_unmount(
             await app.push_screen(screen)
             await pilot.pause()
             await asyncio.wait_for(app.workers.wait_for_complete(), timeout=15)
-            assert len(spawned) == 1
-            assert shared_worker.pid == spawned[0].pid
+            active_pid = shared_worker.pid
+            assert active_pid is not None
 
             await pilot.press("escape")
             await pilot.pause()
-            # 共享进程归外部管理，离页后保持存活。
-            assert shared_worker.pid == spawned[0].pid
-            assert spawned[0].returncode is None
+            # 共享执行器归外部管理，离页后保持存活且未被关闭。
+            assert shared_worker.pid == active_pid
+            assert shared_worker.close_count == 0
     finally:
         await shared_worker.close()
-    assert spawned[0].returncode == 0
+    assert shared_worker.pid is None
+    assert shared_worker.close_count == 1
 
 
 async def test_first_render_skips_debounce_while_reflow_preserves_debounce(
@@ -237,7 +208,7 @@ async def test_first_render_skips_debounce_while_reflow_preserves_debounce(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """首次进入章节零防抖立即启动排版；已有显示内容后的连续重排保留 120ms 防抖合并输入。"""
-    spawned, sent_jobs = _track_worker_jobs(monkeypatch)
+    spawned, sent_jobs = track_fake_workers(monkeypatch)
     real_sleep = asyncio.sleep
     debounce_sleeps: list[float] = []
 
@@ -277,7 +248,8 @@ async def test_first_render_skips_debounce_while_reflow_preserves_debounce(
 
         await pilot.press("escape")
         await pilot.pause()
-    assert spawned[0].returncode == 0
+    assert spawned[0].pid is None
+    assert spawned[0].close_count >= 1
 
 
 async def test_images_and_stylesheet_are_fetched_concurrently(
