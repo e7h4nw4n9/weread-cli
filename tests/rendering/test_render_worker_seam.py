@@ -20,7 +20,7 @@ from weread_cli.rendering.graphics_render import (
 from weread_cli.rendering.session_render_cache import SessionRenderWorkspace
 from weread_cli.terminal.terminal import TerminalCapabilities
 from weread_cli.ui.app import WereadApp
-from weread_cli.ui.graphics_screen import GraphicsScreen
+from weread_cli.ui.graphics_screen import GraphicsRenderOptions, GraphicsScreen
 from weread_cli.ui.library import LibraryScreen
 from weread_cli.ui.reader import ReaderScreen
 from weread_cli.weread.provider import WereadProvider
@@ -185,13 +185,19 @@ async def test_ui_hosts_wire_optional_render_worker_factory(tmp_path: Path) -> N
 
     direct = _StubWorker()
     graphic_direct = GraphicsScreen(
-        provider, document, TerminalCapabilities(8, 16, True), worker=direct
+        provider,
+        document,
+        TerminalCapabilities(8, 16, True),
+        render=GraphicsRenderOptions(worker=direct),
     )
     assert graphic_direct.render_worker is direct
     await graphic_direct.session.close()
 
     graphic_factory = GraphicsScreen(
-        provider, document, TerminalCapabilities(8, 16, True), worker_factory=factory
+        provider,
+        document,
+        TerminalCapabilities(8, 16, True),
+        render=GraphicsRenderOptions(worker_factory=factory),
     )
     assert graphic_factory.render_worker is created[-1]
     await graphic_factory.session.close()

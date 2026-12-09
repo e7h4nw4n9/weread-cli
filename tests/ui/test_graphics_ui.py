@@ -15,7 +15,7 @@ from weread_cli.account.account import AccountService
 from weread_cli.account.credentials import Credentials, CredentialStore
 from weread_cli.core.models import Book, Chapter, ChapterDocument
 from weread_cli.terminal.terminal import TerminalCapabilities
-from weread_cli.ui.graphics_screen import GraphicsScreen
+from weread_cli.ui.graphics_screen import GraphicsRenderOptions, GraphicsScreen
 from weread_cli.weread.provider import WereadProvider
 
 
@@ -107,7 +107,10 @@ async def test_graphics_view_closes_during_in_flight_render(
     app = App[None]()
     async with app.run_test(size=(100, 40)) as pilot:
         screen = GraphicsScreen(
-            provider, document, TerminalCapabilities(8, 16, True), worker_factory=lambda: worker
+            provider,
+            document,
+            TerminalCapabilities(8, 16, True),
+            render=GraphicsRenderOptions(worker_factory=lambda: worker),
         )
         await app.push_screen(screen)
         await asyncio.wait_for(started.wait(), timeout=5)

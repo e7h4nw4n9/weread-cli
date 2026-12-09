@@ -139,7 +139,7 @@ def test_resume_graphics_and_position_sync_reuse_prepared_mapping(
     from weread_cli.storage.progress import ProgressStore
     from weread_cli.sync.position_sync import PositionSync
     from weread_cli.terminal.terminal import TerminalCapabilities
-    from weread_cli.ui.graphics_screen import GraphicsScreen
+    from weread_cli.ui.graphics_screen import GraphicsScreen, GraphicsSessionOptions
     from weread_cli.weread.provider import WereadProvider
     from weread_cli.weread.write_protocol import utf16_length
 
@@ -181,7 +181,10 @@ def test_resume_graphics_and_position_sync_reuse_prepared_mapping(
     )
     sync = PositionSync(provider, store, book)
     screen = GraphicsScreen(
-        provider, document, TerminalCapabilities(8, 16, True), progress=store, sync=sync
+        provider,
+        document,
+        TerminalCapabilities(8, 16, True),
+        session=GraphicsSessionOptions(progress=store, sync=sync),
     )
     assert screen.prepared is prepared
 

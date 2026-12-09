@@ -2,9 +2,9 @@
 
 import asyncio
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import suppress
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
 from time import monotonic
 from typing import ClassVar, Literal
@@ -20,10 +20,11 @@ from textual.widgets import Static
 from textual.worker import WorkType
 from textual_image.widget import AutoImage, Image, SixelImage
 
-from weread_cli.core.annotations import Annotation, assign_hint_labels
+from weread_cli.core.annotations import Annotation
 from weread_cli.core.diagnostics import debug, failure, info, warning
 from weread_cli.core.models import Chapter, ChapterDocument
 from weread_cli.core.positions import ContentAnchor, PositionError, VisibleLine
+from weread_cli.reading.annotation_navigator import AnnotationNavigator
 from weread_cli.reading.navigation import ChapterTarget, JumpOrigin
 from weread_cli.reading.reading_clock import ReadingClock
 from weread_cli.reading.reading_resume import ResumePoint
@@ -53,6 +54,48 @@ from weread_cli.weread.provider import ProviderError, WereadProvider
 from weread_cli.weread.resources import ImageResources
 from weread_cli.weread.web_reader import WebSessionExpired
 
+REFLOW_DEBOUNCE_SECONDS = 0.12
+SIZE_POLL_INTERVAL_SECONDS = 0.5
+
+
+@dataclass(frozen=True)
+class GraphicsSessionOptions:
+    """图形书页的进度保存、续读落点、目录导航、同步与阅读计时配置。"""
+
+    progress: ProgressStore | None = None
+    resume: ResumePoint | None = None
+    from_start: bool = False
+    landing: Literal["start", "end"] = "start"
+    chapters: Sequence[Chapter] | None = None
+    sync: PositionSync | None = None
+    record_start: bool = False
+    reading_clock: ReadingClock | None = None
+    load_notice: tuple[str, int] | None = None
+    prefer_cache: bool = True
+
+
+@dataclass(frozen=True)
+class GraphicsCallbacks:
+    """图形书页向阅读控制器回传事件与状态的只读回调集合。"""
+
+    reading_changed: Callable[[], None] | None = None
+    reading_time_status: Callable[[], str] | None = None
+    retry_sync: Callable[[], None] | None = None
+    session_expired: Callable[[], None] | None = None
+    catalogue_closed: Callable[[], None] | None = None
+    reading_ready: Callable[[], None] | None = None
+
+
+@dataclass(frozen=True)
+class GraphicsRenderOptions:
+    """图形书页的渲染执行器、会话工作区与重排/轮询时序配置。"""
+
+    worker: RenderWorker | None = None
+    workspace: SessionRenderWorkspace | None = None
+    worker_factory: RenderWorkerFactory | None = None
+    reflow_debounce: float = REFLOW_DEBOUNCE_SECONDS
+    size_poll_interval: float = SIZE_POLL_INTERVAL_SECONDS
+
 
 class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
     """分页与栅格化在子进程执行，界面只读取已完成的页面图片。"""
@@ -79,67 +122,54 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
     }
     """
 
-    REFLOW_DEBOUNCE_SECONDS = 0.12
-    SIZE_POLL_INTERVAL_SECONDS = 0.5
+    REFLOW_DEBOUNCE_SECONDS = REFLOW_DEBOUNCE_SECONDS
+    SIZE_POLL_INTERVAL_SECONDS = SIZE_POLL_INTERVAL_SECONDS
 
     def __init__(
         self,
         provider: WereadProvider,
         document: ChapterDocument,
         capabilities: TerminalCapabilities,
-        progress: ProgressStore | None = None,
-        resume: ResumePoint | None = None,
         *,
-        from_start: bool = False,
-        chapters: list[Chapter] | None = None,
-        sync: PositionSync | None = None,
-        record_start: bool = False,
-        reading_changed: Callable[[], None] | None = None,
-        reading_clock: ReadingClock | None = None,
-        reading_time_status: Callable[[], str] | None = None,
-        retry_sync: Callable[[], None] | None = None,
-        landing: Literal["start", "end"] = "start",
-        session_expired: Callable[[], None] | None = None,
-        catalogue_closed: Callable[[], None] | None = None,
-        load_notice: tuple[str, int] | None = None,
-        prefer_cache: bool = True,
-        reading_ready: Callable[[], None] | None = None,
-        worker: RenderWorker | None = None,
-        workspace: SessionRenderWorkspace | None = None,
-        worker_factory: RenderWorkerFactory | None = None,
-        reflow_debounce: float = REFLOW_DEBOUNCE_SECONDS,
-        size_poll_interval: float = SIZE_POLL_INTERVAL_SECONDS,
+        session: GraphicsSessionOptions | None = None,
+        callbacks: GraphicsCallbacks | None = None,
+        render: GraphicsRenderOptions | None = None,
     ) -> None:
-        """provider/document 提供正文，capabilities 描述终端，progress/resume 控制保存及续读，from_start 忽略旧进度，landing 指定无锚点时的首尾落点，chapters 提供目录导航；sync/record_start 控制实际阅读入队，reading_clock/reading_time_status 提供本地计时及状态，prefer_cache 控制原书样式是否优先读取本地缓存，reading_ready 在首帧安装完成后触发一次回调，worker/workspace/worker_factory 可注入跨章复用或自定义渲染执行器与会话渲染工作区，reflow_debounce/size_poll_interval 控制重排防抖与终端尺寸轮询间隔，阅读及会话回调交由阅读控制器处理，catalogue_closed 通知目录取消。"""
+        """provider/document 提供正文，capabilities 描述终端，session/callbacks/render 分别收口会话选项、控制器回调与渲染配置。"""
         super().__init__()
-        self._reflow_debounce = reflow_debounce
-        self._size_poll_interval = size_poll_interval
-        self.landing = landing
-        self.prefer_cache = prefer_cache
-        self.reading_ready = reading_ready
+        session_opts = session or GraphicsSessionOptions()
+        callback_opts = callbacks or GraphicsCallbacks()
+        render_opts = render or GraphicsRenderOptions()
+        self._reflow_debounce = render_opts.reflow_debounce
+        self._size_poll_interval = render_opts.size_poll_interval
+        self.landing = session_opts.landing
+        self.prefer_cache = session_opts.prefer_cache
+        self.reading_ready = callback_opts.reading_ready
         self._reading_ready_notified = False
         self._last_ready_viewport: tuple[int, int, float, float, float, str] | None = None
         self.chapter_requested = False
         self.displayed_frame: tuple[int, int, int] | None = None
-        self.session_expired = session_expired
-        self.catalogue_closed = catalogue_closed
-        self.load_notice = load_notice
+        self.session_expired = callback_opts.session_expired
+        self.catalogue_closed = callback_opts.catalogue_closed
+        self.load_notice = session_opts.load_notice
         self.render_notice_scope: tuple[str, int] | None = None
         self.provider = provider
         self.document = document
-        self.chapters = chapters if chapters is not None else [document.chapter]
+        self.chapters = (
+            list(session_opts.chapters) if session_opts.chapters is not None else [document.chapter]
+        )
         self.capabilities = capabilities
-        self.render_workspace = workspace
-        if worker is not None:
-            self.render_worker: RenderWorker = worker
+        self.render_workspace = render_opts.workspace
+        if render_opts.worker is not None:
+            self.render_worker: RenderWorker = render_opts.worker
             self._owns_render_worker = False
-        elif workspace is not None:
-            self.render_worker = workspace.worker
+        elif render_opts.workspace is not None:
+            self.render_worker = render_opts.workspace.worker
             self._owns_render_worker = False
         else:
             self.render_worker = (
-                worker_factory()
-                if worker_factory is not None
+                render_opts.worker_factory()
+                if render_opts.worker_factory is not None
                 else graphics_render.create_render_worker()
             )
             self._owns_render_worker = True
@@ -170,18 +200,24 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         self.target_page = 0
         self.current_page = 0
         self.reading_anchor: ContentAnchor | None = None
-        self.progress = progress
-        self.sync = sync
-        self.reading_changed, self.retry_sync = reading_changed, retry_sync
-        self.reading_clock = reading_clock
-        self.reading_time_status = reading_time_status
-        self.record_start = record_start
-        if sync is not None:
-            sync.attach(document)
+        self.progress = session_opts.progress
+        self.sync = session_opts.sync
+        self.reading_changed, self.retry_sync = (
+            callback_opts.reading_changed,
+            callback_opts.retry_sync,
+        )
+        self.reading_clock = session_opts.reading_clock
+        self.reading_time_status = callback_opts.reading_time_status
+        self.record_start = session_opts.record_start
+        if session_opts.sync is not None:
+            session_opts.sync.attach(document)
+        resume = session_opts.resume
         self.resume_position = resume
         self.saved_progress = (
-            progress.load(document.book.account_id, document.book.book_id, document.chapter.uid)
-            if progress and not from_start
+            session_opts.progress.load(
+                document.book.account_id, document.book.book_id, document.chapter.uid
+            )
+            if session_opts.progress and not session_opts.from_start
             else None
         )
         # 仅在内存中规范化已匹配的旧版原始字节哈希记录，避免 rolled_back 回退或保存去重误用旧版本，不改写 SQLite。
@@ -218,12 +254,29 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         self.closing = False
         self.ready = False
         self._rendered_viewport: tuple[Size, int, int] | None = None
-        self.hint_active = False
-        self.hint_targets: dict[str, Annotation] = {}
-        self.hint_buffer = ""
-        self.jump_stack: list[JumpOrigin] = []
+        self.annotations = AnnotationNavigator()
         self._pending_jump_display = False
         self._pending_return_anchor: ContentAnchor | None = None
+
+    @property
+    def hint_active(self) -> bool:
+        """当前是否处于注释选取模式。"""
+        return self.annotations.hint_active
+
+    @property
+    def hint_targets(self) -> dict[str, Annotation]:
+        """当前视口注释角标映射。"""
+        return self.annotations.hint_targets
+
+    @property
+    def hint_buffer(self) -> str:
+        """当前双字符注释角标输入前缀。"""
+        return self.annotations.hint_buffer
+
+    @property
+    def jump_stack(self) -> tuple[JumpOrigin, ...]:
+        """当前章内注释跳转栈快照。"""
+        return self.annotations.jump_stack
 
     def compose(self) -> ComposeResult:
         """生成顶部章节页码、书页/居中加载叠层及底部调试状态栏。"""
@@ -657,14 +710,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             if count
             else self.document.chapter.title
         )
-        if self.hint_active:
-            if self.hint_buffer:
-                text += f" · 选取注释 [{self.hint_buffer}]（Esc 取消）"
-            else:
-                text += " · 选取注释（输入角标选中，Esc 取消）"
-        elif self.jump_stack:
-            depth = f"({len(self.jump_stack)})" if len(self.jump_stack) > 1 else ""
-            text += f" · 可按 Ctrl+o 返回{depth}"
+        text += self.annotations.status_suffix()
         status.update(text)
         show_debug = (
             bool(getattr(self.app, "debug_mode", False)) and self.reading_time_status is not None
@@ -1051,20 +1097,17 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             return ContentAnchor(images[0].run_id, images[0].start, self.session.page_map.revision)
         return self.reading_anchor
 
-    def _paint_active_hints(self) -> None:
+    def _paint_active_hints(self, targets: Sequence[tuple[str, Annotation]]) -> None:
         """进入选取模式时一次性在当前可见页绘制全部注释角标。"""
         self.pages.show_hints(
-            list(self.hint_targets.items()),
+            list(targets),
             foreground=self.capabilities.foreground,
             background=self.capabilities.background,
         )
 
     def exit_hint_mode(self, *, refresh_status: bool = True) -> None:
         """退出注释选取模式并释放角标覆盖层，refresh_status 控制是否立即更新顶部状态行。"""
-        was_active = self.hint_active
-        self.hint_active = False
-        self.hint_targets = {}
-        self.hint_buffer = ""
+        was_active = self.annotations.exit_hint_mode()
         self.pages.hint_overlay.clear()
         if was_active and refresh_status:
             self.update_status()
@@ -1101,17 +1144,12 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             jump_count=sum(1 for item in visible if item.kind == "jump"),
             has_cross_chapter=has_cross_chapter,
         )
-        if not visible:
-            if has_cross_chapter:
-                self.notify("当前页注释为跨章链接，暂不支持跨章跳转。")
-            else:
-                self.notify("当前页没有可查看或跳转的注释。")
+        result = self.annotations.enter_hint_mode(visible, has_cross_chapter=has_cross_chapter)
+        if not result.entered:
+            if result.notice:
+                self.notify(result.notice)
             return
-        labels = assign_hint_labels(len(visible))
-        self.hint_targets = dict(zip(labels, visible, strict=True))
-        self.hint_buffer = ""
-        self.hint_active = True
-        self._paint_active_hints()
+        self._paint_active_hints(result.targets)
         if self.reading_clock is not None:
             self.reading_clock.activity()
         self.update_status()
@@ -1140,80 +1178,64 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 self._modal_closed,
             )
             return
-        if (
-            annotation.target_page is None
-            or annotation.target_top is None
-            or not self.pages.page_rows
-        ):
-            self.notify("该注释目标位置不可用。")
+        result = self.annotations.activate_jump(
+            annotation,
+            origin_anchor=self._current_visible_anchor(),
+            displayed_row=self.pages.displayed_row,
+            generation=self.pages.generation,
+            page_rows=self.pages.page_rows,
+            cell_height=self.capabilities.cell_height,
+        )
+        if result.target_row is None:
+            if result.notice:
+                self.notify(result.notice)
             return
-        origin = JumpOrigin(
-            self._current_visible_anchor(), self.pages.displayed_row, self.pages.generation
-        )
-        self.jump_stack.append(origin)
-        target_row = annotation.target_page * self.pages.page_rows + int(
-            annotation.target_top // self.capabilities.cell_height
-        )
-        self._dispatch_jump(target_row)
+        self._dispatch_jump(result.target_row)
 
     def action_jump_back(self) -> None:
         """从章内注释跳转栈逐级返回原位置，支持重排后按精确锚点恢复且不覆写阅读进度。"""
         if self.rendering or self.session.page_map is None or not self.pages.page_rows:
             self.notify("正在排版，请稍候。")
             return
-        if not self.jump_stack:
-            self.notify("当前没有可返回的跳转位置。")
-            return
-        origin = self.jump_stack.pop()
-        if self.reading_clock is not None:
+        had_stack = bool(self.annotations.jump_stack)
+        result = self.annotations.jump_back(
+            current_generation=self.pages.generation,
+            page_map=self.session.page_map,
+            page_rows=self.pages.page_rows,
+            cell_height=self.capabilities.cell_height,
+        )
+        if had_stack and self.reading_clock is not None:
             self.reading_clock.activity()
-        if origin.generation == self.pages.generation:
-            target_row = origin.row
-        elif origin.anchor is not None:
-            try:
-                page = self.session.page_map.locate(origin.anchor)
-                line = self.session.page_map.line_for(origin.anchor)
-            except PositionError as error:
-                failure(
-                    "annotation.jump_back",
-                    error,
-                    book_id=self.document.book.book_id,
-                    chapter_uid=self.document.chapter.uid,
-                )
-                self.notify(f"重排后无法精确定位原阅读位置：{error}")
-                self.update_status()
-                return
-            target_row = page * self.pages.page_rows + int(
-                line.top // self.capabilities.cell_height
+        if result.error is not None:
+            failure(
+                "annotation.jump_back",
+                result.error,
+                book_id=self.document.book.book_id,
+                chapter_uid=self.document.chapter.uid,
             )
-        else:
-            target_row = origin.row
-        self._dispatch_jump(target_row, return_anchor=origin.anchor)
+        if result.target_row is None:
+            if result.notice:
+                self.notify(result.notice)
+            if had_stack:
+                self.update_status()
+            return
+        self._dispatch_jump(result.target_row, return_anchor=result.return_anchor)
 
     def on_key(self, event: events.Key) -> None:
         """注释选取模式激活时拦截全部按键，避免字母输入误触发翻页、切章或退出。"""
-        if not self.hint_active:
+        result = self.annotations.handle_key(event.key, event.character)
+        if not result.handled:
             return
         event.stop()
         event.prevent_default()
-        if event.key == "escape":
-            self.exit_hint_mode()
-            return
-        if event.key == "backspace":
-            if self.hint_buffer:
-                self.hint_buffer = self.hint_buffer[:-1]
-                self.update_status()
-            return
-        if event.character and event.character.isprintable() and not event.character.isspace():
-            candidate = self.hint_buffer + event.character.lower()
-            chosen = self.hint_targets.get(candidate)
-            if chosen is not None:
-                self.exit_hint_mode()
-                self._activate_annotation(chosen)
-            elif any(label.startswith(candidate) for label in self.hint_targets):
-                # 双字母模式首按仅更新顶部状态行前缀回显，避免删图重传造成整页闪烁。
-                self.hint_buffer = candidate
-                self.update_status()
+        if result.exited:
+            self.pages.hint_overlay.clear()
+            self.update_status()
+            if result.selected is not None:
+                self._activate_annotation(result.selected)
+        elif result.buffer_changed:
+            # 双字母模式首按仅更新顶部状态行前缀回显，避免删图重传造成整页闪烁。
+            self.update_status()
 
     def action_back(self) -> None:
         """关闭书页，由调用者返回书架。"""
@@ -1222,8 +1244,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
     async def on_unmount(self) -> None:
         """清理终端图像、原生子进程及当前会话的临时文件。"""
         self._cancel_background_prerender()
-        self.exit_hint_mode(refresh_status=False)
-        self.jump_stack.clear()
+        self.pages.hint_overlay.clear()
+        self.annotations.reset()
         if self.reading_clock is not None:
             self.reading_clock.pause("加载")
         self.closing = True

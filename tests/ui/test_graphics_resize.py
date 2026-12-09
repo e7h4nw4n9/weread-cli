@@ -17,7 +17,11 @@ from weread_cli.account.credentials import Credentials
 from weread_cli.core.models import Book, Chapter, ChapterDocument
 from weread_cli.terminal import terminal
 from weread_cli.terminal.terminal import TerminalCapabilities
-from weread_cli.ui.graphics_screen import GraphicsScreen
+from weread_cli.ui.graphics_screen import (
+    GraphicsRenderOptions,
+    GraphicsScreen,
+    GraphicsSessionOptions,
+)
 from weread_cli.weread.provider import WereadProvider
 
 
@@ -39,8 +43,7 @@ async def reading_view(
             provider,
             document,
             TerminalCapabilities(8, 16, True),
-            reflow_debounce=0.01,
-            size_poll_interval=0.03,
+            render=GraphicsRenderOptions(reflow_debounce=0.01, size_poll_interval=0.03),
         )
         await app.push_screen(screen)
         await pilot.pause()
@@ -330,7 +333,7 @@ async def test_resize_and_pixel_poll_during_dismiss_unmount_window_do_not_rerend
             provider,
             document,
             TerminalCapabilities(8, 16, True),
-            chapters=[first_chapter, second_chapter],
+            session=GraphicsSessionOptions(chapters=[first_chapter, second_chapter]),
         )
         await app.push_screen(screen, dismissed.append)
         await pilot.pause()

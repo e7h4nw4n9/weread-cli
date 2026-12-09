@@ -15,7 +15,12 @@ from weread_cli.core.models import Book, Chapter, ChapterDocument
 from weread_cli.reading.reading_resume import ResumePoint
 from weread_cli.reading.source_positions import prepare_document
 from weread_cli.terminal.terminal import TerminalCapabilities
-from weread_cli.ui.graphics_screen import GraphicsScreen
+from weread_cli.ui.graphics_screen import (
+    GraphicsCallbacks,
+    GraphicsRenderOptions,
+    GraphicsScreen,
+    GraphicsSessionOptions,
+)
 from weread_cli.weread.chapter_protocol import ContentError
 from weread_cli.weread.provider import WereadProvider
 from weread_cli.weread.resources import ImageResources
@@ -89,8 +94,8 @@ async def test_mid_chapter_anchor_renders_target_page_directly_without_wasting_f
             provider,
             document,
             TerminalCapabilities(8, 16, True),
-            resume=resume,
-            reading_ready=on_ready,
+            session=GraphicsSessionOptions(resume=resume),
+            callbacks=GraphicsCallbacks(reading_ready=on_ready),
         )
         await app.push_screen(screen)
         await pilot.pause()
@@ -144,9 +149,8 @@ async def test_landing_end_renders_last_page_directly_and_turns_back_with_same_w
             provider,
             document,
             TerminalCapabilities(8, 16, True),
-            from_start=True,
-            landing="end",
-            reading_ready=on_ready,
+            session=GraphicsSessionOptions(from_start=True, landing="end"),
+            callbacks=GraphicsCallbacks(reading_ready=on_ready),
         )
         await app.push_screen(screen)
         await pilot.pause()
@@ -184,7 +188,7 @@ async def test_shared_worker_passed_to_graphics_screen_survives_unmount(
                 provider,
                 document,
                 TerminalCapabilities(8, 16, True),
-                worker=shared_worker,
+                render=GraphicsRenderOptions(worker=shared_worker),
             )
             await app.push_screen(screen)
             await pilot.pause()
@@ -219,7 +223,7 @@ async def test_first_render_skips_debounce_while_reflow_preserves_debounce(
             provider,
             document,
             TerminalCapabilities(8, 16, True),
-            reflow_debounce=0.02,
+            render=GraphicsRenderOptions(reflow_debounce=0.02),
         )
         await app.push_screen(screen)
         await pilot.pause()
@@ -327,7 +331,7 @@ async def test_concurrent_asset_fetch_preserves_single_side_degradation_semantic
             provider,
             document,
             TerminalCapabilities(8, 16, True),
-            session_expired=lambda: expired.append(True),
+            callbacks=GraphicsCallbacks(session_expired=lambda: expired.append(True)),
         )
         await app.push_screen(screen)
         await pilot.pause()

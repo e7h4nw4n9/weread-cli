@@ -13,7 +13,7 @@ from weread_cli.account.credentials import Credentials
 from weread_cli.core.models import Book, Chapter, ChapterDocument
 from weread_cli.storage.progress import ProgressStore
 from weread_cli.terminal.terminal import TerminalCapabilities
-from weread_cli.ui.graphics_screen import GraphicsScreen
+from weread_cli.ui.graphics_screen import GraphicsScreen, GraphicsSessionOptions
 from weread_cli.weread.provider import WereadProvider
 
 
@@ -34,7 +34,10 @@ async def continuous_view(
     app = App[None]()
     async with app.run_test(size=(80, 30)) as pilot:
         screen = GraphicsScreen(
-            provider, document, TerminalCapabilities(8, 16, True), progress=store
+            provider,
+            document,
+            TerminalCapabilities(8, 16, True),
+            session=GraphicsSessionOptions(progress=store),
         )
         await app.push_screen(screen)
         await pilot.pause()

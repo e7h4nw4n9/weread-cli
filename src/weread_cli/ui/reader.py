@@ -34,7 +34,12 @@ from weread_cli.sync.models import PendingPosition, SyncOutcome
 from weread_cli.sync.position_sync import PositionSync
 from weread_cli.terminal.terminal import terminal_capabilities
 from weread_cli.ui.catalogue import CatalogueScreen
-from weread_cli.ui.graphics_screen import GraphicsScreen
+from weread_cli.ui.graphics_screen import (
+    GraphicsCallbacks,
+    GraphicsRenderOptions,
+    GraphicsScreen,
+    GraphicsSessionOptions,
+)
 from weread_cli.ui.help_screen import HelpScreen
 from weread_cli.ui.loading import LoadingState
 from weread_cli.ui.navigation import LOADING_BINDINGS
@@ -395,23 +400,27 @@ class ReaderScreen(Screen[None]):
                 self.provider,
                 document,
                 capabilities,
-                progress=self.progress,
-                resume=point,
-                from_start=point is None,
-                landing=self.chapter_target.landing,
-                chapters=self.chapters,
-                sync=self.sync,
-                record_start=self.record_start,
-                load_notice=self.load_notice,
-                reading_changed=self.reading_changed,
-                reading_clock=self.reading_clock,
-                reading_time_status=self.reading_time_status,
-                retry_sync=self.retry_sync,
-                session_expired=self.session_expired,
-                catalogue_closed=self.apply_cloud_resume,
-                prefer_cache=prefer_cache,
-                reading_ready=partial(self.schedule_next_prefetch, version=version),
-                workspace=self.render_workspace,
+                session=GraphicsSessionOptions(
+                    progress=self.progress,
+                    resume=point,
+                    from_start=point is None,
+                    landing=self.chapter_target.landing,
+                    chapters=self.chapters,
+                    sync=self.sync,
+                    record_start=self.record_start,
+                    reading_clock=self.reading_clock,
+                    load_notice=self.load_notice,
+                    prefer_cache=prefer_cache,
+                ),
+                callbacks=GraphicsCallbacks(
+                    reading_changed=self.reading_changed,
+                    reading_time_status=self.reading_time_status,
+                    retry_sync=self.retry_sync,
+                    session_expired=self.session_expired,
+                    catalogue_closed=self.apply_cloud_resume,
+                    reading_ready=partial(self.schedule_next_prefetch, version=version),
+                ),
+                render=GraphicsRenderOptions(workspace=self.render_workspace),
             )
             (
                 self.graphic_screen.font_scale,

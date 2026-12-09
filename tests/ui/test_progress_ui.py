@@ -21,7 +21,7 @@ from weread_cli.storage.progress import ProgressStore
 from weread_cli.terminal import terminal
 from weread_cli.terminal.terminal import TerminalCapabilities
 from weread_cli.ui.app import WereadApp
-from weread_cli.ui.graphics_screen import GraphicsScreen
+from weread_cli.ui.graphics_screen import GraphicsScreen, GraphicsSessionOptions
 from weread_cli.weread.chapter_protocol import encode_id
 from weread_cli.weread.provider import WereadProvider
 
@@ -48,7 +48,10 @@ async def graphic_view(
     app = App[None]()
     async with app.run_test(size=size) as pilot:
         screen = GraphicsScreen(
-            provider, document, TerminalCapabilities(8, 16, True), progress=store
+            provider,
+            document,
+            TerminalCapabilities(8, 16, True),
+            session=GraphicsSessionOptions(progress=store),
         )
         await app.push_screen(screen)
         await pilot.pause()
