@@ -47,6 +47,7 @@ async def reading_app(
     *,
     cloud: dict[str, int],
     gate: tuple[asyncio.Event, asyncio.Event] | None = None,
+    quit_sync_timeout: float = WereadApp.QUIT_SYNC_TIMEOUT_SECONDS,
 ) -> AsyncIterator[tuple[WereadApp, Pilot[None], ProgressStore]]:
     """tmp_path 隔离数据库；cloud/gate 控制云端响应和迟到返回时序。"""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -107,7 +108,11 @@ async def reading_app(
     credentials = CredentialStore()
     credentials.save(Credentials(vid="reader", skey="session", api_key="wrk-test"))
     store = ProgressStore(tmp_path / "progress.sqlite3")
-    app = WereadApp(AccountService(credentials, httpx.MockTransport(respond)), store)
+    app = WereadApp(
+        AccountService(credentials, httpx.MockTransport(respond)),
+        store,
+        quit_sync_timeout=quit_sync_timeout,
+    )
     async with app.run_test(size=(100, 40)) as pilot:
         await pilot.pause()
         await pilot.press("enter")

@@ -122,13 +122,17 @@ async def test_bookshelf_shows_loading_then_displays_list_at_top_without_shift()
 
 async def test_sync_notifications_deduplicate_only_background_failures() -> None:
     """通过应用公开消息入口验证结果通知，后台成功静默，手动请求不去重。"""
+    import asyncio
+
     credentials = CredentialStore()
     credentials.warning = ""
     credentials.save(Credentials(vid="reader", skey="session", api_key="key"))
     transport = httpx.MockTransport(lambda request: httpx.Response(200, json={}))
     app = WereadApp(AccountService(credentials, transport))
     async with app.run_test(notifications=True) as pilot:
-        await pilot.pause(3.1)
+        await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=5)
+        await pilot.pause()
         # 应用级结果消息通过统一浮层显示。
         app.post_message(SyncNotice("reader", "1", "同步成功", "information", False))
         await pilot.pause()

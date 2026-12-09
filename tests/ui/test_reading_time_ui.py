@@ -58,7 +58,6 @@ async def test_reader_rolls_fractional_remainder_rolls_back_presend_failure_and_
 
     import httpx
     import pytest
-    from textual.app import App
 
     from weread_cli.reading.source_positions import prepare_document
 
@@ -117,7 +116,10 @@ async def test_reader_rolls_fractional_remainder_rolls_back_presend_failure_and_
     reader.sync.record(online_doc, anchor, updated_at=stamp)
     reader.graphic_screen = SimpleNamespace(reading_anchor=anchor, is_attached=False, closing=False)  # type: ignore[assignment]
 
-    app: App[None] = App()
+    from weread_cli.ui.app import WereadApp
+
+    monkeypatch.setattr(WereadApp, "on_mount", lambda self: None)
+    app = WereadApp(account, store)
     async with app.run_test():
         await app.push_screen(reader)
 
@@ -151,11 +153,12 @@ async def test_reader_rolls_fractional_remainder_rolls_back_presend_failure_and_
         assert local_rows[0].seconds == pytest.approx(70.25)
         assert reader.time_ledger.online_seconds == pytest.approx(0.25)
 
-        # 4. 累计不足 1 秒时切章/离书结算仍须同步待同步位置（无 rt 字段），且 0.25s 余量不丢
+        # 4. 累计不足 1 秒时离书结算仍须经离书队列同步待同步位置（无 rt 字段），且 0.25s 余量不丢
         writes.clear()
         anchor_next = prepare_document(online_doc.source, "txt").anchor_from_source(3)
         reader.sync.record(online_doc, anchor_next, updated_at=stamp + 50)
-        await reader.settle_before_transition(local_only=False)
+        await reader.close_reader()
+        assert await app.exit_sync_queue.drain(timeout=2.0)
         assert len(writes) == 1 and "rt" not in writes[0]
         assert reader.time_ledger.online_seconds == pytest.approx(0.25)
     await provider.aclose()

@@ -3,7 +3,7 @@
 import asyncio
 import json
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from functools import partial
 from typing import ClassVar, Literal
@@ -51,6 +51,7 @@ class ReaderScreen(Screen[None]):
 
     BINDINGS: ClassVar[list[BindingType]] = [*LOADING_BINDINGS]
     PREFETCH_DELAY_SECONDS = 0.8
+    TICK_INTERVAL_SECONDS = 1.0
     AUTO_TIME_SYNC_BACKOFF_SECONDS = 60.0
     DEFAULT_CSS = """
     ReaderScreen #reading-status { display: none; }
@@ -74,12 +75,17 @@ class ReaderScreen(Screen[None]):
         owns_provider: bool = False,
         recover_time: bool = True,
         render_worker_factory: RenderWorkerFactory | None = None,
+        prefetch_delay: float | None = None,
+        tick_interval: float = TICK_INTERVAL_SECONDS,
+        clock: Callable[[], float] | None = None,
     ) -> None:
-        """provider/account 提供账号，book/chapter/chapters 指定内容，progress/resume_plan 控制续读，owns_provider 控制连接池回收，recover_time 控制进入时是否回收历史未收口时长，render_worker_factory 可选注入渲染执行器工厂。"""
+        """provider/account 提供账号，book/chapter/chapters 指定内容，progress/resume_plan 控制续读，owns_provider 控制连接池回收，recover_time 控制进入时是否回收历史未收口时长，render_worker_factory/prefetch_delay/tick_interval/clock 可选注入渲染与时钟接缝。"""
         super().__init__()
         self.provider, self.account, self.book = provider, account, book
         self._owns_provider = owns_provider
         self._render_worker_factory = render_worker_factory
+        self._prefetch_delay = prefetch_delay
+        self._tick_interval = tick_interval
         self.chapter_target = ChapterTarget(chapter)
         self.chapter = chapter
         self.chapters = chapters if chapters is not None else [chapter]
@@ -108,7 +114,7 @@ class ReaderScreen(Screen[None]):
         self.graphic_screen: GraphicsScreen | None = None
         self._render_workspace: SessionRenderWorkspace | None = None
         self.pending_cloud_resume: ResumePlan | None = None
-        self.reading_clock = ReadingClock()
+        self.reading_clock = ReadingClock() if clock is None else ReadingClock(now=clock)
         self.time_session = uuid4().hex
         self.time_ledger = BookTimeLedger(book.account_id, book.book_id)
         self.time_anchor = ""
@@ -192,7 +198,7 @@ class ReaderScreen(Screen[None]):
         workspace = self.render_workspace
         self.run_worker(workspace.warm_up(), group="render-warmup", exclusive=True)
         self.start_load()
-        self.set_interval(1, self.tick_reading_time)
+        self.set_interval(self._tick_interval, self.tick_reading_time)
 
     def adjacent_chapter(self, offset: int) -> Chapter | None:
         """返回当前章节偏移 offset 处的相邻章节，越界或缺失时返回 None。"""
@@ -222,8 +228,11 @@ class ReaderScreen(Screen[None]):
         if next_chapter is None:
             return
         target_version = self.load_version
+        delay = (
+            self.PREFETCH_DELAY_SECONDS if self._prefetch_delay is None else self._prefetch_delay
+        )
         self.prefetch_timer = self.set_timer(
-            self.PREFETCH_DELAY_SECONDS,
+            delay,
             partial(self.start_next_prefetch, next_chapter, target_version),
         )
 
@@ -855,29 +864,19 @@ class ReaderScreen(Screen[None]):
         )
         graphic.dismiss("sync-cloud")
 
-    async def settle_before_transition(self, *, local_only: bool = False) -> None:
-        """local_only 禁止联网；独立宿主或本地收口时按三秒预算同步结算。"""
-        deadline = asyncio.get_running_loop().time() + 3
+    async def settle_before_transition(self, *, local_only: bool = True) -> None:
+        """登出、会话失效或无应用级离书队列时仅做本地冻结并取消旧同步，不再阻塞等待网络结算。"""
+        del local_only
         self.reading_clock.pause("加载")
-        if local_only:
-            self.sync_aborted = True
-        interval_id = None
+        self.sync_aborted = True
+        interval_id: str | None = None
         try:
-            async with asyncio.timeout_at(deadline):
-                saved, interval_id = self._close_time_interval_checked(local_only=local_only)
-                # 旧同步必须完成取消清理，避免切章后仍写旧位置；不能取消自身。
-                previous = self.sync_task
-                if previous is not None and previous is not asyncio.current_task():
-                    previous.cancel()
-                    await asyncio.gather(previous, return_exceptions=True)
-                async with self.settlement_lock:
-                    if saved and not local_only and self.sync is not None:
-                        time_interval = self._pending_current_interval(interval_id)
-                        await self.synchronize(time_interval=time_interval)
-        except TimeoutError:
-            warning("sync.settlement.timeout", book_id=self.book.book_id)
-            self.refresh_reading_time_summary()
-            self._emit_sync_notice("结算超时；未知结果不重发。", "warning")
+            _, interval_id = self._close_time_interval_checked(local_only=True)
+            # 旧同步必须完成取消清理，避免离书后仍写旧位置；不能取消自身。
+            previous = self.sync_task
+            if previous is not None and previous is not asyncio.current_task():
+                previous.cancel()
+                await asyncio.gather(previous, return_exceptions=True)
         except sqlite3.Error as error:
             self.time_storage_failed(error)
         finally:
@@ -1025,7 +1024,7 @@ class ReaderScreen(Screen[None]):
             self.load_version += 1
             self._enqueue_exit_sync(queue, saved=saved, interval_id=interval_id, inflight=inflight)
             return
-        await self.settle_before_transition(local_only=local_only)
+        await self.settle_before_transition(local_only=True)
         self.closing = True
         self.flush_reading_time(local_only=True)
         self.load_version += 1

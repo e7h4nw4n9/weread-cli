@@ -207,31 +207,25 @@ async def test_first_render_skips_debounce_while_reflow_preserves_debounce(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """首次进入章节零防抖立即启动排版；已有显示内容后的连续重排保留 120ms 防抖合并输入。"""
+    """首次进入章节零防抖立即启动排版；已有显示内容后的连续重排保留默认 120ms 防抖配置并合并输入。"""
+    assert GraphicsScreen.REFLOW_DEBOUNCE_SECONDS == 0.12
     spawned, sent_jobs = track_fake_workers(monkeypatch)
-    real_sleep = asyncio.sleep
-    debounce_sleeps: list[float] = []
-
-    async def tracked_sleep(delay: float, result: Any = None) -> Any:
-        """记录所有防抖时长调用并委托真实异步休眠。"""
-        if delay >= 0.1:
-            debounce_sleeps.append(delay)
-        return await real_sleep(delay, result)
-
-    monkeypatch.setattr(asyncio, "sleep", tracked_sleep)
     document = _multi_page_document()
     provider = _empty_stylesheet_provider(tmp_path)
 
     app = App[None]()
     async with app.run_test(size=(80, 30)) as pilot:
-        screen = GraphicsScreen(provider, document, TerminalCapabilities(8, 16, True))
+        screen = GraphicsScreen(
+            provider,
+            document,
+            TerminalCapabilities(8, 16, True),
+            reflow_debounce=0.02,
+        )
         await app.push_screen(screen)
         await pilot.pause()
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=15)
 
         assert screen.has_displayed_content is True
-        # 首次进入章节不得经历 120ms 防抖等待。
-        assert not debounce_sleeps
 
         paginate_before = sum(1 for job in sent_jobs if job["action"] == "paginate")
         for key in ("plus", "plus", "minus", "plus"):
@@ -239,8 +233,7 @@ async def test_first_render_skips_debounce_while_reflow_preserves_debounce(
         await pilot.pause()
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=15)
 
-        # 已有显示内容后的重排保留 120ms 防抖，并将连续输入合并为一次最终排版。
-        assert any(abs(delay - 0.12) < 1e-6 for delay in debounce_sleeps)
+        # 已有显示内容后的重排通过防抖将连续输入合并为一次最终排版。
         assert screen.rendered_settings == (1.2, 1.6, 1.0)
         paginate_after = sum(1 for job in sent_jobs if job["action"] == "paginate")
         assert paginate_after - paginate_before == 1

@@ -204,10 +204,11 @@ async def test_next_chapter_auto_prefetches_and_switches_from_cache_without_netw
 ) -> None:
     """首帧就绪后自动后台预取下一章正文、样式与插图，按 ] 切章零请求命中且无离线告警。"""
     scenario = PrefetchScenario(tmp_path, ch3_mode="illustrated")
-    async with open_book(tmp_path, monkeypatch, scenario, delay=0.05) as (app, pilot):
+    async with open_book(tmp_path, monkeypatch, scenario, delay=0.02) as (app, pilot):
         first = await wait_for_page(app, pilot, chapter_uid="2")
         await asyncio.wait_for(scenario.ch3_done.wait(), 5)
-        await pilot.pause(0.1)
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        await pilot.pause()
 
         scenario.requests.clear()
         await pilot.press("]")
@@ -239,13 +240,16 @@ async def test_r_key_in_graphics_screen_force_refreshes_and_preserves_anchor_and
         assert first.reading_anchor == saved_anchor
 
         await pilot.press("+")
-        await pilot.pause(0.2)
+        await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
         first = await wait_for_page(app, pilot, chapter_uid="2")
         await pilot.press("shift+up")
-        await pilot.pause(0.2)
+        await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
         first = await wait_for_page(app, pilot, chapter_uid="2")
         await pilot.press("shift+right")
-        await pilot.pause(0.2)
+        await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
         first = await wait_for_page(app, pilot, chapter_uid="2")
         assert (
             first.font_scale == 1.1
@@ -327,7 +331,7 @@ async def test_leaving_book_and_quick_switch_cancel_pending_prefetch(
 
     # 4. 防抖窗口内按 ] / [ 快速切章：挂起预取定时器被取消且不为跳过的后续章浪费请求
     scenario4 = PrefetchScenario(tmp_path / "switch-debounce", ch3_mode="illustrated")
-    async with open_book(tmp_path / "switch-debounce", monkeypatch, scenario4, delay=0.25) as (
+    async with open_book(tmp_path / "switch-debounce", monkeypatch, scenario4, delay=0.18) as (
         app,
         pilot,
     ):
@@ -344,7 +348,7 @@ async def test_leaving_book_and_quick_switch_cancel_pending_prefetch(
         assert reader4.prefetch_timer is not None
         await pilot.press("[")
         await wait_for_page(app, pilot, chapter_uid="2", exclude=second4)
-        await pilot.pause(0.35)
+        await pilot.pause(0.22)
         assert [item for item in scenario4.requests if item[1] == "4"] == []
 
 
@@ -379,10 +383,11 @@ async def test_round_trip_cached_chapter_switches_succeed_under_eager_task_facto
     """tmp_path/monkeypatch 隔离缓存与终端；eager_task_factory 下经 []、目录与边界翻页往返切章不卡死。"""
     assert asyncio.get_running_loop().get_task_factory() is asyncio.eager_task_factory
     scenario = PrefetchScenario(tmp_path, ch3_mode="illustrated")
-    async with open_book(tmp_path, monkeypatch, scenario, delay=0.05) as (app, pilot):
+    async with open_book(tmp_path, monkeypatch, scenario, delay=0.02) as (app, pilot):
         first = await wait_for_page(app, pilot, chapter_uid="2")
         await asyncio.wait_for(scenario.ch3_done.wait(), 5)
-        await pilot.pause(0.1)
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        await pilot.pause()
 
         scenario.requests.clear()
         await pilot.press("]")

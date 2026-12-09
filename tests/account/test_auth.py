@@ -81,26 +81,25 @@ async def test_expired_qr_requires_a_new_attempt(payload: dict[str, object]) -> 
             await login.poll()
 
 
-async def test_poll_cannot_accept_credentials_after_total_deadline(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_poll_cannot_accept_credentials_after_total_deadline() -> None:
     """即使请求未达到各网络阶段超时，也不能跨越扫码总期限。"""
+    now = 100.0
+    blocked = asyncio.Event()
 
     async def respond(request: httpx.Request) -> httpx.Response:
-        """对 request 返回延迟到截止时间之后的授权响应。"""
+        """对 request 持续挂起直到被总期限取消。"""
         if request.url.path == "/r/weread-skills":
             return httpx.Response(200)
         if request.url.path.endswith("getLoginUid"):
             return httpx.Response(200, json={"uid": "attempt"})
-        await asyncio.sleep(0.1)
+        await blocked.wait()
         return httpx.Response(200, json={"webLoginVid": "reader", "accessToken": "secret"})
 
-    monkeypatch.setattr("weread_cli.account.auth.monotonic", lambda: 100.0)
     async with httpx.AsyncClient(
         base_url="https://weread.qq.com", transport=httpx.MockTransport(respond)
     ) as client:
-        login = LoginAttempt(client)
+        login = LoginAttempt(client, clock=lambda: now, ttl_seconds=300.0)
         await login.start()
-        monkeypatch.setattr("weread_cli.account.auth.monotonic", lambda: 399.99)
+        now = 399.99
         with pytest.raises(LoginError, match="过期"):
             await login.poll()

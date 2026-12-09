@@ -44,10 +44,17 @@ class SearchBar(Vertical):
     class Submitted(Message):
         """用户按 Enter 或 ↓ 确认搜索关键字，通知宿主将焦点切回结果区域。"""
 
-    def __init__(self, *, placeholder: str = "搜索…", id: str | None = None) -> None:
-        """placeholder 为空输入时的提示文案，id 为控件标识。"""
+    def __init__(
+        self,
+        *,
+        placeholder: str = "搜索…",
+        id: str | None = None,
+        debounce_seconds: float | None = None,
+    ) -> None:
+        """placeholder 为空输入时的提示文案，id 为控件标识，debounce_seconds 可选覆写防抖秒数。"""
         super().__init__(id=id)
         self._placeholder = placeholder
+        self._debounce_seconds = debounce_seconds
         self._debounce_timer: Timer | None = None
         self._emitted_query = ""
 
@@ -121,7 +128,8 @@ class SearchBar(Vertical):
         """拦截内部输入变化 event 并重置防抖定时器，避免逐字全量重排。"""
         event.stop()
         self._cancel_debounce()
-        self._debounce_timer = self.set_timer(self.DEBOUNCE_SECONDS, self._emit_current)
+        delay = self.DEBOUNCE_SECONDS if self._debounce_seconds is None else self._debounce_seconds
+        self._debounce_timer = self.set_timer(delay, self._emit_current)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         """拦截回车提交 event，立即冲刷过滤结果并通知宿主切回结果列表。"""

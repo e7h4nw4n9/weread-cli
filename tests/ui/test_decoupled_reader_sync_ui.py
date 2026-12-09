@@ -541,7 +541,6 @@ async def test_same_page_lagged_readback_does_not_reload_graphics_screen_or_drop
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """单端停留同页遇到 /book/getprogress 读回滞后时，后续同步不得触发 sync-cloud 整章重载或降级在线时长。"""
-    from weread_cli.sync import position_sync as sync_module
 
     class LaggingSamePageServer(MultiChapterSyncServer):
         """在第 2 次同页写回后模拟写后 3 次读回滞后返回旧 updateTime 的传输桩。"""
@@ -582,8 +581,6 @@ async def test_same_page_lagged_readback_does_not_reload_graphics_screen_or_drop
         """跳过退避复核真实等待。"""
 
     wall = [1_796_268_000.0]
-    monkeypatch.setattr(sync_module, "time", lambda: wall[0])
-    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
 
     server = LaggingSamePageServer()
     server.cloud["updateTime"] = int(wall[0] - 120)
@@ -596,6 +593,14 @@ async def test_same_page_lagged_readback_does_not_reload_graphics_screen_or_drop
         reader,
         page,
     ):
+        from weread_cli.sync.position_sync import PositionSync
+
+        custom_sync = PositionSync(
+            reader.provider, store, reader.book, clock=lambda: wall[0], sleep=fast_sleep
+        )
+        custom_sync.attach(page.document)
+        reader.sync = custom_sync
+        page.sync = custom_sync
         now = _attach_clock(reader, page, 1000.0)
         assert page.reading_anchor is not None
         assert reader.sync is not None

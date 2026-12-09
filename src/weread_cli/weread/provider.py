@@ -91,9 +91,11 @@ class WereadProvider:
         cache_root: Path | None = None,
         *,
         cache_reads: bool = False,
+        clock: Callable[[], float] = monotonic,
     ) -> None:
-        """credentials 固定账号，transport/cache_root 指定边界，cache_reads 启用断网阅读缓存。"""
+        """credentials 固定账号，transport/cache_root 指定边界，cache_reads 启用断网阅读缓存，clock 提供单调时钟源。"""
         self.credentials = replace(credentials)
+        self._clock = clock
         self.account_id = (
             credentials.vid or f"key:{sha256(credentials.api_key.encode()).hexdigest()}"
         )
@@ -131,7 +133,7 @@ class WereadProvider:
         if page.renewal_epoch is None or page.renewal_epoch == self.renewal_epoch:
             self._chapter_page_cache[(book_id, chapter_uid)] = (
                 page,
-                monotonic() + PSVTS_TTL_SECONDS,
+                self._clock() + PSVTS_TTL_SECONDS,
             )
 
     def _pop_chapter_page(self, book_id: str, chapter_uid: str) -> ChapterPageState | None:
@@ -140,7 +142,7 @@ class WereadProvider:
         if entry is None:
             return None
         page, expires_at = entry
-        return page if expires_at > monotonic() else None
+        return page if expires_at > self._clock() else None
 
     def _get_gateway_client(self) -> httpx.AsyncClient:
         """惰性创建并复用仅用于官方 API 网关的连接池，不携带网页 Cookie。"""
@@ -189,7 +191,7 @@ class WereadProvider:
         return (
             self._last_write_account_check_at is None
             or self._checked_write_account_generation != self.credentials.session.generation
-            or monotonic() - self._last_write_account_check_at >= WRITE_ACCOUNT_CHECK_TTL_SECONDS
+            or self._clock() - self._last_write_account_check_at >= WRITE_ACCOUNT_CHECK_TTL_SECONDS
         )
 
     def cached_write_context(
@@ -212,12 +214,12 @@ class WereadProvider:
         if entry is None:
             return None
         _, stored_at = entry
-        return round(max(0.0, monotonic() - stored_at), 1)
+        return round(max(0.0, self._clock() - stored_at), 1)
 
     def store_write_context(self, context: WriteContext) -> None:
         """将 context 及其写入单调时间缓存在当前会话内存中，供同章后续写回复用。"""
         self._observe_renewal()
-        self._write_contexts[(context.book_id, context.chapter_uid)] = (context, monotonic())
+        self._write_contexts[(context.book_id, context.chapter_uid)] = (context, self._clock())
 
     def invalidate_write_context(
         self, book_id: str | None = None, chapter_uid: str | None = None
@@ -265,7 +267,7 @@ class WereadProvider:
                 await self._verify_write_account(
                     self.web_client(), "读写账号核对已失效。", "读写账号未匹配。"
                 )
-                self._last_write_account_check_at = monotonic()
+                self._last_write_account_check_at = self._clock()
                 self._checked_write_account_generation = session.generation
 
     async def _renew_web_session(
@@ -412,7 +414,7 @@ class WereadProvider:
                 error_code=code if type(code) is int else None,
             )
             raise ValueError("网页会话续期未确认，未写入位置。")
-        self._last_write_account_check_at = monotonic()
+        self._last_write_account_check_at = self._clock()
         self._checked_write_account_generation = self.credentials.session.generation
 
     async def _close_web_client(self) -> None:

@@ -64,13 +64,15 @@ class WereadApp(App[None]):
         *,
         debug_mode: bool = False,
         render_worker_factory: RenderWorkerFactory | None = None,
+        quit_sync_timeout: float = QUIT_SYNC_TIMEOUT_SECONDS,
     ) -> None:
-        """account 提供账号边界；progress 按账号保存本地位置，正式入口提供实际数据库，debug_mode 仅控制诊断展示，render_worker_factory 可选注入渲染执行器工厂。"""
+        """account 提供账号边界；progress 按账号保存本地位置，正式入口提供实际数据库，debug_mode 仅控制诊断展示，render_worker_factory 可选注入渲染执行器工厂，quit_sync_timeout 控制退出收口总预算。"""
         super().__init__()
         self.theme = "textual-ansi"
         self.account = account if account is not None else AccountService(CredentialStore.system())
         self.progress = progress
         self._render_worker_factory = render_worker_factory
+        self._quit_sync_timeout = quit_sync_timeout
         self.recovery: ReadingRecovery | None = None
         self.stay_on_login_cancel = False
         self.recovery_loading = False
@@ -84,7 +86,7 @@ class WereadApp(App[None]):
         self.sync_failures: dict[tuple[str, str], tuple[str, str]] = {}
         self.exit_sync_queue = BookExitSyncQueue(
             spawn=self._spawn_exit_sync,
-            quit_timeout=self.QUIT_SYNC_TIMEOUT_SECONDS,
+            quit_timeout=self._quit_sync_timeout,
         )
 
     def _spawn_exit_sync(self, coro: Coroutine[object, object, None]) -> asyncio.Task[None]:
@@ -474,7 +476,7 @@ class WereadApp(App[None]):
         for screen in list(self.screen_stack):
             if isinstance(screen, ReaderScreen):
                 await screen.close_reader()
-        await self.exit_sync_queue.drain(timeout=self.QUIT_SYNC_TIMEOUT_SECONDS)
+        await self.exit_sync_queue.drain(timeout=self._quit_sync_timeout)
         await self._close_providers()
         exit_warning = None
         if self.progress is not None and self.progress.unsaved_time:

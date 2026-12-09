@@ -79,6 +79,9 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
     }
     """
 
+    REFLOW_DEBOUNCE_SECONDS = 0.12
+    SIZE_POLL_INTERVAL_SECONDS = 0.5
+
     def __init__(
         self,
         provider: WereadProvider,
@@ -104,9 +107,13 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         worker: RenderWorker | None = None,
         workspace: SessionRenderWorkspace | None = None,
         worker_factory: RenderWorkerFactory | None = None,
+        reflow_debounce: float = REFLOW_DEBOUNCE_SECONDS,
+        size_poll_interval: float = SIZE_POLL_INTERVAL_SECONDS,
     ) -> None:
-        """provider/document 提供正文，capabilities 描述终端，progress/resume 控制保存及续读，from_start 忽略旧进度，landing 指定无锚点时的首尾落点，chapters 提供目录导航；sync/record_start 控制实际阅读入队，reading_clock/reading_time_status 提供本地计时及状态，prefer_cache 控制原书样式是否优先读取本地缓存，reading_ready 在首帧安装完成后触发一次回调，worker/workspace/worker_factory 可注入跨章复用或自定义渲染执行器与会话渲染工作区，阅读及会话回调交由阅读控制器处理，catalogue_closed 通知目录取消。"""
+        """provider/document 提供正文，capabilities 描述终端，progress/resume 控制保存及续读，from_start 忽略旧进度，landing 指定无锚点时的首尾落点，chapters 提供目录导航；sync/record_start 控制实际阅读入队，reading_clock/reading_time_status 提供本地计时及状态，prefer_cache 控制原书样式是否优先读取本地缓存，reading_ready 在首帧安装完成后触发一次回调，worker/workspace/worker_factory 可注入跨章复用或自定义渲染执行器与会话渲染工作区，reflow_debounce/size_poll_interval 控制重排防抖与终端尺寸轮询间隔，阅读及会话回调交由阅读控制器处理，catalogue_closed 通知目录取消。"""
         super().__init__()
+        self._reflow_debounce = reflow_debounce
+        self._size_poll_interval = size_poll_interval
         self.landing = landing
         self.prefer_cache = prefer_cache
         self.reading_ready = reading_ready
@@ -237,7 +244,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
 
     def on_mount(self) -> None:
         """等待首次布局完成，再测量可用阅读区域并启动首代次排版。"""
-        self.set_interval(0.5, self.check_terminal_size)
+        self.set_interval(self._size_poll_interval, self.check_terminal_size)
         self.call_after_refresh(self._begin_initial_render)
 
     def _begin_initial_render(self) -> None:
@@ -448,7 +455,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         previous: RenderSession | None = None
         try:
             if self.has_displayed_content or version > 1:
-                await asyncio.sleep(0.12)
+                await asyncio.sleep(self._reflow_debounce)
             if version != self.render_version or not self._can_render():
                 return
             started = monotonic()

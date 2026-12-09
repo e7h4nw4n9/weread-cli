@@ -35,7 +35,13 @@ async def reading_view(
         Book("reader", "1", "书"), Chapter("2", "长章"), "重复文字 English。" * 400, "txt"
     )
     async with app.run_test(size=(80, 30)) as pilot:
-        screen = GraphicsScreen(provider, document, TerminalCapabilities(8, 16, True))
+        screen = GraphicsScreen(
+            provider,
+            document,
+            TerminalCapabilities(8, 16, True),
+            reflow_debounce=0.01,
+            size_poll_interval=0.03,
+        )
         await app.push_screen(screen)
         await pilot.pause()
         await asyncio.wait_for(app.workers.wait_for_complete(), 15)
@@ -89,7 +95,9 @@ async def test_pixel_size_poll_detects_changes_without_resize_event(
     """reading_view 没有收到 Resize；monkeypatch 模拟跨屏后 ioctl 返回新像素。"""
     app, pilot, screen = reading_view
     monkeypatch.setattr(terminal, "get_tiocgwinsz", lambda: (30, 80, 960, 720))
-    await pilot.pause(0.6)
+    async with asyncio.timeout(2):
+        while terminal.terminal_capabilities().cell_width != 12:
+            await pilot.pause(0.01)
     await asyncio.wait_for(app.workers.wait_for_complete(), 15)
     path = screen.picture.image
     assert isinstance(path, Path)
@@ -402,7 +410,7 @@ async def test_unchanged_resize_event_is_ignored_while_real_resize_preserves_let
         same_size.height * screen.capabilities.cell_height,
     )
     screen.on_resize(events.Resize.from_dimensions(same_size, same_pixels))
-    await pilot.pause(0.15)
+    await pilot.pause(0.03)
     assert screen.render_version == version_before
 
     await pilot.resize_terminal(100, 40)

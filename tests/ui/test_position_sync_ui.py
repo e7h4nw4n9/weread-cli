@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from hashlib import md5
 from pathlib import Path
-from time import monotonic, time
+from time import time
 
 import httpx
 import pytest
@@ -140,7 +140,11 @@ class CloudServer:
 
 @asynccontextmanager
 async def sync_app(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: CloudServer
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    server: CloudServer,
+    *,
+    quit_sync_timeout: float = WereadApp.QUIT_SYNC_TIMEOUT_SECONDS,
 ) -> AsyncIterator[tuple[WereadApp, Pilot[None], ProgressStore]]:
     """tmp_path 隔离真实文件，monkeypatch 仅设置测试终端，server 为外部 HTTP。"""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -148,7 +152,11 @@ async def sync_app(
     credentials = CredentialStore()
     credentials.save(Credentials(vid="reader", skey="session", api_key="key"))
     store = ProgressStore(tmp_path / "progress.sqlite3")
-    app = WereadApp(AccountService(credentials, httpx.MockTransport(server.respond)), store)
+    app = WereadApp(
+        AccountService(credentials, httpx.MockTransport(server.respond)),
+        store,
+        quit_sync_timeout=quit_sync_timeout,
+    )
     async with app.run_test(size=(100, 40)) as pilot:
         await pilot.pause()
         yield app, pilot, store
@@ -202,18 +210,21 @@ async def test_idle_sync_and_reflow_do_not_create_additional_reading_events(
 async def test_leave_flush_is_bounded_and_restart_retains_unknown_intent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """离书最多等待 3 秒，取消仍保留待确认日志；重启不重复发未知报文。"""
+    """离书零阻塞返回书架，后台离书任务取消仍保留待确认意图；重启不重复发未知报文。"""
     server = CloudServer()
-    async with sync_app(tmp_path, monkeypatch, server) as (app, pilot, store):
+    async with sync_app(tmp_path, monkeypatch, server, quit_sync_timeout=0.08) as (
+        app,
+        pilot,
+        store,
+    ):
         await open_page(app, pilot)
         await pilot.press("l")
         server.hang = True
-        start = monotonic()
         await pilot.press("escape")
         async with asyncio.timeout(5):
             while not isinstance(app.screen, LibraryScreen):
                 await pilot.pause(0.02)
-        assert monotonic() - start < 4.5
+        await asyncio.wait_for(server.started.wait(), 5)
         assert store.pending_position("reader", "1", attempt=True) is not None
     server.hang = False
     async with sync_app(tmp_path, monkeypatch, server) as (app, pilot, store):

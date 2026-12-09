@@ -4,6 +4,7 @@ import asyncio
 import json
 
 import httpx
+import pytest
 from textual.widgets import Label, ListView, Static
 
 from weread_cli.account.account import AccountService
@@ -186,8 +187,11 @@ async def test_vim_scroll_supports_vim_paging_half_paging_and_top_bottom() -> No
         assert scroller.scroll_y == mid_y + 1
 
 
-async def test_bookshelf_debounced_case_insensitive_search_and_key_isolation() -> None:
+async def test_bookshelf_debounced_case_insensitive_search_and_key_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """书架顶部防抖搜索忽略大小写、保持排序、屏蔽外层快捷键、支持空态提示与 Esc 恢复。"""
+    monkeypatch.setattr(SearchBar, "DEBOUNCE_SECONDS", 0.08)
     shelf_calls: list[int] = []
     books: list[dict[str, object]] = [
         {"bookId": "1", "title": "Rust 实战", "readUpdateTime": 500},
@@ -224,7 +228,7 @@ async def test_bookshelf_debounced_case_insensitive_search_and_key_isolation() -
             "Python 进阶",
             "python 入门",
         ]
-        await pilot.pause(SearchBar.DEBOUNCE_SECONDS + 0.12)
+        await pilot.pause(SearchBar.DEBOUNCE_SECONDS + 0.03)
         assert [str(label.content) for label in shelf.query(".book-title").results(Label)] == [
             "置顶 Python",
             "Python 进阶",
@@ -234,9 +238,9 @@ async def test_bookshelf_debounced_case_insensitive_search_and_key_isolation() -
 
         # 搜索框获焦时录入 q、r、g、/、? 不误触退出、刷新或帮助
         search.value = ""
-        await pilot.pause(SearchBar.DEBOUNCE_SECONDS + 0.12)
+        await pilot.pause(SearchBar.DEBOUNCE_SECONDS + 0.03)
         await pilot.press("q", "r", "g", "/", "?")
-        await pilot.pause(SearchBar.DEBOUNCE_SECONDS + 0.12)
+        await pilot.pause(SearchBar.DEBOUNCE_SECONDS + 0.03)
         assert app.is_running
         assert search.value == "qrg/?"
         assert len(shelf_calls) == 1

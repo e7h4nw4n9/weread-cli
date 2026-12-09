@@ -542,7 +542,7 @@ async def test_load_images_downloads_with_bounded_concurrency_and_isolates_exter
         if in_flight >= 2:
             reached_parallel.set()
         try:
-            await asyncio.sleep(0.03)
+            await reached_parallel.wait()
             return httpx.Response(200, content=png_bytes)
         finally:
             in_flight -= 1

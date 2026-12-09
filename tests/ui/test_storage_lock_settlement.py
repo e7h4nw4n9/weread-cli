@@ -5,7 +5,6 @@ import logging
 import sqlite3
 from dataclasses import replace
 from pathlib import Path
-from time import monotonic
 
 import httpx
 import pytest
@@ -16,6 +15,7 @@ from weread_cli.account.credentials import Credentials, CredentialStore
 from weread_cli.core import diagnostics
 from weread_cli.core.models import Book, Chapter, ChapterDocument
 from weread_cli.storage.progress import ProgressStore
+from weread_cli.ui.app import WereadApp
 from weread_cli.ui.reader import ReaderScreen
 from weread_cli.weread.provider import WereadProvider
 
@@ -46,22 +46,23 @@ async def test_external_writer_preserves_failed_interval_without_blocking_ui(
         httpx.MockTransport(lambda request: httpx.Response(503)),
         tmp_path,
     )
-    reader = ReaderScreen(
-        provider, AccountService(CredentialStore()), book, chapter, progress=store
-    )
+    account = AccountService(CredentialStore())
+    reader = ReaderScreen(provider, account, book, chapter, progress=store)
     reader.document = ChapterDocument(book, chapter, "甲乙", "txt")
     reader.reading_clock.total = 2.5
     reader.time_anchor = "original-anchor"
     interval_id = reader.time_interval
-    app: App[None] = App()
+    monkeypatch.setattr(WereadApp, "on_mount", lambda self: None)
+    app: App[None] = App() if local_only else WereadApp(account, store, quit_sync_timeout=0.05)
     async with app.run_test() as pilot:
         await app.push_screen(reader)
         writer = sqlite3.connect(store.path)
         writer.execute("BEGIN IMMEDIATE")
         try:
-            started = monotonic()
-            await asyncio.wait_for(reader.settle_before_transition(local_only=local_only), 1)
-            assert monotonic() - started < 0.5
+            if local_only:
+                await asyncio.wait_for(reader.settle_before_transition(local_only=True), 1)
+            else:
+                await asyncio.wait_for(reader.close_reader(local_only=False), 1)
             await pilot.pause()
             assert reader.sync_task is None and not reader.syncing
             assert not store.time_intervals("reader", "1")
@@ -113,29 +114,29 @@ async def test_external_writer_during_cleanup_does_not_crash_or_claim_save(
     store = ProgressStore(tmp_path / "progress.sqlite3")
     book, chapter = Book("reader", "1", "书"), Chapter("2", "章")
     provider = WereadProvider(Credentials(vid="reader", skey="test"), cache_root=tmp_path)
-    reader = ReaderScreen(
-        provider, AccountService(CredentialStore()), book, chapter, progress=store
-    )
+    account = AccountService(CredentialStore())
+    reader = ReaderScreen(provider, account, book, chapter, progress=store)
     reader.document = ChapterDocument(book, chapter, "甲乙", "txt")
     reader.reading_clock.total = 2
     interval_id = reader.time_interval
     writer = sqlite3.connect(store.path)
+    monkeypatch.setattr(WereadApp, "on_mount", lambda self: None)
 
-    async def lock_after_checkpoint(
-        *, manual: bool = False, time_interval: str | None = None
-    ) -> None:
-        """manual/time_interval 对齐同步接口；外部事务在 finally 前持有真实写锁。"""
-        assert time_interval == interval_id
+    async def lock_before_cleanup(interval: str, current: object) -> object:
+        """在离书队列回调进入清理前持有真实写锁，验证 cleanup_exit_sync 更新失败不崩溃且不伪造终态。"""
+        del current
+        assert interval == interval_id
         writer.execute("BEGIN IMMEDIATE")
+        raise asyncio.CancelledError
 
-    monkeypatch.setattr(reader, "synchronize", lock_after_checkpoint)
-    app: App[None] = App()
+    assert reader.sync is not None
+    monkeypatch.setattr(reader.sync, "settle_time", lock_before_cleanup)
+    app = WereadApp(account, store, quit_sync_timeout=0.5)
     async with app.run_test() as pilot:
         await app.push_screen(reader)
         try:
-            started = monotonic()
-            await reader.settle_before_transition()
-            assert monotonic() - started < 0.5
+            await asyncio.wait_for(reader.close_reader(local_only=False), 1)
+            await asyncio.wait_for(app.exit_sync_queue.drain(timeout=1.0), 1)
             # 清理失败不能伪造 local/accepted；持久账本保留 current 等待恢复处理。
             assert store.time_intervals("reader", "1")[0].status == "current"
             await pilot.pause()

@@ -366,9 +366,9 @@ async def test_idle_prefetch_prerenders_next_chapter_pdf_and_first_two_pages_for
 
     monkeypatch.setattr(WereadProvider, "prefetch_chapter", prefetch_with_multipage_ch3)
 
-    async with open_reading_session(tmp_path, monkeypatch, scenario, delay=0.05) as (app, pilot):
+    async with open_reading_session(tmp_path, monkeypatch, scenario, delay=0.02) as (app, pilot):
         ch2 = await wait_for_settled_page(app, pilot, chapter_uid="2")
-        await pilot.pause(0.15)
+        await pilot.pause(0.05)
         await asyncio.wait_for(app.workers.wait_for_complete(), 15)
 
         prerender_jobs = [

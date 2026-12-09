@@ -75,6 +75,7 @@ async def test_result_expires_after_three_seconds_across_modal(level: str) -> No
                 "任务结果",
                 finished=True,
                 level=cast(Literal["information", "warning", "error"], level),
+                timeout=0.25,
             )
         )
         await pilot.pause()
@@ -85,9 +86,9 @@ async def test_result_expires_after_three_seconds_across_modal(level: str) -> No
         assert not root.query_one(MessageHost).display
         # 卸载拥有者不应取消已完成消息的到期计时。
         app.post_message(TaskNotice("result", 1, "", cancelled=True))
-        await pilot.pause(2)
+        await pilot.pause(0.05)
         assert "result" in cards(app)
-        await pilot.pause(1.2)
+        await pilot.pause(0.25)
         assert "result" not in cards(app)
         await app.pop_screen()
         await pilot.pause()
@@ -95,14 +96,14 @@ async def test_result_expires_after_three_seconds_across_modal(level: str) -> No
 
 
 async def test_running_task_survives_old_result_timer() -> None:
-    """运行消息超过三秒仍保留，前代终态计时器不能移除新一代任务。"""
+    """运行消息超过前代终态过期预算仍保留，前代终态计时器不能移除新一代任务。"""
     app = message_app()
     async with app.run_test() as pilot:
         await pilot.pause()
-        app.post_message(TaskNotice("render", 1, "完成", finished=True))
+        app.post_message(TaskNotice("render", 1, "完成", finished=True, timeout=0.05))
         await pilot.pause()
         app.post_message(TaskNotice("render", 2, "重新排版"))
-        await pilot.pause(3.2)
+        await pilot.pause(0.09)
         assert str(cards(app)["render"].content) == "i 重新排版"
         app.post_message(TaskNotice("render", 2, "", cancelled=True))
         await pilot.pause()

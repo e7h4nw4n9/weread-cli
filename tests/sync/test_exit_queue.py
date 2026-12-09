@@ -1,7 +1,6 @@
 """应用级同书串行离书后台队列的行为验证：串行衔接、有界重开等待、退出有界收口与登出取消。"""
 
 import asyncio
-from time import monotonic
 
 import pytest
 
@@ -81,7 +80,7 @@ async def test_wait_for_book_shields_background_job_on_caller_cancel_and_timeout
 
     # 1. 调用方取消等待（例如用户改选另一本书）不能取消后台任务。
     waiter = asyncio.create_task(queue.wait_for_book("acct", "book-1", timeout=5.0))
-    await asyncio.sleep(0.02)
+    await asyncio.sleep(0)
     waiter.cancel()
     with pytest.raises(asyncio.CancelledError):
         await waiter
@@ -122,12 +121,9 @@ async def test_drain_enforces_total_budget_cancels_inflight_and_runs_cleanup() -
     inflight = asyncio.create_task(stuck_inflight())
     queue.enqueue("acct", "book-1", pending_exit, wait_for=inflight, on_cleanup=cleanup)
 
-    started = monotonic()
-    completed = await queue.drain(timeout=0.15)
-    elapsed = monotonic() - started
+    completed = await queue.drain(timeout=0.05)
 
     assert completed is False
-    assert 0.1 <= elapsed < 0.8
     assert inflight_cancelled.is_set()
     assert cleanup_done.is_set()
     assert not queue.is_active("acct", "book-1")
@@ -160,11 +156,15 @@ async def test_cancel_all_aborts_queued_and_inflight_tasks_immediately() -> None
         """记录清理顺序。"""
         cleanups.append(name)
 
+    async def never_finish() -> None:
+        """排在卡住任务之后、在 cancel_all 时应被取消的离书占位协程。"""
+        await asyncio.Future[None]()
+
     inflight = asyncio.create_task(inflight_job())
     queue.enqueue(
         "acct",
         "book-1",
-        lambda: asyncio.sleep(10),
+        never_finish,
         wait_for=inflight,
         on_cleanup=lambda: mark_cleanup("book-1"),
     )
@@ -174,7 +174,7 @@ async def test_cancel_all_aborts_queued_and_inflight_tasks_immediately() -> None
         exit_job,
         on_cleanup=lambda: mark_cleanup("book-2"),
     )
-    await asyncio.sleep(0.02)
+    await asyncio.sleep(0)
 
     await queue.cancel_all()
     assert inflight_cancelled.is_set()

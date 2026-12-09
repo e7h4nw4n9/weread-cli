@@ -1,7 +1,7 @@
 """当前书籍的位置同步与在线时长结算；写入意图先落盘，未知结果只读回，不重放旧报文。"""
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from secrets import randbelow
 from time import time
@@ -52,6 +52,7 @@ _BLOCKED_LOCAL_STATUS = "时长未上传：当前位置曾被服务拒绝，已�
 _UPLOAD_FAILED_LOCAL_STATUS = "时长上传失败：本地记录保留"
 _ROLLED_BACK_STATUS = "时长暂未上传：已滚回本次累计，稍后重试"
 _READBACK_RECHECK_DELAYS: tuple[float, ...] = (0.3, 0.7)
+_DEFAULT_SYNC_TIMEOUT_SECONDS = 8.0
 _AdoptOutcome = Literal["none", "in_place", "reloaded"]
 
 
@@ -112,13 +113,15 @@ def _build_write_payload(
     send_event: PendingPosition,
     percentage: int,
     interval: TimeInterval | None,
+    *,
+    now: float,
 ) -> tuple[WriteContext, dict[str, str | int | bool]]:
-    """保持 context 初始化时的页面客户端时钟不变，仅推进发送时间为 send_event 与 interval 构造报文。"""
+    """保持 context 初始化时的页面客户端时钟不变，仅以 now 推进发送时间为 send_event 与 interval 构造报文。"""
     if interval is None:
-        now_sec = int(time())
+        now_sec = int(now)
         payload = enter_payload(context, send_event.offset, percentage, now_sec)
         return context, payload
-    now_ms = int(time() * 1000)
+    now_ms = int(now * 1000)
     payload = reading_payload(
         context,
         send_event.offset,
@@ -133,9 +136,23 @@ def _build_write_payload(
 class PositionSync:
     """按书籍串行收口位置同步与在线时长结算，每次同步均返回不可变 SyncOutcome。"""
 
-    def __init__(self, provider: WereadProvider, store: ProgressStore, book: Book) -> None:
-        """provider/store 为真实 HTTP 与持久存储边界，book 固定当前账号和书籍。"""
+    def __init__(
+        self,
+        provider: WereadProvider,
+        store: ProgressStore,
+        book: Book,
+        *,
+        clock: Callable[[], float] = time,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        readback_recheck_delays: tuple[float, ...] = _READBACK_RECHECK_DELAYS,
+        sync_timeout: float = _DEFAULT_SYNC_TIMEOUT_SECONDS,
+    ) -> None:
+        """provider/store 为真实 HTTP 与持久存储边界，book 固定当前账号和书籍；其余参数允许测试注入时钟与超时预算。"""
         self.provider, self.store, self.book = provider, store, book
+        self._clock = clock
+        self._sleep = sleep
+        self._readback_recheck_delays = readback_recheck_delays
+        self._sync_timeout = sync_timeout
         self.documents: dict[str, ChapterDocument] = {}
         self.lock = asyncio.Lock()
 
@@ -260,7 +277,7 @@ class PositionSync:
         is_time = interval is not None
         prefix = "sync.reading_time" if is_time else "sync.position"
         try:
-            async with asyncio.timeout(8):
+            async with asyncio.timeout(self._sync_timeout):
                 await self._sync(state, manual=manual, interval=interval, current=current)
         except AuthenticationExpired as error:
             failure(f"{prefix}.authentication", error, book_id=self.book.book_id)
@@ -444,7 +461,7 @@ class PositionSync:
             or choose_progress(
                 event.position,
                 cloud,
-                now=time(),
+                now=self._clock(),
                 receipt=self.store.sync_receipt(self.book.account_id, self.book.book_id),
             )
             != "cloud"
@@ -769,8 +786,8 @@ class PositionSync:
         matched = readback_matches_write(send_event, returned, previous_cloud=cloud)
         if not matched and result.status == "confirmed":
             # 写回已获云端确认但读回滞后时，按有界退避最多只读复核两次，绝不重发写请求。
-            for delay in _READBACK_RECHECK_DELAYS:
-                await asyncio.sleep(delay)
+            for delay in self._readback_recheck_delays:
+                await self._sleep(delay)
                 returned = await self.provider.get_cloud_progress(self.book)
                 matched = readback_matches_write(send_event, returned, previous_cloud=cloud)
                 if matched:
@@ -998,7 +1015,9 @@ class PositionSync:
         token_retried = False
         while True:
             renewal_epoch = self.provider.renewal_epoch
-            send_context, payload = _build_write_payload(context, send_event, percentage, interval)
+            send_context, payload = _build_write_payload(
+                context, send_event, percentage, interval, now=self._clock()
+            )
             state.context_diagnostics = _ContextDiagnostics(
                 cached=context_cached,
                 age_seconds=self.provider.write_context_age(book_id, chapter_uid),

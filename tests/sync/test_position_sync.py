@@ -687,7 +687,6 @@ async def test_position_sync_reuses_provider_shared_web_client(
 
 async def test_write_account_freshness_window_and_passive_auth_retry_once(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """首次和超出窗口时核对账号，明确认证失败后才续期并核对前后账号。"""
     import json
@@ -697,12 +696,10 @@ async def test_write_account_freshness_window_and_passive_auth_retry_once(
 
     from weread_cli.account.credentials import Credentials
     from weread_cli.sync.position_sync import PositionSync
-    from weread_cli.weread import provider as provider_module
     from weread_cli.weread.constants import GATEWAY
     from weread_cli.weread.provider import WereadProvider
 
     clock = 1000.0
-    monkeypatch.setattr(provider_module, "monotonic", lambda: clock)
 
     stamp = time.time() - 30
     cloud: dict[str, int | float] = {
@@ -765,6 +762,7 @@ async def test_write_account_freshness_window_and_passive_auth_retry_once(
         Credentials(vid="reader", skey="session", api_key="key"),
         httpx.MockTransport(respond),
         tmp_path / "resources",
+        clock=lambda: clock,
     )
     store = ProgressStore(tmp_path / "progress.sqlite3")
     document = ChapterDocument(Book("reader", "1", "书"), Chapter("2", "章"), "甲乙丙丁戊", "txt")
@@ -840,7 +838,6 @@ async def test_write_account_freshness_window_and_passive_auth_retry_once(
 
 async def test_write_context_cache_concurrent_fetch_and_3_to_4_request_budget(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """验证常态单次回传压降至 3–4 次请求、并发拉取进度与上下文、动态更新 pc 及异常/续期失效。"""
     import asyncio
@@ -850,14 +847,12 @@ async def test_write_context_cache_concurrent_fetch_and_3_to_4_request_budget(
     import httpx
 
     from weread_cli.account.credentials import Credentials
-    from weread_cli.sync import position_sync as sync_module
     from weread_cli.sync.position_sync import PositionSync
     from weread_cli.weread.chapter_protocol import encode_id
     from weread_cli.weread.constants import GATEWAY
     from weread_cli.weread.provider import WereadProvider
 
     wall_clock = time.time()
-    monkeypatch.setattr(sync_module, "time", lambda: wall_clock)
 
     book = Book("reader", "1", "书")
     doc2 = ChapterDocument(book, Chapter("2", "章二"), "甲乙丙丁戊", "txt", verified_online=False)
@@ -926,7 +921,7 @@ async def test_write_context_cache_concurrent_fetch_and_3_to_4_request_budget(
         tmp_path / "resources",
     )
     store = ProgressStore(tmp_path / "progress.sqlite3")
-    sync = PositionSync(provider, store, book)
+    sync = PositionSync(provider, store, book, clock=lambda: wall_clock)
 
     # 1. 首次写回：取消写前第二次冗余进度读取，gateway 仅写前 1 次 + 写后 1 次
     sync.record(doc2, prep2.anchor_from_source(1), updated_at=wall_clock - 10)
@@ -1028,11 +1023,11 @@ async def test_concurrent_first_writes_share_one_account_check_and_stale_retry_i
         path = request.url.path
         if path == "/api/skills/apikeyGet":
             account_checks += 1
-            await asyncio.sleep(0.02)
+            await asyncio.sleep(0)
             return httpx.Response(200, json={"apikey": "key"})
         if path == "/web/login/renewal":
             renewals += 1
-            await asyncio.sleep(0.02)
+            await asyncio.sleep(0)
             if trigger_new_read:
                 sync_ref = trigger_new_read.pop()
                 sync_ref.record(doc1, prep1.anchor_from_source(3), updated_at=stamp + 20)
@@ -1376,12 +1371,10 @@ async def test_legacy_database_stale_cross_chapter_attempt_self_heals_without_mi
     await provider.aclose()
 
 
-async def test_confirmed_write_readback_lag_rechecks_once_after_300ms_and_unknown_skips_recheck(
+async def test_confirmed_write_readback_lag_rechecks_bounded_twice_and_unknown_skips_recheck(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """写回 confirmed 首次读回未匹配时延迟 300ms 仅只读复核 1 次；unknown 不执行额外延迟复核。"""
-    import asyncio
+    """写回 confirmed 首次读回未匹配时按 (0.3s, 0.7s) 至多只读复核 2 次；unknown 不执行额外延迟复核。"""
     import json
     import time
 
@@ -1396,8 +1389,6 @@ async def test_confirmed_write_readback_lag_rechecks_once_after_300ms_and_unknow
     async def fake_sleep(delay: float) -> None:
         """记录实际延迟秒数，避免单测空等真实墙钟时间。"""
         sleeps.append(delay)
-
-    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
 
     book = Book("reader", "1", "书")
     doc = ChapterDocument(book, Chapter("2", "章"), "甲乙丙丁戊己", "txt")
@@ -1463,7 +1454,7 @@ async def test_confirmed_write_readback_lag_rechecks_once_after_300ms_and_unknow
         Credentials(vid="reader", skey="session", api_key="key"), httpx.MockTransport(respond)
     )
     store = ProgressStore(tmp_path / "progress.sqlite3")
-    sync = PositionSync(provider, store, book)
+    sync = PositionSync(provider, store, book, sleep=fake_sleep)
 
     # 1. confirmed 写回 + 首次读回未匹配 + 300ms 后第 2 次读回匹配 -> 当轮完成并保存回执，仅写 1 次
     sync.record(doc, prep.anchor_from_source(2), updated_at=stamp)
@@ -1512,7 +1503,6 @@ async def test_confirmed_write_readback_lag_rechecks_once_after_300ms_and_unknow
     assert writes == 1
     assert readbacks_after_write == 1
     assert sleeps == []
-    assert asyncio.sleep is fake_sleep
     await provider.aclose()
 
 
@@ -1521,7 +1511,6 @@ async def test_unconfirmed_and_superseded_logs_carry_sanitized_diagnostics_witho
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """未核实与放弃意图告警均含完整结构化诊断字段，绝不泄露响应值、凭据、书名、章节名或正文。"""
-    import asyncio
     import json
     import time
 
@@ -1536,9 +1525,7 @@ async def test_unconfirmed_and_superseded_logs_carry_sanitized_diagnostics_witho
     assert diagnostics.configure(level="warning")
 
     async def fast_sleep(_delay: float) -> None:
-        """避免本用例等待真实 300ms 延迟。"""
-
-    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+        """跳过读回复核真实墙钟等待。"""
 
     book = Book("reader", "b1", "隐私书名_SECRET")
     doc = ChapterDocument(book, Chapter("2", "隐私章节_SECRET"), "隐私正文甲乙丙丁戊己", "txt")
@@ -1583,7 +1570,7 @@ async def test_unconfirmed_and_superseded_logs_carry_sanitized_diagnostics_witho
         httpx.MockTransport(respond),
     )
     store = ProgressStore(tmp_path / "progress.sqlite3")
-    sync = PositionSync(provider, store, book)
+    sync = PositionSync(provider, store, book, sleep=fast_sleep)
 
     # 1. 写回 unknown（缺 succ 且含敏感值）-> sync.position.unconfirmed
     sync.record(doc, prep.anchor_from_source(4), updated_at=stamp)
@@ -1847,7 +1834,6 @@ async def test_write_context_initializes_pc_without_future_offset_and_keeps_pc_f
 
     from weread_cli.account.credentials import Credentials
     from weread_cli.storage.reading_time import TimeInterval
-    from weread_cli.sync import position_sync as sync_module
     from weread_cli.sync.position_sync import PositionSync
     from weread_cli.weread.chapter_protocol import encode_id
     from weread_cli.weread.provider import WereadProvider
@@ -1864,7 +1850,6 @@ async def test_write_context_initializes_pc_without_future_offset_and_keeps_pc_f
     }
     writes: list[dict[str, object]] = []
 
-    monkeypatch.setattr(sync_module, "time", lambda: wall[0])
     monkeypatch.setattr(time, "time", lambda: wall[0])
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -1899,7 +1884,7 @@ async def test_write_context_initializes_pc_without_future_offset_and_keeps_pc_f
         tmp_path / "cache",
     )
     store = ProgressStore(tmp_path / "progress.sqlite3")
-    sync = PositionSync(provider, store, book)
+    sync = PositionSync(provider, store, book, clock=lambda: wall[0])
 
     for index in range(6):
         saved = sync.record(doc, prep.anchor_from_source(index + 1), updated_at=wall[0] - 5)
@@ -1921,30 +1906,24 @@ async def test_write_context_initializes_pc_without_future_offset_and_keeps_pc_f
 
 async def test_same_page_lagged_readback_update_time_does_not_write_stale_receipt_or_trigger_cloud_reload(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """同页时长同步写后读回返回旧 updateTime 时不得保存陈旧回执，下轮读到新时间后正常上传而不触发云端重载。"""
-    import asyncio
     import json
 
     import httpx
 
     from weread_cli.account.credentials import Credentials
     from weread_cli.storage.reading_time import TimeInterval
-    from weread_cli.sync import position_sync as sync_module
     from weread_cli.sync.position_sync import PositionSync
     from weread_cli.weread.provider import WereadProvider
 
     async def fast_sleep(_delay: float) -> None:
         """跳过退避复核真实等待。"""
 
-    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
-
     book = Book("reader", "3300083732", "书")
     doc = ChapterDocument(book, Chapter("32", "三十二章"), "天地玄黄宇宙洪荒日月盈昃", "txt")
     prep = prepare_document(doc.source, "txt")
     wall = [1_796_268_000.0]
-    monkeypatch.setattr(sync_module, "time", lambda: wall[0])
 
     committed: dict[str, int | float] = {
         "chapterUid": 32,
@@ -1998,7 +1977,7 @@ async def test_same_page_lagged_readback_update_time_does_not_write_stale_receip
         tmp_path / "cache",
     )
     store = ProgressStore(tmp_path / "progress.sqlite3")
-    sync = PositionSync(provider, store, book)
+    sync = PositionSync(provider, store, book, clock=lambda: wall[0], sleep=fast_sleep)
 
     saved = sync.record(doc, prep.anchor_from_source(4), updated_at=wall[0])
 
@@ -2030,7 +2009,6 @@ async def test_same_page_lagged_readback_update_time_does_not_write_stale_receip
 
 async def test_same_anchor_newer_cloud_adopts_in_place_without_reload_and_uploads_reading_time(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """云端时间戳较新但章节与阅读锚点完全一致时，应原地更新本地时间与回执、不返回 remote 且继续上传 60s 时长。"""
     import json
@@ -2039,7 +2017,6 @@ async def test_same_anchor_newer_cloud_adopts_in_place_without_reload_and_upload
 
     from weread_cli.account.credentials import Credentials
     from weread_cli.storage.reading_time import TimeInterval
-    from weread_cli.sync import position_sync as sync_module
     from weread_cli.sync.position_sync import PositionSync
     from weread_cli.weread.provider import WereadProvider
 
@@ -2047,7 +2024,6 @@ async def test_same_anchor_newer_cloud_adopts_in_place_without_reload_and_upload
     doc = ChapterDocument(book, Chapter("2", "二章"), "甲乙丙丁戊己庚辛", "txt")
     prep = prepare_document(doc.source, "txt")
     wall = [1_796_268_200.0]
-    monkeypatch.setattr(sync_module, "time", lambda: wall[0])
 
     # 本地停在 offset=3、updated_at=T0；云端同样在 offset=3，但 updated_at=T0+40 且无匹配回执。
     cloud: dict[str, int | float] = {
@@ -2090,7 +2066,7 @@ async def test_same_anchor_newer_cloud_adopts_in_place_without_reload_and_upload
         tmp_path / "cache",
     )
     store = ProgressStore(tmp_path / "progress.sqlite3")
-    sync = PositionSync(provider, store, book)
+    sync = PositionSync(provider, store, book, clock=lambda: wall[0])
     sync.attach(doc)
     saved = store.save(doc, prep.anchor_from_source(3), updated_at=wall[0] - 60)
 

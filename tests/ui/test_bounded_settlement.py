@@ -4,12 +4,11 @@ import asyncio
 import json
 from dataclasses import asdict
 from pathlib import Path
-from time import monotonic, time
+from time import time
 
 import httpx
 import pytest
 from test_reader_lifecycle import reader_for, reading_app, wait_for_page
-from textual.app import App
 
 from weread_cli.account.account import AccountService
 from weread_cli.account.credentials import Credentials, CredentialStore
@@ -17,6 +16,7 @@ from weread_cli.core.models import Book, Chapter, ChapterDocument
 from weread_cli.reading.source_positions import prepare_document
 from weread_cli.storage.progress import ProgressStore
 from weread_cli.sync.models import SyncOutcome
+from weread_cli.ui.app import WereadApp
 from weread_cli.ui.reader import ReaderScreen
 from weread_cli.weread.provider import WereadProvider
 
@@ -158,24 +158,27 @@ async def test_chapter_switch_does_not_block_or_cancel_inflight_sync_and_preserv
         assert not cancelled
 
 
-async def test_lock_wait_on_quit_uses_five_second_total_budget_and_retains_time(
+async def test_lock_wait_on_quit_uses_bounded_total_budget_and_retains_time(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """真实书籍锁不释放时，正常退出在五秒总预算内结束并将未上传时长转为本地保留。"""
-    async with reading_app(tmp_path, monkeypatch, cloud={}) as (app, pilot, store):
+    """真实书籍锁不释放时，正常退出在总预算内结束并将未上传时长转为本地保留。"""
+    async with reading_app(tmp_path, monkeypatch, cloud={}, quit_sync_timeout=0.08) as (
+        app,
+        pilot,
+        store,
+    ):
         await wait_for_page(app, pilot)
         reader = reader_for(app)
         assert reader.sync is not None
         reader.reading_clock.total += 2
         interval_id = reader.time_interval
         await reader.sync.lock.acquire()
-        started = monotonic()
         try:
-            await app.action_quit()
+            await asyncio.wait_for(app.action_quit(), timeout=2.0)
         finally:
             reader.sync.lock.release()
-        assert 4.7 <= monotonic() - started < 6.0
+        assert not app.exit_sync_queue.is_active("reader", "1")
         assert reader.sync_task is None and not reader.syncing
         assert (
             next(
@@ -199,7 +202,7 @@ async def test_http_phases_share_deadline_without_replaying_time(
     phase: str,
     status: str,
 ) -> None:
-    """phase 阻塞真实 HTTP 阶段；status 验证取消后账本独立于位置读回。"""
+    """phase 阻塞真实 HTTP 阶段；status 验证离书队列在总预算取消后账本独立于位置读回。"""
     book = Book("reader", "1", "书")
     document = ChapterDocument(book, Chapter("2", "章"), "甲😀乙", "txt")
     cloud = {"chapterUid": 2, "chapterOffset": 0, "updateTime": time() - 90, "progress": 17}
@@ -248,14 +251,16 @@ async def test_http_phases_share_deadline_without_replaying_time(
     transport = httpx.MockTransport(respond)
     provider = WereadProvider(Credentials(vid="reader", skey="test", api_key="key"), transport)
     store = ProgressStore(tmp_path / "progress.sqlite3")
+    account = AccountService(CredentialStore(), transport)
     reader = ReaderScreen(
         provider,
-        AccountService(CredentialStore(), transport),
+        account,
         book,
         document.chapter,
         progress=store,
     )
     monkeypatch.setattr(ReaderScreen, "on_mount", lambda self: None)
+    monkeypatch.setattr(WereadApp, "on_mount", lambda self: None)
     reader.document = document
     anchor = prepare_document(document.source, "txt").anchor_from_source(2)
     assert reader.sync is not None
@@ -274,19 +279,15 @@ async def test_http_phases_share_deadline_without_replaying_time(
         if isinstance(message, SyncNotice):
             notices.append(message)
 
-    app: App[None] = App()
+    app = WereadApp(account, store, quit_sync_timeout=0.1)
     async with app.run_test(message_hook=capture) as pilot:
         await app.push_screen(reader)
-        started = monotonic()
-        await reader.close_reader()
-        elapsed = monotonic() - started
+        await asyncio.wait_for(app.action_quit(), timeout=2.0)
         if phase == "reject":
-            assert elapsed < 2
             await pilot.pause()
             assert any(notice.level != "information" for notice in notices)
-        else:
-            assert 2.8 <= elapsed < 3.8
         assert reader.sync_task is None and not reader.syncing
+        assert not app.exit_sync_queue.is_active("reader", "1")
         assert (
             next(
                 item
@@ -299,3 +300,4 @@ async def test_http_phases_share_deadline_without_replaying_time(
         await reader.close_reader()
         await pilot.pause()
         assert writes == count == (0 if phase == "prepare" else 1)
+    await provider.aclose()

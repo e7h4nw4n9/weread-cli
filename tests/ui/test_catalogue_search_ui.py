@@ -176,10 +176,11 @@ async def test_catalogue_vim_paging_half_paging_and_top_bottom_navigation() -> N
         assert toc.index == 34
 
 
-async def test_catalogue_debounced_case_insensitive_search_preserves_indentation_and_isolates_keys() -> (
-    None
-):
+async def test_catalogue_debounced_case_insensitive_search_preserves_indentation_and_isolates_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """目录弹窗按 / 顶部展开防抖搜索，保留缩进、隔离 q/g//、展示空态并支持 Esc 恢复当前章。"""
+    monkeypatch.setattr(SearchBar, "DEBOUNCE_SECONDS", 0.08)
     chapters = [
         Chapter("c1", "第一部分 Python 基础", level=1),
         Chapter("c2", "python 语法详解", level=2),
@@ -217,7 +218,7 @@ async def test_catalogue_debounced_case_insensitive_search_preserves_indentation
             "    进阶 Asyncio",
             "尾声",
         ]
-        await pilot.pause(SearchBar.DEBOUNCE_SECONDS + 0.12)
+        await pilot.pause(SearchBar.DEBOUNCE_SECONDS + 0.03)
         assert [str(label.content) for label in toc.query(Label)] == [
             "第一部分 Python 基础",
             "  python 语法详解",
@@ -226,9 +227,9 @@ async def test_catalogue_debounced_case_insensitive_search_preserves_indentation
 
         # 搜索框获焦时录入 q、g、/ 不关闭弹窗，正常写入输入框
         search.value = ""
-        await pilot.pause(SearchBar.DEBOUNCE_SECONDS + 0.12)
+        await pilot.pause(SearchBar.DEBOUNCE_SECONDS + 0.03)
         await pilot.press("q", "g", "/")
-        await pilot.pause(SearchBar.DEBOUNCE_SECONDS + 0.12)
+        await pilot.pause(SearchBar.DEBOUNCE_SECONDS + 0.03)
         assert app.screen is modal
         assert not dismissed
         assert search.value == "qg/"
@@ -266,6 +267,7 @@ async def test_catalogue_search_enter_and_down_jump_to_filtered_chapter_and_esca
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """阅读中搜索目录：Esc 取消不改变阅读位置，↓/Enter 切回过滤列表后回车跳到目标章首。"""
+    monkeypatch.setattr(SearchBar, "DEBOUNCE_SECONDS", 0.08)
     async with _reading_app(tmp_path, monkeypatch) as (app, pilot, store):
         screen = await _wait_for_page(app, pilot)
         previous = store.load("reader", "1")
@@ -280,7 +282,7 @@ async def test_catalogue_search_enter_and_down_jump_to_filtered_chapter_and_esca
         toc = first_modal.query_one("#toc-chapters", ListView)
         await pilot.press("/")
         await pilot.press(*"aLpHa")
-        await pilot.pause(SearchBar.DEBOUNCE_SECONDS + 0.12)
+        await pilot.pause(SearchBar.DEBOUNCE_SECONDS + 0.03)
         assert [str(label.content) for label in toc.query(Label)] == ["  Chapter Alpha"]
 
         await pilot.press("escape")
