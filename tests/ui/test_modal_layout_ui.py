@@ -108,13 +108,12 @@ async def test_login_graphical_qr_respects_max_size_resizes_and_cleans_up_on_unm
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """图形终端中二维码受最大尺寸上限约束、随窗口收缩，卸载时主动清空图像缓冲。"""
-    from textual_image._terminal import CellSize, get_cell_size
     from textual_image.renderable.tgp import Image as TGPRenderable
 
     from weread_cli.terminal import terminal
 
     monkeypatch.setattr(terminal, "Image", TGPRenderable)
-    monkeypatch.setattr(get_cell_size, "_result", CellSize(10, 20), raising=False)
+    terminal.set_terminal_cell_size(10, 20)
 
     def respond(request: httpx.Request) -> httpx.Response:
         """按 request 返回扫码 UID 并挂起轮询。"""

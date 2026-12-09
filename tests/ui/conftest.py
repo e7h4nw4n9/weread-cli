@@ -3,13 +3,21 @@
 import asyncio
 import json
 import subprocess
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
 import pytest
 from support.fake_render_worker import FakeRenderWorker
 
 from weread_cli.rendering import graphics_render
+from weread_cli.terminal import terminal
+
+
+@pytest.fixture(autouse=True)
+def terminal_cell_size_boundary() -> Iterator[None]:
+    """统一通过终端适配器公开接缝初始化并还原单元格像素缓存，避免界面测试触及私有缓存。"""
+    with terminal.override_terminal_cell_size(8, 16):
+        yield
 
 
 @pytest.fixture(autouse=True)

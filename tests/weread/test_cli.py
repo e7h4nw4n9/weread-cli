@@ -1,14 +1,19 @@
-"""通过已安装的命令入口验证用户可见行为。"""
+"""通过进程内命令运行器与最小子进程冒烟验证命令行用户可见行为。"""
 
 import os
 import re
 import subprocess
 import sys
+from importlib.metadata import version
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
+
+from weread_cli.cli import app as cli_app
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_CLI_ENV = {"NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "120"}
 
 
 def _strip_ansi(text: str) -> str:
@@ -16,13 +21,37 @@ def _strip_ansi(text: str) -> str:
     return _ANSI_ESCAPE_RE.sub("", text)
 
 
+def _isolated_subprocess_env(
+    tmp_path: Path, *, allow_color: bool = False, **extra: str
+) -> dict[str, str]:
+    """构造隔离主目录/XDG、固定列宽且默认禁用色彩的子进程环境变量，extra 可追加覆盖项。"""
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    env = {
+        **os.environ,
+        "HOME": str(home),
+        "XDG_DATA_HOME": str(home / ".local/share"),
+        "XDG_STATE_HOME": str(home / ".local/state"),
+        "XDG_CACHE_HOME": str(home / ".cache"),
+        "TERM": "dumb",
+        "COLUMNS": "120",
+    }
+    env.pop("GITHUB_ACTIONS", None)
+    env.pop("FORCE_COLOR", None)
+    if allow_color:
+        env.pop("NO_COLOR", None)
+    else:
+        env["NO_COLOR"] = "1"
+    env.update(extra)
+    return env
+
+
 def test_installed_command_shows_help_without_starting_ui() -> None:
     """帮助命令无需交互终端即可成功退出。"""
-    command = Path(sys.executable).parent / "weread"
-    result = subprocess.run([str(command), "--help"], capture_output=True, text=True, timeout=10)
+    result = CliRunner().invoke(cli_app, ["--help"], env=_CLI_ENV)
 
-    assert result.returncode == 0, result.stderr
-    stdout = _strip_ansi(result.stdout)
+    assert result.exit_code == 0, result.output
+    stdout = _strip_ansi(result.output)
     assert "微信读书" in stdout
     assert "--help" in stdout
     assert "--debug" in stdout
@@ -30,72 +59,66 @@ def test_installed_command_shows_help_without_starting_ui() -> None:
 
 
 @pytest.mark.parametrize("flag", ["--version", "-V"])
-def test_version_flag_outputs_package_version_without_native_imports(
-    tmp_path: Path, flag: str
-) -> None:
-    """flag 触发版本输出，须返回已安装版本号且不导入界面或原生排版库。"""
-    import os
-    from importlib.metadata import version
+def test_version_flag_outputs_package_version(flag: str) -> None:
+    """flag 触发版本输出，须返回已安装版本号。"""
+    result = CliRunner().invoke(cli_app, [flag], env=_CLI_ENV)
 
+    assert result.exit_code == 0, result.output
+    assert result.output.strip() == f"weread-cli {version('weread-cli')}"
+
+
+@pytest.mark.parametrize("arguments", [[], ["doctor"]])
+def test_doctor_fails_cleanly_without_interactive_terminal(
+    monkeypatch: pytest.MonkeyPatch, arguments: list[str]
+) -> None:
+    """arguments 选择启动/doctor；无交互终端时都须非零退出，不进入 TUI。"""
+
+    def fake_native_check(
+        command: list[str], *args: object, **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        """隔离 macOS 原生排版子进程，仅验证非交互终端退出路径。"""
+        return subprocess.CompletedProcess(command, 0, '{"ok": true}', "")
+
+    monkeypatch.setattr(subprocess, "run", fake_native_check)
+    result = CliRunner().invoke(cli_app, arguments, env=_CLI_ENV)
+
+    assert result.exit_code == 1
+    assert "交互式终端" in result.output
+    assert "Ghostty" in result.output
+    assert "Traceback" not in result.output
+
+
+@pytest.mark.parametrize("flag", ["--version", "--help"])
+def test_cli_lazy_imports_do_not_load_ui_or_native_libraries(tmp_path: Path, flag: str) -> None:
+    """tmp_path 提供进程级导入守卫，版本与帮助命令不得触发界面或原生排版库导入。"""
     (tmp_path / "sitecustomize.py").write_text("""
 import sys
 class DenyNative:
     def find_spec(self, fullname, path=None, target=None):
         if fullname.split('.')[0] in ('weasyprint', 'pypdfium2', 'textual_image') or fullname == 'weread_cli.ui.app':
-            raise ImportError('version imported rendering')
+            raise ImportError('cli imported rendering')
 sys.meta_path.insert(0, DenyNative())
 """)
     result = subprocess.run(
         [str(Path(sys.executable).parent / "weread"), flag],
-        env={**os.environ, "PYTHONPATH": str(tmp_path)},
+        env=_isolated_subprocess_env(tmp_path, PYTHONPATH=str(tmp_path)),
         capture_output=True,
         text=True,
         timeout=10,
     )
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == f"weread-cli {version('weread-cli')}"
+    stdout = _strip_ansi(result.stdout)
+    if flag == "--version":
+        assert stdout.strip() == f"weread-cli {version('weread-cli')}"
+    else:
+        assert "doctor" in stdout
 
 
-@pytest.mark.parametrize("arguments", [[], ["doctor"]])
-def test_doctor_fails_cleanly_without_interactive_terminal(arguments: list[str]) -> None:
-    """arguments 选择启动/doctor；无交互终端时都须非零退出，不进入 TUI。"""
-    command = Path(sys.executable).parent / "weread"
-    result = subprocess.run([str(command), *arguments], capture_output=True, text=True, timeout=30)
-    assert result.returncode == 1
-    assert "交互式终端" in result.stdout
-    assert "Ghostty" in result.stdout
-    assert "Traceback" not in result.stderr
-
-
-def test_help_does_not_import_ui_or_native_libraries(tmp_path: Path) -> None:
-    """tmp_path 提供进程级导入故障，帮助不能触发界面或排版导入。"""
-    import os
-
-    (tmp_path / "sitecustomize.py").write_text("""
-import sys
-class DenyNative:
-    def find_spec(self, fullname, path=None, target=None):
-        if fullname.split('.')[0] in ('weasyprint', 'pypdfium2', 'textual_image') or fullname == 'weread_cli.ui.app':
-            raise ImportError('help imported rendering')
-sys.meta_path.insert(0, DenyNative())
-""")
-    result = subprocess.run(
-        [str(Path(sys.executable).parent / "weread"), "--help"],
-        env={**os.environ, "PYTHONPATH": str(tmp_path)},
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    assert result.returncode == 0, result.stderr
-    assert "doctor" in _strip_ansi(result.stdout)
-
-
+@pytest.mark.macos_native
 def test_doctor_reports_native_import_failure_without_traceback(tmp_path: Path) -> None:
     """tmp_path 的进程导入钩子复现缺原生依赖，实际诊断入口须给修复办法。"""
-    import os
-
     if sys.platform != "darwin":
-        return
+        pytest.skip("原生依赖缺失引导验收针对 macOS")
     (tmp_path / "sitecustomize.py").write_text("""
 import sys
 class DenyNative:
@@ -106,7 +129,7 @@ sys.meta_path.insert(0, DenyNative())
 """)
     result = subprocess.run(
         [str(Path(sys.executable).parent / "weread"), "doctor"],
-        env={**os.environ, "PYTHONPATH": str(tmp_path)},
+        env=_isolated_subprocess_env(tmp_path, PYTHONPATH=str(tmp_path)),
         capture_output=True,
         text=True,
         timeout=30,
@@ -117,6 +140,7 @@ sys.meta_path.insert(0, DenyNative())
     assert "Traceback" not in result.stdout + result.stderr
 
 
+@pytest.mark.macos_native
 @pytest.mark.parametrize(
     ("install_source", "expected_snippet", "unexpected_snippet"),
     [
@@ -131,10 +155,8 @@ def test_doctor_tailors_native_failure_guidance_by_install_source(
     unexpected_snippet: str,
 ) -> None:
     """非源码安装入口的 doctor 故障提示应匹配其安装来源，不出现 uv 源码指引。"""
-    import os
-
     if sys.platform != "darwin":
-        return
+        pytest.skip("原生依赖缺失引导验收针对 macOS")
     (tmp_path / "sitecustomize.py").write_text("""
 import sys
 class DenyNative:
@@ -145,11 +167,11 @@ sys.meta_path.insert(0, DenyNative())
 """)
     result = subprocess.run(
         [str(Path(sys.executable).parent / "weread"), "doctor"],
-        env={
-            **os.environ,
-            "PYTHONPATH": str(tmp_path),
-            "WEREAD_CLI_INSTALL_SOURCE": install_source,
-        },
+        env=_isolated_subprocess_env(
+            tmp_path,
+            PYTHONPATH=str(tmp_path),
+            WEREAD_CLI_INSTALL_SOURCE=install_source,
+        ),
         capture_output=True,
         text=True,
         timeout=30,
@@ -164,8 +186,6 @@ def test_render_environment_includes_custom_homebrew_lib_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """render_environment 应优先合并自定义 Homebrew 库路径并去重。"""
-    import os
-
     from weread_cli.rendering.graphics_render import render_environment
 
     custom_lib = tmp_path / "custom-lib"
@@ -184,10 +204,9 @@ def test_render_environment_includes_custom_homebrew_lib_paths(
     assert entries.count(str(custom_lib)) == 1
 
 
+@pytest.mark.macos_native
 def test_doctor_reports_missing_chinese_glyphs(tmp_path: Path) -> None:
     """tmp_path 提供空 Fontconfig，真实 Pango 字形检查不能把方框当作中文成功。"""
-    import os
-
     if sys.platform != "darwin":
         pytest.skip("中文排版验收针对 macOS")
     configuration = tmp_path / "fonts.conf"
@@ -199,7 +218,7 @@ def test_doctor_reports_missing_chinese_glyphs(tmp_path: Path) -> None:
         capture_output=True,
         text=True,
         timeout=30,
-        env={**os.environ, "FONTCONFIG_FILE": str(configuration)},
+        env=_isolated_subprocess_env(tmp_path, FONTCONFIG_FILE=str(configuration)),
     )
     assert result.returncode == 1
     assert "中文字符的字形" in result.stdout and "字体册" in result.stdout
@@ -226,16 +245,17 @@ def test_successful_startup_is_silent(
 @pytest.mark.parametrize("arguments", [["--help"], ["doctor", "--help"], ["logout", "--help"]])
 def test_commands_expose_log_level_help(arguments: list[str]) -> None:
     """根命令及子命令帮助均展示 --log-level 选项。"""
-    command = Path(sys.executable).parent / "weread"
-    result = subprocess.run([str(command), *arguments], capture_output=True, text=True, timeout=10)
-    assert result.returncode == 0, result.stderr
-    assert "--log-level" in _strip_ansi(result.stdout)
+    result = CliRunner().invoke(cli_app, arguments, env=_CLI_ENV)
+    assert result.exit_code == 0, result.output
+    assert "--log-level" in _strip_ansi(result.output)
 
 
-def test_help_output_contains_options_under_github_actions_ansi() -> None:
+def test_help_output_contains_options_under_github_actions_ansi(tmp_path: Path) -> None:
     """CI 强制彩色输出使 Rich 给选项加 ANSI 转义时，去转义后的帮助文本仍完整包含选项名。"""
     command = Path(sys.executable).parent / "weread"
-    env = {**os.environ, "GITHUB_ACTIONS": "true", "TERM": "xterm-256color"}
+    env = _isolated_subprocess_env(
+        tmp_path, allow_color=True, GITHUB_ACTIONS="true", TERM="xterm-256color"
+    )
     result = subprocess.run(
         [str(command), "--help"], env=env, capture_output=True, text=True, timeout=10
     )
@@ -256,12 +276,10 @@ def test_help_output_contains_options_under_github_actions_ansi() -> None:
 )
 def test_invalid_log_level_exits_cleanly_without_traceback(arguments: list[str]) -> None:
     """非法 --log-level 以中文提示非零退出，不打印 traceback。"""
-    command = Path(sys.executable).parent / "weread"
-    result = subprocess.run([str(command), *arguments], capture_output=True, text=True, timeout=10)
-    assert result.returncode != 0
-    combined = result.stdout + result.stderr
-    assert "日志等级" in combined
-    assert "Traceback" not in combined
+    result = CliRunner().invoke(cli_app, arguments, env=_CLI_ENV)
+    assert result.exit_code != 0
+    assert "日志等级" in result.output
+    assert "Traceback" not in result.output
 
 
 @pytest.mark.parametrize(
@@ -279,9 +297,6 @@ def test_doctor_supports_parent_and_subcommand_log_level(
     expected_level: str,
 ) -> None:
     """arguments 覆盖父级与子命令参数位置，验证生效等级并记录 startup.doctor。"""
-    from typer.testing import CliRunner
-
-    from weread_cli.cli import app
     from weread_cli.core import diagnostics
     from weread_cli.terminal import startup
 
@@ -291,7 +306,7 @@ def test_doctor_supports_parent_and_subcommand_log_level(
     )
     monkeypatch.setattr(startup, "check_environment", lambda: report)
 
-    result = CliRunner().invoke(app, arguments)
+    result = CliRunner().invoke(cli_app, arguments, env=_CLI_ENV)
     assert result.exit_code == 0, result.output
     assert diagnostics.current_level_name() == expected_level
     content = (tmp_path / ".local/state/weread-cli/weread.log").read_text()
@@ -302,17 +317,14 @@ def test_logout_logs_info_when_log_level_info(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """logout 支持 --log-level 并在 info 级别记录 account.logout。"""
-    from typer.testing import CliRunner
-
     from weread_cli.account.credentials import CredentialStore
-    from weread_cli.cli import app
     from weread_cli.core import diagnostics
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     store = CredentialStore()
     monkeypatch.setattr(CredentialStore, "system", classmethod(lambda cls: store))
 
-    result = CliRunner().invoke(app, ["logout", "--log-level", "info"])
+    result = CliRunner().invoke(cli_app, ["logout", "--log-level", "info"], env=_CLI_ENV)
     assert result.exit_code == 0, result.output
     assert diagnostics.current_level_name() == "info"
     content = (tmp_path / ".local/state/weread-cli/weread.log").read_text()

@@ -1,7 +1,9 @@
 """浏览器元数据及会话标识在外部边界验证。"""
 
 import json
+import plistlib
 import subprocess
+from pathlib import Path
 
 import httpx
 import pytest
@@ -10,7 +12,11 @@ from test_credentials import MemoryKeyring
 from typer.testing import CliRunner
 
 from weread_cli.account.auth import LoginAttempt
-from weread_cli.account.browser_identity import browser_user_agent, detect_browser_identity
+from weread_cli.account.browser_identity import (
+    FALLBACK_USER_AGENT,
+    browser_user_agent,
+    detect_browser_identity,
+)
 from weread_cli.account.credentials import Credentials, CredentialStore
 from weread_cli.cli import app as cli
 from weread_cli.weread.client import create_web_client
@@ -38,16 +44,24 @@ def test_default_browser_metadata(
     assert not identity.warning
 
 
-def test_browser_query_failure_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
-    """系统查询失败仍可使用明确标识，不吞成未识别设备。"""
+def test_browser_query_failure_falls_back(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """系统查询失败且无本地浏览器配置时回退至固定兼容标识，不读取宿主机真实安装信息。"""
 
     def fail(*args: object, **kwargs: object) -> None:
         """模拟系统接口不可用。"""
         raise OSError("unavailable")
 
     monkeypatch.setattr(subprocess, "run", fail)
-    assert "Chrome/" in detect_browser_identity().user_agent
-    assert detect_browser_identity().warning
+    missing_plist = tmp_path / "missing-chrome-info.plist"
+    identity = detect_browser_identity(chrome_plist=missing_plist)
+    assert identity.user_agent == FALLBACK_USER_AGENT
+    assert identity.warning
+
+    custom_plist = tmp_path / "Info.plist"
+    custom_plist.write_bytes(plistlib.dumps({"CFBundleShortVersionString": "142.0.7000.1"}))
+    from_plist = detect_browser_identity(chrome_plist=custom_plist)
+    assert "Chrome/142.0.0.0" in from_plist.user_agent
+    assert from_plist.warning
 
 
 async def test_login_and_restart_keep_the_same_identity() -> None:
@@ -144,14 +158,14 @@ def test_cli_reports_keychain_delete_failure(monkeypatch: pytest.MonkeyPatch) ->
     ],
 )
 def test_unsupported_or_incomplete_browser_metadata_falls_back(
-    monkeypatch: pytest.MonkeyPatch, metadata: dict[str, str]
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, metadata: dict[str, str]
 ) -> None:
-    """metadata 是系统边界返回；不可识别时明确提示并继续。"""
+    """metadata 是系统边界返回；不可识别时注入缺失路径避免读取宿主机，明确提示并回退。"""
 
     def query(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
         """模拟缺失字段或不支持的浏览器。"""
         return subprocess.CompletedProcess([], 0, json.dumps(metadata))
 
     monkeypatch.setattr(subprocess, "run", query)
-    identity = detect_browser_identity()
-    assert identity.warning and "Chrome/" in identity.user_agent
+    identity = detect_browser_identity(chrome_plist=tmp_path / "missing-chrome-info.plist")
+    assert identity.warning and identity.user_agent == FALLBACK_USER_AGENT

@@ -9,7 +9,6 @@ from pathlib import Path
 import httpx
 import pytest
 from textual.pilot import Pilot
-from textual_image._terminal import CellSize, get_cell_size
 from textual_image.renderable.tgp import Image as TGPRenderable
 
 from weread_cli.account.account import AccountService
@@ -52,7 +51,6 @@ async def reading_app(
     """tmp_path 隔离数据库；cloud/gate 控制云端响应和迟到返回时序。"""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(terminal, "Image", TGPRenderable)
-    monkeypatch.setattr(get_cell_size, "_result", CellSize(8, 16), raising=False)
     fixture = json.loads((Path(__file__).parents[1] / "fixtures/chapter.json").read_text())
     uids = {encode_id(str(uid)): uid for uid in (2, 3, 4)}
 

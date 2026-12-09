@@ -173,8 +173,6 @@ def _native_dependency_guidance(kind: Literal["render", "exec"]) -> str:
 
 def initialize_graphics(terminal: TerminalProbe) -> None:
     """使用 terminal 实测结果初始化固定版本图像组件，必须在导入 TUI 前调用。"""
-    from textual_image._terminal import CellSize, get_cell_size
-
     # 0.13.2 在导入时检查 __stdout__.isatty 并自动查询。仅初始化期间关闭该路径，
     # 随即恢复句柄并使用已验证协议；不改变实际 stdout/stdin，也不修改终端配置。
     output = sys.__stdout__
@@ -184,12 +182,16 @@ def initialize_graphics(terminal: TerminalProbe) -> None:
     finally:
         setattr(sys, "__stdout__", output)  # noqa: B010
 
-    setattr(get_cell_size, "_result", CellSize(terminal.cell_width, terminal.cell_height))  # noqa: B010
     renderable.Image = (
         renderable.TGPImage if terminal.protocol == "kitty" else renderable.SixelImage
     )
 
-    from weread_cli.terminal.terminal import patch_tgp_cleanup, set_terminal_colors
+    from weread_cli.terminal.terminal import (
+        patch_tgp_cleanup,
+        set_terminal_cell_size,
+        set_terminal_colors,
+    )
 
+    set_terminal_cell_size(terminal.cell_width, terminal.cell_height)
     patch_tgp_cleanup()
     set_terminal_colors(terminal.foreground, terminal.background)

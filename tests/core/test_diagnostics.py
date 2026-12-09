@@ -119,3 +119,23 @@ def test_log_level_filtering_and_safe_metadata(
     assert stages == expected_stages
     err_record = next(record for record in records if record["stage"] == "s.err")
     assert err_record["status_code"] == 502 and err_record["exception"] == "ValueError"
+
+
+def test_reset_closes_handlers_and_restores_default_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """reset 必须关闭既有文件句柄、恢复仅含 NullHandler 与默认告警等级，并清零一次性告警标记。"""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    assert diagnostics.configure(level="debug")
+    assert diagnostics.current_level_name() == "debug"
+    file_handler = diagnostics.logger.handlers[0]
+    assert isinstance(file_handler, logging.handlers.RotatingFileHandler)
+    monkeypatch.setattr(diagnostics, "_warned", True)
+
+    diagnostics.reset()
+
+    assert file_handler.stream is None
+    assert len(diagnostics.logger.handlers) == 1
+    assert isinstance(diagnostics.logger.handlers[0], logging.NullHandler)
+    assert diagnostics.current_level_name() == "warning"
+    assert diagnostics._warned is False

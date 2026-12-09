@@ -11,7 +11,6 @@ import pytest
 from textual.app import App
 from textual.pilot import Pilot
 from textual.widgets import Label, ListView, Static
-from textual_image._terminal import CellSize, get_cell_size
 from textual_image.renderable.tgp import Image as TGPRenderable
 
 from weread_cli.account.account import AccountService
@@ -52,7 +51,6 @@ async def _reading_app(
     """使用 tmp_path 与 monkeypatch 隔离环境，构造可打开图形页与目录的完整阅读应用。"""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(terminal, "Image", TGPRenderable)
-    monkeypatch.setattr(get_cell_size, "_result", CellSize(8, 16), raising=False)
     fixture = json.loads((Path(__file__).parents[1] / "fixtures/chapter.json").read_text())
     uids = {encode_id(str(uid)): uid for uid in (2, 3, 4)}
 

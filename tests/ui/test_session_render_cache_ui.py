@@ -14,7 +14,6 @@ import pytest
 from PIL import Image
 from support.fake_render_worker import FakeRenderWorker, track_fake_workers
 from textual.pilot import Pilot
-from textual_image._terminal import CellSize, get_cell_size
 from textual_image.renderable.tgp import Image as TGPRenderable
 
 from weread_cli.account.account import AccountService
@@ -168,7 +167,6 @@ async def open_reading_session(
     """隔离主目录、图形终端能力与预取延迟并进入测试书籍；可选注入自定义渲染执行器工厂。"""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(terminal, "Image", TGPRenderable)
-    monkeypatch.setattr(get_cell_size, "_result", CellSize(8, 16), raising=False)
     monkeypatch.setattr(ReaderScreen, "PREFETCH_DELAY_SECONDS", delay)
     app = WereadApp(
         AccountService(scenario.credentials, httpx.MockTransport(scenario.respond)),

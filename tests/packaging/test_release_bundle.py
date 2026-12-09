@@ -184,14 +184,10 @@ def test_assemble_bundle_archive_creates_verifiable_tarball_and_sha256(tmp_path:
     assert archive_path.name == "weread-cli-0.1.0-macos-arm64.tar.gz"
     assert sha_path.name == "weread-cli-0.1.0-macos-arm64.tar.gz.sha256"
 
-    check = subprocess.run(
-        ["shasum", "-a", "256", "-c", sha_path.name],
-        cwd=archive_path.parent,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert check.returncode == 0, check.stderr
+    sha_line = sha_path.read_text(encoding="utf-8").strip()
+    expected_digest, expected_name = sha_line.split(None, 1)
+    assert expected_name.lstrip("*") == archive_path.name
+    assert expected_digest == _sha256(archive_path)
 
     prefix = "weread-cli-0.1.0-macos-arm64"
     with tarfile.open(archive_path, "r:gz") as tar:
@@ -214,6 +210,7 @@ def test_assemble_bundle_archive_creates_verifiable_tarball_and_sha256(tmp_path:
         assert os.path.basename(archive_path) in sha_path.read_text(encoding="utf-8")
 
 
+@pytest.mark.macos_native
 def test_install_and_uninstall_scripts_end_to_end_offline(tmp_path: Path) -> None:
     """在隔离 HOME 中实测 install.sh / uninstall.sh 的离线安装、防篡改、保留数据与防误删边界。"""
     if sys.platform != "darwin":

@@ -1,5 +1,7 @@
 """隔离已锁版本的图像协议及终端像素尺寸查询。"""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from textual.geometry import Size
@@ -30,12 +32,36 @@ patch_tgp_cleanup()
 
 
 _terminal_colors = ("#000000", "#ffffff")
+_UNSET = object()
 
 
 def set_terminal_colors(foreground: str, background: str) -> None:
     """缓存启动探测所得 foreground/background；不在 TUI 运行中再次读取终端。"""
     global _terminal_colors
     _terminal_colors = foreground, background
+
+
+def set_terminal_cell_size(width: int, height: int) -> None:
+    """显式设置终端单元格像素尺寸缓存；用于启动初始化与测试边界隔离。"""
+    if width <= 0 or height <= 0:
+        raise ValueError("单元格像素尺寸必须为正整数")
+    # textual-image 0.13.2 的所有图像控件共享此缓存，兼容操作集中于本模块。
+    setattr(get_cell_size, "_result", CellSize(width, height))  # noqa: B010
+
+
+@contextmanager
+def override_terminal_cell_size(width: int, height: int) -> Iterator[None]:
+    """临时覆写终端单元格像素尺寸缓存，退出作用域时还原既有缓存状态。"""
+    previous = getattr(get_cell_size, "_result", _UNSET)
+    set_terminal_cell_size(width, height)
+    try:
+        yield
+    finally:
+        if previous is _UNSET:
+            if hasattr(get_cell_size, "_result"):
+                delattr(get_cell_size, "_result")
+        else:
+            setattr(get_cell_size, "_result", previous)  # noqa: B010
 
 
 @dataclass(frozen=True)
@@ -77,6 +103,5 @@ def refresh_terminal_capabilities(
     cell = CellSize(pixel_width // columns, pixel_height // rows)
     if min(cell) <= 0:
         return None
-    # textual-image 0.13.2 的所有图像控件共享此缓存，兼容操作集中于本模块。
-    setattr(get_cell_size, "_result", cell)  # noqa: B010
+    set_terminal_cell_size(cell.width, cell.height)
     return TerminalCapabilities(cell.width, cell.height, has_graphics_protocol(), *_terminal_colors)

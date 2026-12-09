@@ -8,7 +8,6 @@ from pathlib import Path
 import httpx
 import pytest
 from PIL import Image
-from textual_image._terminal import CellSize, get_cell_size
 from textual_image.renderable.tgp import Image as TGPRenderable
 
 from weread_cli.account.account import AccountService
@@ -76,7 +75,6 @@ async def test_app_closes_provider_http_pools_on_quit_logout_and_session_expiry(
     """lifecycle_event 覆盖阅读页退出、书架退出、退出登录与会话失效重建；四条路径均显式释放旧数据提供者连接池。"""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(terminal, "Image", TGPRenderable)
-    monkeypatch.setattr(get_cell_size, "_result", CellSize(8, 16), raising=False)
 
     fixture = json.loads((Path(__file__).parents[1] / "fixtures/chapter.json").read_text())
     picture = io.BytesIO()
@@ -211,7 +209,6 @@ async def test_app_resume_reading_closes_standalone_provider_on_leaving_book(
     """会话失效后经 resume_reading 恢复阅读时创建的独立 WereadProvider，在按 Esc 离书返回书架时必须释放连接池。"""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(terminal, "Image", TGPRenderable)
-    monkeypatch.setattr(get_cell_size, "_result", CellSize(8, 16), raising=False)
 
     fixture = json.loads((Path(__file__).parents[1] / "fixtures/chapter.json").read_text())
     expired = False

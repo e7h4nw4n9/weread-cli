@@ -11,7 +11,6 @@ import httpx
 import pytest
 from PIL import Image as PillowImage
 from textual.app import App
-from textual_image._terminal import CellSize, get_cell_size
 from textual_image.renderable.tgp import Image as TGPRenderable
 
 from weread_cli.account.account import AccountService
@@ -28,7 +27,6 @@ def graphical_terminal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """tmp_path/monkeypatch 仅隔离实际终端能力、单元格像素与用户缓存目录。"""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(terminal, "Image", TGPRenderable)
-    monkeypatch.setattr(get_cell_size, "_result", CellSize(8, 16), raising=False)
 
 
 def sample() -> dict[str, Any]:

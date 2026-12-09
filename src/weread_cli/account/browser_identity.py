@@ -1,13 +1,16 @@
 """只查询 macOS 默认浏览器元数据，不启动浏览器。"""
 
 import json
+import plistlib
 import subprocess
 from dataclasses import dataclass
+from pathlib import Path
 
 FALLBACK_USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
 )
+DEFAULT_CHROME_PLIST = Path("/Applications/Google Chrome.app/Contents/Info.plist")
 
 
 @dataclass(frozen=True)
@@ -35,8 +38,8 @@ def browser_user_agent(bundle_id: str, version: str) -> str:
     raise ValueError("默认浏览器暂不支持")
 
 
-def detect_browser_identity() -> BrowserIdentity:
-    """查询默认 HTTPS 应用，失败时读取本机 Chrome 版本或使用兼容标识。"""
+def detect_browser_identity(*, chrome_plist: Path | None = None) -> BrowserIdentity:
+    """查询默认 HTTPS 应用，失败时读取 chrome_plist（默认本机 Chrome Info.plist）或回退兼容标识。"""
     script = """ObjC.import('AppKit');
     var url = $.NSWorkspace.sharedWorkspace.URLForApplicationToOpenURL($.NSURL.URLWithString('https://weread.qq.com'));
     if (!url || url.isNil()) { throw Error('No default browser'); }
@@ -53,14 +56,10 @@ def detect_browser_identity() -> BrowserIdentity:
         data = json.loads(result.stdout)
         return BrowserIdentity(browser_user_agent(data["id"], data["version"]))
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
-        import plistlib
-        from pathlib import Path
-
+        plist_path = DEFAULT_CHROME_PLIST if chrome_plist is None else chrome_plist
         user_agent = FALLBACK_USER_AGENT
         try:
-            data = plistlib.loads(
-                Path("/Applications/Google Chrome.app/Contents/Info.plist").read_bytes()
-            )
+            data = plistlib.loads(plist_path.read_bytes())
             user_agent = browser_user_agent("com.google.Chrome", data["CFBundleShortVersionString"])
         except (OSError, ValueError, KeyError, TypeError):
             pass

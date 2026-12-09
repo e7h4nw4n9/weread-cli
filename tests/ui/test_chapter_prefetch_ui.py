@@ -12,7 +12,6 @@ import httpx
 import pytest
 from PIL import Image
 from textual.pilot import Pilot
-from textual_image._terminal import CellSize, get_cell_size
 from textual_image.renderable.tgp import Image as TGPRenderable
 
 from weread_cli.account.account import AccountService
@@ -182,10 +181,12 @@ async def open_book(
     *,
     delay: float = 0.05,
 ) -> AsyncIterator[tuple[WereadApp, Pilot[None]]]:
-    """隔离主目录与终端能力，按 delay 设定预取防抖并打开测试书籍。"""
+    """隔离主目录、XDG 目录与终端能力，按 delay 设定预取防抖并打开测试书籍。"""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / ".local/share"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / ".local/state"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / ".cache"))
     monkeypatch.setattr(terminal, "Image", TGPRenderable)
-    monkeypatch.setattr(get_cell_size, "_result", CellSize(8, 16), raising=False)
     monkeypatch.setattr(ReaderScreen, "PREFETCH_DELAY_SECONDS", delay)
     app = WereadApp(
         AccountService(scenario.credentials, httpx.MockTransport(scenario.respond)), scenario.store

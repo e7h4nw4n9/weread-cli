@@ -8,7 +8,6 @@ import httpx
 import pytest
 from textual.app import App
 from textual.pilot import Pilot
-from textual_image._terminal import CellSize, get_cell_size
 
 from weread_cli.account.credentials import Credentials
 from weread_cli.core.models import Book, Chapter, ChapterDocument
@@ -21,10 +20,8 @@ from weread_cli.weread.provider import WereadProvider
 @pytest.fixture
 async def continuous_view(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> AsyncIterator[tuple[App[None], Pilot[None], GraphicsScreen, ProgressStore]]:
-    """tmp_path 隔离真缓存/进度；monkeypatch 仅指定终端单元格像素，正文与分页真实。"""
-    monkeypatch.setattr(get_cell_size, "_result", CellSize(8, 16), raising=False)
+    """tmp_path 隔离真缓存/进度。"""
     provider = WereadProvider(
         Credentials(vid="reader", skey="session"),
         httpx.MockTransport(lambda request: httpx.Response(200, json={})),

@@ -8,9 +8,8 @@ from typing import Any
 
 import httpx
 import pytest
-from keyring.backends.macOS import Keyring
 
-from weread_cli.account.credentials import Credentials
+from weread_cli.account.credentials import Credentials, CredentialStore
 from weread_cli.weread.chapter_protocol import encode_id
 from weread_cli.weread.client import create_web_client
 
@@ -106,13 +105,9 @@ async def test_book_preparation_preserves_native_page_context(
         return original_client(**kwargs)
 
     monkeypatch.setattr(httpx, "AsyncClient", client)
-    monkeypatch.setattr(
-        Keyring,
-        "get_password",
-        lambda *args: json.dumps(
-            {"vid": "reader", "skey": "synthetic-session", "api_key": "test-key"}
-        ),
-    )
+    store = CredentialStore()
+    store.save(Credentials(vid="reader", skey="synthetic-session", api_key="test-key"))
+    monkeypatch.setattr(CredentialStore, "system", classmethod(lambda cls: store))
     answers = iter(["1", "2"] if select_chapter else ["1"])
     monkeypatch.setattr(builtins, "input", lambda _: next(answers))
     namespace = runpy.run_path(str(Path(__file__).parents[2] / "scripts/cloud_probe.py"))

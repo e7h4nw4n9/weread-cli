@@ -55,6 +55,7 @@ markers = [
 [tool.mypy]
 files = ["src", "tests", "scripts"]
 mypy_path = ["src", "tests"]
+exclude = ["^tests/conftest\\.py$"]
 strict = true
 
 [tool.ruff]

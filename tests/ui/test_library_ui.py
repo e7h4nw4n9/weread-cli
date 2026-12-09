@@ -8,7 +8,6 @@ import httpx
 import pytest
 from textual.app import App
 from textual.widgets import ListItem, Static
-from textual_image._terminal import CellSize, get_cell_size
 from textual_image.renderable.tgp import Image as TGPRenderable
 
 from weread_cli.account.account import AccountService
@@ -26,7 +25,6 @@ def graphical_terminal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """仅隔离终端系统能力和真实用户缓存目录。"""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(terminal, "Image", TGPRenderable)
-    monkeypatch.setattr(get_cell_size, "_result", CellSize(8, 16), raising=False)
 
 
 async def test_selecting_book_opens_reading_without_a_catalogue_pane() -> None:

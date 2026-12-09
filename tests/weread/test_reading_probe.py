@@ -8,9 +8,8 @@ from typing import Any
 
 import httpx
 import pytest
-from keyring.backends.macOS import Keyring
 
-from weread_cli.account.credentials import Credentials
+from weread_cli.account.credentials import Credentials, CredentialStore
 from weread_cli.core.models import Book, Chapter, ChapterDocument
 from weread_cli.weread.chapter_protocol import encode_id
 from weread_cli.weread.client import create_web_client
@@ -138,7 +137,7 @@ async def test_old_attempt_is_archived_only_after_explicit_keep_without_cloud_re
         json.dumps({"position_only_write": {"status": "unknown"}})
     )
     monkeypatch.setattr(builtins, "input", lambda _: answer)
-    monkeypatch.setattr(Keyring, "get_password", lambda *args: None)
+    monkeypatch.setattr(CredentialStore, "system", classmethod(lambda cls: CredentialStore()))
     if answer:
         with pytest.raises(ValueError, match="请先运行 weread"):
             await namespace["verify"](False)

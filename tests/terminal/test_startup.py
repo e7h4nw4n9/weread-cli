@@ -97,6 +97,7 @@ def test_silent_terminal_times_out_and_restores_input_mode() -> None:
         os.close(slave)
 
 
+@pytest.mark.macos_native
 @pytest.mark.parametrize("complete", [True, False])
 def test_doctor_uses_real_terminal_replies_and_native_render(complete: bool) -> None:
     """complete 控制颜色能力缺失；实际 CLI 子进程必须根据回复决定成功或修复提示。"""

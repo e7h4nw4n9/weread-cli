@@ -12,7 +12,6 @@ from time import monotonic, time
 import httpx
 import pytest
 from textual.pilot import Pilot
-from textual_image._terminal import CellSize, get_cell_size
 from textual_image.renderable.tgp import Image as TGPRenderable
 
 from weread_cli.account.account import AccountService
@@ -146,7 +145,6 @@ async def sync_app(
     """tmp_path 隔离真实文件，monkeypatch 仅设置测试终端，server 为外部 HTTP。"""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(terminal, "Image", TGPRenderable)
-    monkeypatch.setattr(get_cell_size, "_result", CellSize(8, 16), raising=False)
     credentials = CredentialStore()
     credentials.save(Credentials(vid="reader", skey="session", api_key="key"))
     store = ProgressStore(tmp_path / "progress.sqlite3")

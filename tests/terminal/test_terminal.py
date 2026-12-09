@@ -56,3 +56,25 @@ def test_tgp_cleanup_sends_spec_compliant_delete_and_frees_image_data(
 
     assert renderable.terminal_image_id is None
     assert sent == [{"a": "d", "d": "I", "i": 123456, "q": 2}]
+
+
+def test_set_and_override_terminal_cell_size_restores_previous_state() -> None:
+    """公开单元格尺寸接缝应更新能力缓存、拒绝非法值并在退出覆写作用域后还原原状态。"""
+    with terminal.override_terminal_cell_size(8, 16):
+        caps = terminal.terminal_capabilities()
+        assert (caps.cell_width, caps.cell_height) == (8, 16)
+
+        with terminal.override_terminal_cell_size(10, 20):
+            inner = terminal.terminal_capabilities()
+            assert (inner.cell_width, inner.cell_height) == (10, 20)
+            terminal.set_terminal_cell_size(12, 24)
+            updated = terminal.terminal_capabilities()
+            assert (updated.cell_width, updated.cell_height) == (12, 24)
+
+        restored = terminal.terminal_capabilities()
+        assert (restored.cell_width, restored.cell_height) == (8, 16)
+
+    with pytest.raises(ValueError):
+        terminal.set_terminal_cell_size(0, 16)
+    with pytest.raises(ValueError):
+        terminal.set_terminal_cell_size(8, -1)

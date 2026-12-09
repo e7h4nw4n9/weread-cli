@@ -16,7 +16,6 @@ from test_decoupled_reader_sync_ui import (
     wait_for_chapter,
 )
 from textual.pilot import Pilot
-from textual_image._terminal import CellSize, get_cell_size
 from textual_image.renderable.tgp import Image as TGPRenderable
 
 from weread_cli.account.account import AccountService
@@ -173,7 +172,6 @@ async def exit_sync_app(
     """通过 tmp_path 与 monkeypatch 隔离本机状态，结合 server 启动带有两本书书架的真实 WereadApp。"""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(terminal, "Image", TGPRenderable)
-    monkeypatch.setattr(get_cell_size, "_result", CellSize(8, 16), raising=False)
     monkeypatch.setattr(ReaderScreen, "PREFETCH_DELAY_SECONDS", 5.0)
     credentials = CredentialStore()
     credentials.save(Credentials(vid="reader", skey="session", api_key="key"))

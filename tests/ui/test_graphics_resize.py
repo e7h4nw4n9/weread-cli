@@ -12,7 +12,6 @@ from PIL import Image
 from textual import events
 from textual.app import App
 from textual.pilot import Pilot
-from textual_image._terminal import CellSize, get_cell_size
 
 from weread_cli.account.credentials import Credentials
 from weread_cli.core.models import Book, Chapter, ChapterDocument
@@ -24,10 +23,9 @@ from weread_cli.weread.provider import WereadProvider
 
 @pytest.fixture
 async def reading_view(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> AsyncIterator[tuple[App[None], Pilot[None], GraphicsScreen]]:
-    """tmp_path 隔离资源；monkeypatch 固定终端像素缓存，HTTP 使用测试响应。"""
-    monkeypatch.setattr(get_cell_size, "_result", CellSize(8, 16), raising=False)
+    """tmp_path 隔离资源，HTTP 使用测试响应。"""
     transport = httpx.MockTransport(lambda request: httpx.Response(200, json={}))
     app = App[None]()
     provider = WereadProvider(
@@ -80,7 +78,8 @@ async def test_pixel_density_change_with_same_grid_updates_page_and_image_cache(
     area = screen.query_one("#graphics-page").content_size
     with Image.open(path) as image:
         assert image.size == (1600, area.height * 40)
-    assert get_cell_size() == CellSize(20, 40)
+    caps = terminal.terminal_capabilities()
+    assert (caps.cell_width, caps.cell_height) == (20, 40)
 
 
 async def test_pixel_size_poll_detects_changes_without_resize_event(
@@ -97,7 +96,8 @@ async def test_pixel_size_poll_detects_changes_without_resize_event(
     area = screen.query_one("#graphics-page").content_size
     with Image.open(path) as image:
         assert image.size == (960, area.height * 24)
-    assert get_cell_size() == CellSize(12, 24)
+    caps = terminal.terminal_capabilities()
+    assert (caps.cell_width, caps.cell_height) == (12, 24)
 
 
 async def test_rapid_settings_only_launch_final_render(
@@ -307,7 +307,6 @@ async def test_resize_and_pixel_poll_during_dismiss_unmount_window_do_not_rerend
     close_action: str,
 ) -> None:
     """tmp_path/monkeypatch 隔离环境，close_action 覆盖返回/切章/强刷/边界翻章；关闭后卸载窗口期尺寸回调不重启渲染。"""
-    monkeypatch.setattr(get_cell_size, "_result", CellSize(8, 16), raising=False)
     transport = httpx.MockTransport(lambda request: httpx.Response(200, json={}))
     app = App[None]()
     provider = WereadProvider(

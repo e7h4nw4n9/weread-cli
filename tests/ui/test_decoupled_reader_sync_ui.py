@@ -13,7 +13,6 @@ import httpx
 import pytest
 from textual.pilot import Pilot
 from textual.widgets import Static
-from textual_image._terminal import CellSize, get_cell_size
 from textual_image.renderable.tgp import Image as TGPRenderable
 
 from weread_cli.account.account import AccountService
@@ -180,7 +179,6 @@ async def open_reader_app(
     """通过 tmp_path 与 monkeypatch 隔离本机状态，用 server 启动真实应用并按 prefetch_delay 设定预取延迟。"""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(terminal, "Image", TGPRenderable)
-    monkeypatch.setattr(get_cell_size, "_result", CellSize(8, 16), raising=False)
     monkeypatch.setattr(ReaderScreen, "PREFETCH_DELAY_SECONDS", prefetch_delay)
     credentials = CredentialStore()
     credentials.save(Credentials(vid="reader", skey="session", api_key="key"))

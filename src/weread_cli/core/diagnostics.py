@@ -73,6 +73,19 @@ class _SafeRotatingHandler(RotatingFileHandler):
         _warn_once()
 
 
+def reset() -> None:
+    """关闭并清理全局诊断日志句柄，恢复默认等级、NullHandler 与一次性告警标记。"""
+    global _warned
+    for previous in list(logger.handlers):
+        logger.removeHandler(previous)
+        with suppress(Exception):
+            previous.close()
+    logger.addHandler(logging.NullHandler())
+    logger.setLevel(logging.NOTSET)
+    logger.propagate = False
+    _warned = False
+
+
 def configure(debug: bool = False, *, level: str | int | None = None) -> bool:
     """按 debug 与显式 level 配置日志；目录不可写时返回失败，不影响阅读。"""
     resolved = resolve_log_level(debug=debug, level=level)

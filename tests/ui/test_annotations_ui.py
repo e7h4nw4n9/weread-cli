@@ -355,7 +355,6 @@ async def test_repeated_annotation_popups_do_not_leak_kitty_storage_or_evict_boo
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """按 Ghostty graphics_command.zig 语义模拟有界图像存储；反复开关双字母弹窗不得泄漏或淘汰当前书页。"""
-    from textual_image._terminal import CellSize, get_cell_size
     from textual_image.renderable import tgp as tgp_mod
     from textual_image.widget import TGPImage
 
@@ -366,7 +365,6 @@ async def test_repeated_annotation_popups_do_not_leak_kitty_storage_or_evict_boo
     monkeypatch.setattr(cp_mod, "Image", TGPImage)
     monkeypatch.setattr(ao_mod, "Image", TGPImage)
     monkeypatch.setattr(co_mod, "Image", TGPImage)
-    monkeypatch.setattr(get_cell_size, "_result", CellSize(8, 16), raising=False)
 
     # 严格复现 Ghostty 解析逻辑：仅 d='I' 且携带小写 i=<image_id> 才释放图像存储；超限按 FIFO 淘汰最老图像。
     storage_limit = 6
