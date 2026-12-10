@@ -1,10 +1,11 @@
 """以整页图像显示 XHTML/CSS 排版结果。"""
 
 import asyncio
+import math
 import sqlite3
 from collections.abc import Callable, Sequence
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from time import monotonic
 from typing import ClassVar, Literal
@@ -21,6 +22,7 @@ from textual.worker import WorkType
 from textual_image.widget import AutoImage, Image, SixelImage
 
 from weread_cli.core.annotations import Annotation
+from weread_cli.core.config import ReaderConfig, has_sufficient_viewport
 from weread_cli.core.diagnostics import debug, failure, info, warning
 from weread_cli.core.models import Chapter, ChapterDocument
 from weread_cli.core.positions import ContentAnchor, PositionError, VisibleLine
@@ -36,7 +38,6 @@ from weread_cli.rendering.graphics_render import (
     RenderWorker,
     RenderWorkerFactory,
 )
-from weread_cli.rendering.letter_spacing import DEFAULT_LETTER_SPACING_SCALE
 from weread_cli.rendering.session_render_cache import SessionRenderWorkspace
 from weread_cli.storage.progress import ProgressStore
 from weread_cli.sync.position_sync import PositionSync
@@ -72,6 +73,8 @@ class GraphicsSessionOptions:
     reading_clock: ReadingClock | None = None
     load_notice: tuple[str, int] | None = None
     prefer_cache: bool = True
+    reader_config: ReaderConfig = field(default_factory=ReaderConfig)
+    has_book_layout_override: bool = False
 
 
 @dataclass(frozen=True)
@@ -185,10 +188,13 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         self.resources: ImageResources | None = None
         self.stylesheet: str | None = None
         self.stylesheet_failed = False
-        self.font_scale = 1.0
-        self.line_height = 1.6
-        self.letter_spacing_scale = DEFAULT_LETTER_SPACING_SCALE
-        self.rendered_settings = (1.0, 1.6, DEFAULT_LETTER_SPACING_SCALE)
+        self.reader_config = session_opts.reader_config
+        self.has_book_layout_override = session_opts.has_book_layout_override
+        self._pending_layout_sync: Literal["none", "save", "reset"] = "none"
+        self.font_scale = self.reader_config.font_scale
+        self.line_height = self.reader_config.line_height
+        self.letter_spacing_scale = self.reader_config.letter_spacing_scale
+        self.rendered_settings = (self.font_scale, self.line_height, self.letter_spacing_scale)
         self.pages = ContinuousPages()
         self._blank_picture = Image()
         self.visible_lines: list[VisibleLine] = []
@@ -339,7 +345,12 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         area = self.query_one("#graphics-page").content_size
         width = area.width * self.capabilities.cell_width
         height = area.height * self.capabilities.cell_height
-        if width < 160 or height < 160:
+        if not has_sufficient_viewport(
+            width,
+            height,
+            margin_x=self.reader_config.margin_x,
+            margin_y=self.reader_config.margin_y,
+        ):
             return None
         return (
             width,
@@ -538,6 +549,9 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 line_height=line_height,
                 letter_spacing_scale=letter_spacing_scale,
                 foreground=self.capabilities.foreground,
+                margin_y=self.reader_config.margin_y,
+                margin_x=self.reader_config.margin_x,
+                font_family=self.reader_config.font_family,
                 target_anchor=anchor,
                 landing=self.landing,
                 cell_height=self.capabilities.cell_height,
@@ -609,6 +623,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                     self._last_ready_viewport = current_viewport
                     self.reading_ready()
                 self.rendered_settings = font_scale, line_height, letter_spacing_scale
+                self._commit_pending_layout_sync(font_scale, line_height, letter_spacing_scale)
                 for error_bar in self.query("#graphics-error").results(Static):
                     error_bar.display = False
                 self.update_status()
@@ -665,6 +680,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             for loading in self.query("#graphics-loading").results(LoadingState):
                 loading.hide()
             failure("render", error)
+            self._pending_layout_sync = "none"
             self.font_scale, self.line_height, self.letter_spacing_scale = self.rendered_settings
             report(self, "render", version, str(error), finished=True, level="error")
         finally:
@@ -740,15 +756,90 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 )
                 self.notify(f"本地阅读位置保存失败：{error}", severity="error")
 
-    def reflow(self) -> None:
-        """沿用当前阅读锚点连续重排，不复用旧页码或重新选取页首。"""
+    def _layout_matches_default(
+        self, font_scale: float, line_height: float, letter_spacing_scale: float
+    ) -> bool:
+        """判断给定排版三元组是否与当前本地整体配置完全一致。"""
+        return (
+            math.isclose(font_scale, self.reader_config.font_scale, abs_tol=1e-6)
+            and math.isclose(line_height, self.reader_config.line_height, abs_tol=1e-6)
+            and math.isclose(
+                letter_spacing_scale, self.reader_config.letter_spacing_scale, abs_tol=1e-6
+            )
+        )
+
+    def _save_book_layout_override(
+        self, font_scale: float, line_height: float, letter_spacing_scale: float
+    ) -> bool:
+        """持久化当前账号下本书的单书排版覆写；遇 SQLite 错误降级提示不阻断阅读。"""
+        if self.progress is None or not self.document.book.account_id:
+            self.has_book_layout_override = True
+            return True
+        try:
+            self.progress.save_book_layout(
+                self.document.book.account_id,
+                self.document.book.book_id,
+                font_scale=font_scale,
+                line_height=line_height,
+                letter_spacing_scale=letter_spacing_scale,
+            )
+        except sqlite3.Error as error:
+            failure("progress.book_layout.save", error, book_id=self.document.book.book_id)
+            self.notify("本书排版保存失败，已仅在本次阅读生效。", severity="warning")
+            return False
+        self.has_book_layout_override = True
+        return True
+
+    def _clear_book_layout_override(self, *, notify_error: str) -> tuple[bool, bool]:
+        """清除当前账号下本书的单书排版覆写，返回 (操作是否成功, 是否实际删掉记录)。"""
+        if self.progress is None or not self.document.book.account_id:
+            had_override = self.has_book_layout_override
+            self.has_book_layout_override = False
+            return True, had_override
+        try:
+            deleted = self.progress.delete_book_layout(
+                self.document.book.account_id, self.document.book.book_id
+            )
+        except sqlite3.Error as error:
+            failure("progress.book_layout.delete", error, book_id=self.document.book.book_id)
+            self.notify(notify_error, severity="warning")
+            return False, False
+        self.has_book_layout_override = False
+        return True, deleted
+
+    def _commit_pending_layout_sync(
+        self, font_scale: float, line_height: float, letter_spacing_scale: float
+    ) -> None:
+        """重排成功渲染后按挂起意图写入或清除单书排版覆写。"""
+        mode = self._pending_layout_sync
+        if mode == "none":
+            return
+        self._pending_layout_sync = "none"
+        if mode == "save":
+            if self._layout_matches_default(font_scale, line_height, letter_spacing_scale):
+                self._clear_book_layout_override(
+                    notify_error="本书排版状态更新失败，已仅在本次阅读生效。"
+                )
+            else:
+                self._save_book_layout_override(font_scale, line_height, letter_spacing_scale)
+            return
+        ok, _ = self._clear_book_layout_override(
+            notify_error="还原记录清除失败，已仅在本次阅读生效。"
+        )
+        if ok:
+            self.notify("已还原为默认排版配置。")
+
+    def reflow(self, *, layout_sync: Literal["none", "save", "reset"] = "none") -> bool:
+        """沿用当前阅读锚点连续重排；layout_sync 非 none 时登记渲染成功后的持久化意图。"""
         page_map = self.session.page_map
         if page_map is None:
-            return
+            return False
         anchor = self.reading_anchor
         if anchor is None:
             self.notify("当前页没有可定位的正文，无法保留位置。")
-            return
+            return False
+        if layout_sync != "none":
+            self._pending_layout_sync = layout_sync
         if self.reading_clock is not None:
             self.reading_clock.activity()
         info(
@@ -760,6 +851,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             letter_spacing_scale=self.letter_spacing_scale,
         )
         self.start_render()
+        return True
 
     @property
     def font_size(self) -> float:
@@ -775,8 +867,10 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         if target <= 0:
             self.notify("字号倍率必须大于零。")
             return
+        previous = self.font_scale
         self.font_scale = target
-        self.reflow()
+        if not self.reflow(layout_sync="save"):
+            self.font_scale = previous
 
     def action_spacing(self, offset: float) -> None:
         """按 offset 调整正数行高倍数。"""
@@ -787,8 +881,10 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         if target <= 0:
             self.notify("行距必须大于零。")
             return
+        previous = self.line_height
         self.line_height = target
-        self.reflow()
+        if not self.reflow(layout_sync="save"):
+            self.line_height = previous
 
     def action_letter_spacing(self, offset: float) -> None:
         """按 offset 调整非负阅读字间距倍率。"""
@@ -799,8 +895,38 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         if target < 0:
             self.notify("字间距倍率不能小于零。")
             return
+        previous = self.letter_spacing_scale
         self.letter_spacing_scale = target
-        self.reflow()
+        if not self.reflow(layout_sync="save"):
+            self.letter_spacing_scale = previous
+
+    def action_reset_layout(self) -> None:
+        """按 Shift+R 清除本书排版覆写并还原为本地整体配置，不改写阅读更新时间。"""
+        if self.session.page_map is None:
+            self.notify("正在完成首次排版，请稍候。")
+            return
+        default_settings = (
+            self.reader_config.font_scale,
+            self.reader_config.line_height,
+            self.reader_config.letter_spacing_scale,
+        )
+        if self._layout_matches_default(
+            self.font_scale, self.line_height, self.letter_spacing_scale
+        ) and self._layout_matches_default(*self.rendered_settings):
+            if not self.has_book_layout_override:
+                self._pending_layout_sync = "none"
+                self.notify("当前已是默认排版配置。")
+                return
+            ok, _ = self._clear_book_layout_override(notify_error="还原记录清除失败，请稍后重试。")
+            if not ok:
+                return
+            self._pending_layout_sync = "none"
+            self.notify("已还原为默认排版配置。")
+            return
+        previous = (self.font_scale, self.line_height, self.letter_spacing_scale)
+        self.font_scale, self.line_height, self.letter_spacing_scale = default_settings
+        if not self.reflow(layout_sync="reset"):
+            self.font_scale, self.line_height, self.letter_spacing_scale = previous
 
     @property
     def picture(self) -> AutoImage | SixelImage:

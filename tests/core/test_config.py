@@ -4,7 +4,15 @@ from pathlib import Path
 
 import pytest
 
-from weread_cli.core.config import AppConfig, LibraryConfig, load_config
+from weread_cli.core.config import (
+    AppConfig,
+    LibraryConfig,
+    LoggingConfig,
+    ReaderConfig,
+    RenderingConfig,
+    emit_config_diagnostics,
+    load_config,
+)
 from weread_cli.core.paths import config_path
 
 
@@ -111,3 +119,143 @@ def test_load_config_uses_xdg_config_home_by_default(
 
     assert result.config.library.line_numbers == "none"
     assert result.warnings == ()
+
+
+def test_reader_logging_and_rendering_config_parse_valid_values(tmp_path: Path) -> None:
+    """合法的 [reader]、[logging] 与 [rendering] 配置应准确解析且无告警。"""
+    target = tmp_path / "config.toml"
+    target.write_text(
+        "\n".join(
+            [
+                "[reader]",
+                "font_scale = 1.2",
+                "line_height = 1.8",
+                "letter_spacing_scale = 0.0",
+                "margin_y = 30",
+                "margin_x = 48",
+                "font_family = \"'PingFang SC', sans-serif\"",
+                "",
+                "[logging]",
+                'level = "INFO"',
+                "",
+                "[rendering]",
+                'protocol = " Sixel "',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    result = load_config(target)
+
+    assert result.warnings == ()
+    assert result.config == AppConfig(
+        library=LibraryConfig(line_numbers="relative"),
+        reader=ReaderConfig(
+            font_scale=1.2,
+            line_height=1.8,
+            letter_spacing_scale=0.0,
+            margin_y=30,
+            margin_x=48,
+            font_family="'PingFang SC', sans-serif",
+        ),
+        logging=LoggingConfig(level="info"),
+        rendering=RenderingConfig(protocol="sixel"),
+    )
+
+
+def test_reader_numeric_int_values_are_accepted_as_floats(tmp_path: Path) -> None:
+    """字号、行距与字间距倍率支持在 TOML 中写整数并转换为浮点数。"""
+    target = tmp_path / "config.toml"
+    target.write_text(
+        "[reader]\nfont_scale = 2\nline_height = 2\nletter_spacing_scale = 1\n",
+        encoding="utf-8",
+    )
+
+    result = load_config(target)
+
+    assert result.warnings == ()
+    assert result.config.reader.font_scale == 2.0
+    assert result.config.reader.line_height == 2.0
+    assert result.config.reader.letter_spacing_scale == 1.0
+
+
+@pytest.mark.parametrize(
+    ("toml_content", "expected_key"),
+    [
+        ('reader = "bad"\n', "reader"),
+        ("[reader]\nfont_scale = true\n", "font_scale"),
+        ("[reader]\nfont_scale = 0.0\n", "font_scale"),
+        ("[reader]\nfont_scale = 5.5\n", "font_scale"),
+        ("[reader]\nfont_scale = nan\n", "font_scale"),
+        ("[reader]\nline_height = 0.5\n", "line_height"),
+        ("[reader]\nline_height = 6.0\n", "line_height"),
+        ("[reader]\nletter_spacing_scale = -0.2\n", "letter_spacing_scale"),
+        ("[reader]\nletter_spacing_scale = inf\n", "letter_spacing_scale"),
+        ("[reader]\nmargin_y = -1\n", "margin_y"),
+        ("[reader]\nmargin_y = 24.5\n", "margin_y"),
+        ("[reader]\nmargin_y = true\n", "margin_y"),
+        ("[reader]\nmargin_x = 201\n", "margin_x"),
+        ('[reader]\nfont_family = "   "\n', "font_family"),
+        ('[reader]\nfont_family = "Songti SC; color: red"\n', "font_family"),
+        ('[reader]\nfont_family = "Songti SC } body {"\n', "font_family"),
+        ("[reader]\nfont_family = 123\n", "font_family"),
+        ('logging = "debug"\n', "logging"),
+        ('[logging]\nlevel = "verbose"\n', "logging.level"),
+        ("[logging]\nlevel = 10\n", "logging.level"),
+        ('rendering = "kitty"\n', "rendering"),
+        ('[rendering]\nprotocol = "iterm2"\n', "rendering.protocol"),
+        ("[rendering]\nprotocol = false\n", "rendering.protocol"),
+    ],
+)
+def test_invalid_reader_logging_and_rendering_values_warn_and_fallback(
+    tmp_path: Path, toml_content: str, expected_key: str
+) -> None:
+    """任意新配置段或字段非法时仅该项回退默认并返回包含键名的中文告警。"""
+    target = tmp_path / "config.toml"
+    target.write_text(toml_content, encoding="utf-8")
+
+    result = load_config(target)
+
+    assert result.config == AppConfig()
+    assert len(result.warnings) == 1
+    assert expected_key in result.warnings[0]
+
+
+def test_single_invalid_field_preserves_other_valid_fields(tmp_path: Path) -> None:
+    """同一配置段中单个字段非法时，同段其他合法字段仍正常生效。"""
+    target = tmp_path / "config.toml"
+    target.write_text(
+        "[reader]\nfont_scale = 1.3\nline_height = -1\nmargin_x = 40\n",
+        encoding="utf-8",
+    )
+
+    result = load_config(target)
+
+    assert result.config.reader.font_scale == 1.3
+    assert result.config.reader.line_height == 1.6
+    assert result.config.reader.margin_x == 40
+    assert len(result.warnings) == 1
+    assert "line_height" in result.warnings[0]
+
+
+def test_load_config_can_defer_diagnostic_logging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CLI 前置加载传入 emit_logs=False 时延迟记录日志，随后可手动补发脱敏日志。"""
+    target = tmp_path / "config.toml"
+    target.write_text('[rendering]\nprotocol = "bad"\n', encoding="utf-8")
+    events: list[tuple[str, dict[str, object]]] = []
+    monkeypatch.setattr(
+        "weread_cli.core.config.warning",
+        lambda event, **fields: events.append((event, fields)),
+    )
+
+    result = load_config(target, emit_logs=False)
+
+    assert events == []
+    assert len(result.warnings) == 1
+
+    emit_config_diagnostics(result)
+
+    assert events == [("config.invalid_value", {"key": "rendering.protocol"})]

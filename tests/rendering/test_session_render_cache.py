@@ -674,3 +674,131 @@ async def test_prerender_chapter_distinguishes_letter_spacing_scale(
         await matched.close()
         await mismatched.close()
         await workspace.close()
+
+
+async def test_static_layout_config_affects_fingerprint_jobs_and_net_viewport(
+    tmp_path: Path,
+) -> None:
+    """页边距与正文字体进入渲染指纹与 paginate 载荷，并在净内容区不足 96px 时拒绝渲染。"""
+    worker = FakeRenderWorker()
+    prepared = prepare_document("<html><body><p>静态排版参数测试正文。</p></body></html>")
+    workspace = SessionRenderWorkspace(tmp_path / "render", worker=worker)
+    first = RenderSession(tmp_path / "render", workspace=workspace)
+    second = RenderSession(tmp_path / "render", workspace=workspace)
+    third = RenderSession(tmp_path / "render", workspace=workspace)
+    try:
+        fp_base = build_render_fingerprint(
+            revision=prepared.revision,
+            stylesheet="",
+            images={},
+            width=400,
+            height=400,
+            font_size=20.0,
+            line_height=1.6,
+            foreground="#000000",
+            margin_y=24,
+            margin_x=32,
+            font_family="'Songti SC', serif",
+        )
+        fp_margin = build_render_fingerprint(
+            revision=prepared.revision,
+            stylesheet="",
+            images={},
+            width=400,
+            height=400,
+            font_size=20.0,
+            line_height=1.6,
+            foreground="#000000",
+            margin_y=40,
+            margin_x=32,
+            font_family="'Songti SC', serif",
+        )
+        fp_font = build_render_fingerprint(
+            revision=prepared.revision,
+            stylesheet="",
+            images={},
+            width=400,
+            height=400,
+            font_size=20.0,
+            line_height=1.6,
+            foreground="#000000",
+            margin_y=24,
+            margin_x=32,
+            font_family="'PingFang SC', sans-serif",
+        )
+        assert len({fp_base, fp_margin, fp_font}) == 3
+
+        ok = await workspace.prerender_chapter(
+            prepared,
+            book_id="b1",
+            chapter_uid="c6",
+            stylesheet="",
+            images={},
+            width=400,
+            height=400,
+            margin_y=40,
+            margin_x=48,
+            font_family="'PingFang SC', sans-serif",
+        )
+        assert ok is True
+        paginate_job = next(job for job in worker.jobs if job["action"] == "paginate")
+        assert paginate_job["margin_y"] == 40
+        assert paginate_job["margin_x"] == 48
+        assert paginate_job["font_family"] == "'PingFang SC', sans-serif"
+
+        await first.paginate(
+            prepared,
+            stylesheet="",
+            images={},
+            width=400,
+            height=400,
+            margin_y=40,
+            margin_x=48,
+            font_family="'PingFang SC', sans-serif",
+            book_id="b1",
+            chapter_uid="c6",
+        )
+        assert first.cache_hit is True
+
+        await second.paginate(
+            prepared,
+            stylesheet="",
+            images={},
+            width=400,
+            height=400,
+            margin_y=24,
+            margin_x=48,
+            font_family="'PingFang SC', sans-serif",
+            book_id="b1",
+            chapter_uid="c6",
+        )
+        assert second.cache_hit is False
+
+        # 窗口 240px 扣除左右边距 2*80=160px 后净宽仅 80px (<96px)，预渲染跳过且前台报错。
+        skipped = await workspace.prerender_chapter(
+            prepared,
+            book_id="b1",
+            chapter_uid="c7",
+            stylesheet="",
+            images={},
+            width=240,
+            height=400,
+            margin_x=80,
+        )
+        assert skipped is False
+        with pytest.raises(RenderError):
+            await third.paginate(
+                prepared,
+                stylesheet="",
+                images={},
+                width=240,
+                height=400,
+                margin_x=80,
+                book_id="b1",
+                chapter_uid="c7",
+            )
+    finally:
+        await first.close()
+        await second.close()
+        await third.close()
+        await workspace.close()

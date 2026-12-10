@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from weread_cli.core.annotations import Annotation
+from weread_cli.core.config import DEFAULT_FONT_FAMILY, DEFAULT_MARGIN_X, DEFAULT_MARGIN_Y
 from weread_cli.core.diagnostics import LOG_LEVEL_ENV, current_level_name, failure, phase
 from weread_cli.core.positions import (
     ContentAnchor,
@@ -378,13 +379,16 @@ def build_paginate_job(
     line_height: float = 1.6,
     letter_spacing_scale: float = DEFAULT_LETTER_SPACING_SCALE,
     foreground: str = "#000000",
+    margin_y: int = DEFAULT_MARGIN_Y,
+    margin_x: int = DEFAULT_MARGIN_X,
+    font_family: str = DEFAULT_FONT_FAMILY,
     target_anchor: ContentAnchor | None = None,
     landing: Literal["start", "end"] = "start",
     cell_height: int | None = None,
     initial_pages: Sequence[int] | None = None,
     write_pdf: bool = False,
 ) -> dict[str, Any]:
-    """根据 source、stylesheet、images、视口参数及目标页提示构造 paginate 渲染子进程 JSON 载荷。"""
+    """根据 source、stylesheet、images、视口及排版参数构造 paginate 渲染子进程 JSON 载荷。"""
     prepared = source if isinstance(source, PreparedDocument) else None
     job: dict[str, Any] = {
         "action": "paginate",
@@ -397,6 +401,9 @@ def build_paginate_job(
         "line_height": line_height,
         "letter_spacing_scale": letter_spacing_scale,
         "foreground": foreground,
+        "margin_y": margin_y,
+        "margin_x": margin_x,
+        "font_family": font_family,
         "landing": landing,
         "write_pdf": write_pdf,
     }
@@ -535,6 +542,9 @@ class RenderSession:
         line_height: float = 1.6,
         letter_spacing_scale: float = DEFAULT_LETTER_SPACING_SCALE,
         foreground: str = "#000000",
+        margin_y: int = DEFAULT_MARGIN_Y,
+        margin_x: int = DEFAULT_MARGIN_X,
+        font_family: str = DEFAULT_FONT_FAMILY,
         target_anchor: ContentAnchor | None = None,
         landing: Literal["start", "end"] = "start",
         cell_height: int | None = None,
@@ -543,7 +553,7 @@ class RenderSession:
         book_id: str = "",
         chapter_uid: str = "",
     ) -> int:
-        """按 source/stylesheet/images 与像素视口（width/height/font_size/line_height/letter_spacing_scale/foreground）排版；target_anchor/landing/cell_height/initial_pages 决定首帧直出目标页，write_pdf 控制是否当即落盘整章 PDF，book_id/chapter_uid 参与会话缓存索引。"""
+        """按 source/stylesheet/images 与像素视口、静态排版参数排版；target_anchor/landing/cell_height/initial_pages 决定首帧直出目标页，write_pdf 控制是否当即落盘整章 PDF，book_id/chapter_uid 参与会话缓存索引。"""
         if self.page_count:
             self._clear_artifacts()
         prepared = source if isinstance(source, PreparedDocument) else None
@@ -564,6 +574,9 @@ class RenderSession:
                 foreground=foreground,
                 book_id=book_id,
                 chapter_uid=chapter_uid,
+                margin_y=margin_y,
+                margin_x=margin_x,
+                font_family=font_family,
             )
             entry = self._workspace.get(fingerprint)
             if entry is not None:
@@ -593,6 +606,9 @@ class RenderSession:
             line_height=line_height,
             letter_spacing_scale=letter_spacing_scale,
             foreground=foreground,
+            margin_y=margin_y,
+            margin_x=margin_x,
+            font_family=font_family,
             target_anchor=target_anchor,
             landing=landing,
             cell_height=cell_height,

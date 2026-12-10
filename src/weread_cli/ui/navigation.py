@@ -392,6 +392,7 @@ GRAPHICS_BINDINGS = [
     Binding(
         "shift+left", f"letter_spacing({-LETTER_SPACING_STEP})", "减小字间距", key_display="Shift+←"
     ),
+    Binding("R,shift+r", "reset_layout", "还原默认排版", key_display="R"),
     Binding("c", "select_annotation", "选取注释"),
     Binding("ctrl+o,backspace", "jump_back", "返回原位置", key_display="Ctrl+o/Backspace"),
 ]

@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from PIL import Image
 
-from weread_cli.rendering.graphics_render import RenderSession, RenderWorkerProcess
+from weread_cli.rendering.graphics_render import RenderError, RenderSession, RenderWorkerProcess
 
 
 @pytest.mark.macos_native
@@ -135,5 +135,42 @@ async def test_renderer_only_reads_explicit_image_mapping(
             pixel = rendered.getpixel((50, 50))
             assert isinstance(pixel, tuple)
             assert (pixel[:3] == (255, 0, 0)) is approved
+    finally:
+        await session.close()
+
+
+@pytest.mark.macos_native
+@pytest.mark.asyncio(loop_scope="module")
+async def test_custom_margins_and_font_family_render_and_enforce_net_area(
+    tmp_path: Path,
+    native_render_worker: RenderWorkerProcess,
+) -> None:
+    """真实渲染子进程支持自定义页边距与正文字体，且扣除边距后净内容区不足时拒绝排版。"""
+    session = RenderSession(tmp_path / "custom", worker=native_render_worker)
+    try:
+        count = await session.paginate(
+            "<html><body><p>自定义页边距与正文字体排版测试。</p></body></html>",
+            stylesheet="",
+            images={},
+            width=480,
+            height=640,
+            margin_y=60,
+            margin_x=80,
+            font_family="'PingFang SC', sans-serif",
+        )
+        assert count == 1
+        with Image.open(await session.page(0)) as rendered:
+            assert rendered.size == (480, 640)
+
+        with pytest.raises(RenderError):
+            await session.paginate(
+                "<html><body><p>过小净内容区</p></body></html>",
+                stylesheet="",
+                images={},
+                width=240,
+                height=400,
+                margin_x=80,
+                margin_y=24,
+            )
     finally:
         await session.close()

@@ -10,6 +10,12 @@ from PIL import Image
 from weasyprint import CSS, HTML  # type: ignore[import-untyped]
 from weasyprint.urls import URLFetcher, URLFetcherResponse  # type: ignore[import-untyped]
 
+from weread_cli.core.config import (
+    DEFAULT_FONT_FAMILY,
+    DEFAULT_MARGIN_X,
+    DEFAULT_MARGIN_Y,
+    has_sufficient_viewport,
+)
 from weread_cli.core.diagnostics import debug
 from weread_cli.reading.document import is_footnote_marker, lazy_image_source
 from weread_cli.rendering.book_style import normalize_inline_style, normalize_stylesheet
@@ -272,7 +278,11 @@ def paginate(job: dict[str, Any], *, write_full_pdf: bool = False) -> dict[str, 
     global _cached_document
 
     width, height = int(job["width"]), int(job["height"])
-    if width < 160 or height < 160:
+    margin_y = int(job.get("margin_y", DEFAULT_MARGIN_Y))
+    margin_x = int(job.get("margin_x", DEFAULT_MARGIN_X))
+    font_family = str(job.get("font_family", DEFAULT_FONT_FAMILY))
+    content_height = height - 2 * margin_y
+    if not has_sufficient_viewport(width, height, margin_x=margin_x, margin_y=margin_y):
         raise ValueError("阅读区域太小，请扩大终端窗口后重试。")
     fetcher = CachedResources(job["images"])
     font_size = job.get("font_size", 20)
@@ -281,13 +291,13 @@ def paginate(job: dict[str, Any], *, write_full_pdf: bool = False) -> dict[str, 
     cjk_em, latin_em = effective_letter_spacing(letter_spacing_scale)
     foreground = job["foreground"]
     css = f"""
-    @page {{ size: {width}px {height}px !important; margin: 24px 32px !important;
+    @page {{ size: {width}px {height}px !important; margin: {margin_y}px {margin_x}px !important;
              background: transparent !important; }}
-    html, body {{ font-family: 'Songti SC', serif !important; font-size: {font_size}px !important;
+    html, body {{ font-family: {font_family} !important; font-size: {font_size}px !important;
             line-height: {line_height} !important; letter-spacing: {latin_em:g}em !important; }}
     html, body {{ color: {foreground} !important; }}
     html, body, *, *::before, *::after {{ background: transparent !important; }}
-    img {{ max-width: 100%; max-height: {height - 48}px; height: auto; }}
+    img {{ max-width: 100%; max-height: {content_height}px; height: auto; }}
     .{CJK_SPACING_CLASS} {{ letter-spacing: {cjk_em:g}em !important; }}
     .{PUNCT_SPACING_CLASS} {{ letter-spacing: 0 !important; }}
     weread-ls {{ display: inline !important; }}

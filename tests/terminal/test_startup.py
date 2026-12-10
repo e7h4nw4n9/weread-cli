@@ -155,3 +155,122 @@ except OSError:
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "controlled terminal failure"
     assert "Traceback" not in result.stderr
+
+
+def test_probe_terminal_exits_early_without_protocol_when_not_required() -> None:
+    """强制协议模式下无需等待图形协议回复，收到单元格尺寸与前背景色后即刻返回。"""
+    master, slave = pty.openpty()
+    code = (
+        "from weread_cli.terminal.startup import probe_terminal; "
+        "from dataclasses import asdict; import json; "
+        "print('RESULT'+json.dumps(asdict(probe_terminal(timeout=1.5, require_protocol=False))))"
+    )
+    started = monotonic()
+    process = subprocess.Popen(
+        [sys.executable, "-c", code], stdin=slave, stdout=slave, stderr=slave
+    )
+    data = b""
+    sent = False
+    deadline = monotonic() + 5
+    try:
+        while monotonic() < deadline:
+            if select.select([master], [], [], 0.05)[0]:
+                data += os.read(master, 4096)
+                if b"\x1b[16t" in data and not sent:
+                    os.write(
+                        master,
+                        b"\x1b[6;24;12t\x1b]10;rgb:ffff/eeee/dddd\x07\x1b]11;rgb:0000/1111/2222\x1b\\",
+                    )
+                    sent = True
+                if b"RESULT" in data and b"\n" in data.split(b"RESULT", 1)[1]:
+                    break
+        process.wait(timeout=2)
+        elapsed = monotonic() - started
+        assert process.returncode == 0, data.decode(errors="replace")
+        assert elapsed < 1.0, f"应提前结束而不等待满 1.5s 超时，实际耗时 {elapsed:.2f}s"
+        result = json.loads(data.split(b"RESULT", 1)[1].strip())
+        assert result == {
+            "protocol": "",
+            "cell_width": 12,
+            "cell_height": 24,
+            "foreground": "#ffeedd",
+            "background": "#001122",
+        }
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        os.close(master)
+        os.close(slave)
+
+
+def test_check_environment_forced_protocol_and_custom_font(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """强制图形协议时不报协议缺失，并透传自定义正文字体给 native_check。"""
+    from weread_cli.terminal import startup
+
+    probed_kwargs: list[dict[str, object]] = []
+    native_cmds: list[list[str]] = []
+
+    def fake_probe(*, require_protocol: bool = True) -> startup.TerminalProbe:
+        probed_kwargs.append({"require_protocol": require_protocol})
+        return startup.TerminalProbe("", 12, 24, "#ffffff", "#000000")
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        native_cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout='{"ok": true}', stderr="")
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(startup, "probe_terminal", fake_probe)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    report = startup.check_environment(protocol="sixel", font_family="'PingFang SC', sans-serif")
+
+    assert report.issues == []
+    assert report.native_ready is True
+    assert report.configured_protocol == "sixel"
+    assert report.detected_protocol == ""
+    assert report.terminal.protocol == "sixel"
+    assert probed_kwargs == [{"require_protocol": False}]
+    assert native_cmds == [
+        [
+            sys.executable,
+            "-m",
+            "weread_cli.rendering.native_check",
+            "--font-family",
+            "'PingFang SC', sans-serif",
+        ]
+    ]
+
+
+def test_check_environment_custom_font_missing_mentions_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """自定义字体缺失字形时，诊断提示应明确指出当前配置字体与 reader.font_family。"""
+    from weread_cli.terminal import startup
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(
+        startup,
+        "probe_terminal",
+        lambda *, require_protocol=True: startup.TerminalProbe(
+            "kitty", 12, 24, "#ffffff", "#000000"
+        ),
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kwargs: subprocess.CompletedProcess(
+            cmd, 1, stdout='{"ok": false, "kind": "font"}', stderr=""
+        ),
+    )
+
+    report = startup.check_environment(font_family="MissingFont")
+
+    assert report.native_ready is False
+    assert any("MissingFont" in issue and "reader.font_family" in issue for issue in report.issues)

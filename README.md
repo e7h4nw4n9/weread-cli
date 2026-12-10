@@ -9,7 +9,7 @@ macOS 终端下的微信读书图形阅读器，基于原书 XHTML/CSS 排版渲
 - **账号与凭据**：支持微信扫码登录与官方 API Key 配置，凭据安全存储在 macOS Keychain，支持 `weread logout` 清除本地登录态。
 - **书架管理**：按置顶与最近阅读时间排序展示电子书，支持 `R` 一键续读上次阅读的书、`/` 实时搜索过滤、Vim 计数快速跳转，以及通过 `~/.config/weread-cli/config.toml` 配置行号模式（相对/绝对/隐藏）。
 - **图形阅读**：保留原书排版、字体层级与插图，支持跨章连续翻页、脚注弹窗查看与章内锚点跳转返回。
-- **目录与排版调节**：支持层级目录弹窗跳转与搜索，阅读中可实时调整字号、行距与字间距。
+- **目录与排版调节**：支持层级目录弹窗跳转与搜索，阅读中可实时调整字号、行距与字间距；单书调整后的排版按账号持久化保存，按 `Shift+R`（`R`）可一键还原为本地整体配置。
 - **进度同步与离线缓存**：自动记录本地阅读进度并与云端同步，支持有效阅读时长上报及已缓存章节的离线续读。
 - **环境诊断**：提供 `weread doctor` 命令检测终端图形协议、字体与排版依赖。
 
@@ -44,6 +44,29 @@ uv run weread
 ```
 
 常用子命令：`weread --help`、`weread --version`、`weread doctor`、`weread logout`。
+
+## 本地配置
+
+应用启动时以只读方式加载 `${XDG_CONFIG_HOME:-~/.config}/weread-cli/config.toml`（文件或字段缺省时静默使用内置默认值，不自动写盘）。阅读页排版加载优先级为：**单书排版覆写（按账号保存在本地持久化数据中） > 本地整体配置 > 内置默认值**；在阅读页按 `Shift+R`（`R`）可清除当前书籍的单书覆写并还原为本地整体配置。
+
+```toml
+[library]
+line_numbers = "relative"          # 书架行号模式：relative | absolute | none
+
+[reader]
+font_scale = 1.0                   # 默认阅读字号倍率（0.5–5.0）
+line_height = 1.6                  # 默认行距（0.8–5.0）
+letter_spacing_scale = 1.0         # 默认阅读字间距倍率（0.0–5.0）
+margin_y = 24                      # 上下页边距 px（0–200）
+margin_x = 32                      # 左右页边距 px（0–200）
+font_family = "'Songti SC', serif" # 默认正文字体声明
+
+[logging]
+level = "warning"                  # 日志等级：error | warning | info | debug（CLI 参数优先）
+
+[rendering]
+protocol = "auto"                  # 图形协议：auto | kitty | sixel
+```
 
 ## 开发与验证
 

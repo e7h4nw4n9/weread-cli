@@ -14,6 +14,11 @@ import pytest
 from PIL import Image
 
 from support.fake_layout import layout_html, select_target_pages
+from weread_cli.core.config import (
+    DEFAULT_MARGIN_X,
+    DEFAULT_MARGIN_Y,
+    has_sufficient_viewport,
+)
 from weread_cli.rendering import graphics_render
 from weread_cli.rendering.graphics_render import RenderError, validate_render_result
 from weread_cli.rendering.letter_spacing import DEFAULT_LETTER_SPACING_SCALE
@@ -128,7 +133,9 @@ class FakeRenderWorker:
     def _execute_paginate(self, directory: Path, job: dict[str, Any]) -> dict[str, Any]:
         """在内存中执行确定性分页、按需写出占位 PDF 与目标页合法 PNG。"""
         width, height = int(job["width"]), int(job["height"])
-        if width < 160 or height < 160:
+        margin_y = int(job.get("margin_y", DEFAULT_MARGIN_Y))
+        margin_x = int(job.get("margin_x", DEFAULT_MARGIN_X))
+        if not has_sufficient_viewport(width, height, margin_x=margin_x, margin_y=margin_y):
             raise RenderError("图形排版失败，请检查本地诊断日志后重试。")
         runs = job.get("runs")
         if runs is not None and not isinstance(runs, dict):

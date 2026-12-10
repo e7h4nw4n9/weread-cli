@@ -594,6 +594,7 @@ class LibraryScreen(Screen[None]):
                                 load_notice=self.load_notice,
                                 recover_time=not still_exiting,
                                 render_worker_factory=self._render_worker_factory,
+                                reader_config=self.config.reader,
                             )
                         )
                         return
@@ -616,6 +617,7 @@ class LibraryScreen(Screen[None]):
                     load_notice=self.load_notice,
                     recover_time=not still_exiting,
                     render_worker_factory=self._render_worker_factory,
+                    reader_config=self.config.reader,
                 )
             )
         except sqlite3.Error as error:

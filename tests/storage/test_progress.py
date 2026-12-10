@@ -229,3 +229,61 @@ def test_last_opened_book_persists_overwrites_isolates_accounts_and_preserves_re
     assert reopened.pending_books("alice") == []
     assert reopened.pending_position("alice", "book-a") is None
     assert reopened.pending_position("alice", "book-b") is None
+
+
+def test_book_layout_preferences_persist_isolate_and_delete(tmp_path: Path) -> None:
+    """单书排版覆写按账号与书籍持久化、支持覆写与删除，且容忍非法历史脏数据。"""
+    from weread_cli.storage.progress import BookLayoutPreference
+
+    path = tmp_path / "layout.sqlite3"
+    store = ProgressStore(path)
+    assert store.book_layout("alice", "book-a") is None
+    assert store.delete_book_layout("alice", "book-a") is False
+
+    saved = store.save_book_layout(
+        "alice",
+        "book-a",
+        font_scale=1.2,
+        line_height=1.8,
+        letter_spacing_scale=0.6,
+        updated_at=100.0,
+    )
+    assert saved == BookLayoutPreference(1.2, 1.8, 0.6, 100.0)
+    assert store.book_layout("alice", "book-a") == saved
+    assert store.book_layout("alice", "book-b") is None
+    assert store.book_layout("bob", "book-a") is None
+
+    updated = store.save_book_layout(
+        "alice",
+        "book-a",
+        font_scale=1.3,
+        line_height=2.0,
+        letter_spacing_scale=0.0,
+        updated_at=200.0,
+    )
+    store.save_book_layout(
+        "bob",
+        "book-a",
+        font_scale=0.9,
+        line_height=1.4,
+        letter_spacing_scale=1.2,
+        updated_at=250.0,
+    )
+
+    reopened = ProgressStore(path)
+    assert reopened.book_layout("alice", "book-a") == updated
+    assert reopened.book_layout("bob", "book-a") == BookLayoutPreference(0.9, 1.4, 1.2, 250.0)
+
+    assert reopened.delete_book_layout("alice", "book-a") is True
+    assert reopened.delete_book_layout("alice", "book-a") is False
+    assert reopened.book_layout("alice", "book-a") is None
+    assert reopened.book_layout("bob", "book-a") is not None
+
+    # 历史数据库若被手工改写为非法非正值，读取应安全忽略而非崩溃。
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE book_layout_preferences SET font_scale=-1.0 WHERE account_id=? AND book_id=?",
+            ("bob", "book-a"),
+        )
+        conn.commit()
+    assert reopened.book_layout("bob", "book-a") is None
