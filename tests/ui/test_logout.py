@@ -4,8 +4,7 @@ import asyncio
 from pathlib import Path
 
 import pytest
-from test_position_sync_ui import open_page, sync_app
-from test_session_recovery import RecoveryServer
+from support.ui_harness import RecoveryServer, open_page, sync_app
 from textual.widgets import Input
 
 from weread_cli.account.credentials import Credentials

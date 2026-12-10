@@ -393,28 +393,18 @@ async def test_selecting_book_runs_catalogue_and_resume_concurrently_and_refresh
             return httpx.Response(200, json={"bookId": "b1", "book": {}})
         return httpx.Response(200, json={})
 
+    from support.ui_harness import wait_for_page
+
     store = CredentialStore()
     store.save(Credentials(vid="reader", skey="session", api_key="wrk-test"))
     progress = ProgressStore(tmp_path / "progress.sqlite3")
     app = WereadApp(AccountService(store, httpx.MockTransport(respond)), progress=progress)
 
-    async def wait_for_graphics() -> GraphicsScreen:
-        """等待图形书页首帧渲染完成。"""
-        while True:
-            screen = app.screen
-            if (
-                isinstance(screen, GraphicsScreen)
-                and screen.picture.image is not None
-                and not screen.rendering
-            ):
-                return screen
-            await pilot.pause(0.02)
-
     async with app.run_test(size=(100, 40)) as pilot:
         await pilot.pause()
         await asyncio.wait_for(app.workers.wait_for_complete(), 5)
         await pilot.press("enter")
-        first = await asyncio.wait_for(wait_for_graphics(), 15)
+        first = await wait_for_page(app, pilot)
         assert both_in_flight.is_set()
         assert chapterinfo_calls == 1
         assert len(first.chapters) == 1
@@ -426,7 +416,7 @@ async def test_selecting_book_runs_catalogue_and_resume_concurrently_and_refresh
             await pilot.pause(0.02)
         await asyncio.wait_for(app.workers.wait_for_complete(), 5)
         await pilot.press("enter")
-        reopened = await asyncio.wait_for(wait_for_graphics(), 15)
+        reopened = await wait_for_page(app, pilot)
         assert chapterinfo_calls == 1
         assert len(reopened.chapters) == 1
 
@@ -440,6 +430,6 @@ async def test_selecting_book_runs_catalogue_and_resume_concurrently_and_refresh
         await pilot.pause()
         await asyncio.wait_for(app.workers.wait_for_complete(), 5)
         await pilot.press("enter")
-        refreshed = await asyncio.wait_for(wait_for_graphics(), 15)
+        refreshed = await wait_for_page(app, pilot)
         assert chapterinfo_calls == 2
         assert [chapter.uid for chapter in refreshed.chapters] == ["c8", "c9"]

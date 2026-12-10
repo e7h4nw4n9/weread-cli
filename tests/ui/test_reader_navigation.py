@@ -1,121 +1,14 @@
 """真实界面、只读 HTTP、SQLite 与原生排版下的图形阅读导航。"""
 
 import asyncio
-import json
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from pathlib import Path
 
-import httpx
 import pytest
-from textual.pilot import Pilot
-from textual_image.renderable.tgp import Image as TGPRenderable
+from support.ui_harness import reading_app, wait_for_page
 
-from weread_cli.account.account import AccountService
-from weread_cli.account.credentials import Credentials, CredentialStore
-from weread_cli.storage.progress import ProgressStore
-from weread_cli.terminal import terminal
-from weread_cli.ui.app import WereadApp
 from weread_cli.ui.graphics_screen import GraphicsScreen
 from weread_cli.ui.help_screen import HelpScreen
 from weread_cli.ui.library import LibraryScreen
-from weread_cli.weread.chapter_protocol import encode_id
-
-
-async def wait_for_page(app: WereadApp, pilot: Pilot[None]) -> GraphicsScreen:
-    """等待 app/pilot 显示实际完成的图形页，不用内部函数返回充当可见成功。"""
-
-    async def ready() -> GraphicsScreen:
-        """以图片及排版状态为完成条件。"""
-        while True:
-            screen = app.screen
-            if (
-                isinstance(screen, GraphicsScreen)
-                and screen.picture.image is not None
-                and not screen.rendering
-            ):
-                return screen
-            await pilot.pause(0.02)
-
-    return await asyncio.wait_for(ready(), 15)
-
-
-@asynccontextmanager
-async def reading_app(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    blocked: tuple[int, asyncio.Event, asyncio.Event] | None = None,
-    ignore_cancellation: bool = False,
-) -> AsyncIterator[tuple[WereadApp, Pilot[None], ProgressStore]]:
-    """tmp_path/monkeypatch 隔离文件和终端能力；HTTP 样本经正式正文解码路径。"""
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    monkeypatch.setattr(terminal, "Image", TGPRenderable)
-    fixture = json.loads((Path(__file__).parents[1] / "fixtures/chapter.json").read_text())
-    uids = {encode_id(str(uid)): uid for uid in (2, 3, 4)}
-
-    async def respond(request: httpx.Request) -> httpx.Response:
-        """只接受真实读取端点，不允许上传阅读进度或时长。"""
-        path = request.url.path
-        if path == "/api/userInfo":
-            return httpx.Response(200, json={})
-        if path.startswith("/web/reader/"):
-            uid = uids[path.rsplit("k", 1)[1]]
-            if blocked is not None and uid == blocked[0]:
-                blocked[1].set()
-                try:
-                    await asyncio.Future[None]()
-                except asyncio.CancelledError:
-                    if not ignore_cancellation:
-                        raise
-                finally:
-                    blocked[2].set()
-            return httpx.Response(
-                200,
-                text="window.__INITIAL_STATE__="
-                + json.dumps(
-                    {
-                        "reader": {
-                            "psvts": "state",
-                            "bookInfo": {"bookId": "1"},
-                            "currentChapter": {"chapterUid": uid},
-                        }
-                    }
-                ),
-            )
-        if path.startswith("/web/book/chapter/"):
-            name = path.rsplit("/", 1)[1]
-            if name == "e_2":
-                return httpx.Response(200, json={})
-            return httpx.Response(200, text=fixture["parts"][("e_0", "e_1", "e_3").index(name)])
-        assert path == "/api/agent/gateway"
-        api = json.loads(request.content)["api_name"]
-        if api == "/shelf/sync":
-            return httpx.Response(200, json={"books": [{"bookId": "1", "title": "图形阅读测试书"}]})
-        if api == "/book/chapterinfo":
-            return httpx.Response(
-                200,
-                json={
-                    "chapters": [
-                        {"chapterUid": 2, "title": "第一部分", "level": 1},
-                        {"chapterUid": 3, "title": "第一章", "level": 2},
-                        {"chapterUid": 4, "title": "尾声", "level": 1},
-                    ]
-                },
-            )
-        if api == "/book/getprogress":
-            return httpx.Response(200, json={"bookId": "1", "book": {}})
-        assert api == "/_list"
-        return httpx.Response(200, json={})
-
-    credentials = CredentialStore()
-    credentials.save(Credentials(vid="reader", skey="session", api_key="wrk-test"))
-    store = ProgressStore(tmp_path / "progress.sqlite3")
-    app = WereadApp(AccountService(credentials, httpx.MockTransport(respond)), store)
-    async with app.run_test(size=(100, 40)) as pilot:
-        await pilot.pause()
-        await pilot.press("enter")
-        yield app, pilot, store
 
 
 async def test_book_opens_graphic_page_and_escape_returns_directly_to_shelf(

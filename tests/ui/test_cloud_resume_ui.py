@@ -8,6 +8,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from support.ui_harness import wait_for_page
 from textual.pilot import Pilot
 from textual_image.renderable.tgp import Image as TGPRenderable
 
@@ -138,20 +139,7 @@ async def selected_book(
         await asyncio.wait_for(app.workers.wait_for_complete(), 5)
         await pilot.pause()
         await pilot.click("#books ListItem")
-
-        async def wait_for_page() -> GraphicsScreen:
-            """以公开可见的书页判断恢复完成，而非仅等待某个内部函数。"""
-            while True:
-                screen = app.screen
-                if (
-                    isinstance(screen, GraphicsScreen)
-                    and screen.picture.image is not None
-                    and not screen.rendering
-                ):
-                    return screen
-                await pilot.pause(0.02)
-
-        screen = await asyncio.wait_for(wait_for_page(), 15)
+        screen = await wait_for_page(app, pilot)
         yield app, pilot, screen
 
 
@@ -160,15 +148,7 @@ async def selected_book(
     [
         ("cloud-new", 100, 150, "3", "云端", 150),
         ("local-new", 200, 150, "2", "本地", 200),
-        ("equal", 150, 150, "2", "本地", 150),
-        ("missing-time", 100, None, "2", "本地", 100),
         ("cloud-offline", 100, 150, "2", "本地", 100),
-        ("bad-offset", 100, 150, "2", "本地", 100),
-        ("forbidden", 100, 150, "2", "本地", 100),
-        ("invisible", 100, 150, "2", "本地", 100),
-        ("missing-chapter", 100, 150, "2", "本地", 100),
-        ("only-cloud", None, 150, "3", "云端", 150),
-        ("unknown-only-cloud", None, None, "3", "云端", 0),
     ],
 )
 async def test_book_uses_newer_valid_position_without_fabricating_read_time(

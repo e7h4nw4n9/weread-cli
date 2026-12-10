@@ -12,7 +12,11 @@ from typing import Any
 import httpx
 import pytest
 from PIL import Image
-from support.fake_render_worker import FakeRenderWorker, track_fake_workers
+from support.ui_harness import (
+    make_render_worker_factory,
+    track_fake_workers,
+    wait_for_page,
+)
 from textual.pilot import Pilot
 from textual_image.renderable.tgp import Image as TGPRenderable
 
@@ -50,23 +54,13 @@ async def wait_for_settled_page(
     exclude: GraphicsScreen | None = None,
 ) -> GraphicsScreen:
     """等待目标图形页完成首帧展示且临时 chapter.pdf 归档完成。"""
-
-    async def ready() -> GraphicsScreen:
-        """轮询直到目标图形页首帧显示、非排版态且已归档会话临时 PDF。"""
-        while True:
-            screen = app.screen
-            if (
-                isinstance(screen, GraphicsScreen)
-                and screen is not exclude
-                and screen.picture.image is not None
-                and not screen.rendering
-                and screen.session.has_pdf
-                and (chapter_uid is None or screen.document.chapter.uid == chapter_uid)
-            ):
-                return screen
-            await pilot.pause(0.02)
-
-    return await asyncio.wait_for(ready(), 15)
+    return await wait_for_page(
+        app,
+        pilot,
+        chapter_uid=chapter_uid,
+        exclude=exclude,
+        require_pdf=True,
+    )
 
 
 class SessionCacheScenario:
@@ -451,7 +445,7 @@ async def test_foreground_actions_immediately_preempt_and_cancel_background_next
         monkeypatch,
         scenario,
         delay=0.05,
-        render_worker_factory=lambda: FakeRenderWorker(on_request=gated_request),
+        render_worker_factory=make_render_worker_factory(on_request=gated_request),
     ) as (app, pilot):
         ch2 = await wait_for_settled_page(app, pilot, chapter_uid="2")
         assert ch2.session.page_count >= 3
@@ -524,7 +518,7 @@ async def test_background_prerender_failure_stays_silent_and_logs_sanitized_warn
         monkeypatch,
         scenario,
         delay=0.05,
-        render_worker_factory=lambda: FakeRenderWorker(on_request=fail_prerender),
+        render_worker_factory=make_render_worker_factory(on_request=fail_prerender),
     ) as (app, pilot):
         assert diagnostics.configure()
         log = tmp_path / ".local/state/weread-cli/weread.log"
@@ -563,13 +557,13 @@ async def test_chapter_switch_loads_target_without_settlement_and_reuses_session
         reader = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
         settle_called = False
 
-        async def forbid_settle(*, local_only: bool = False) -> None:
-            """切章不得再触发同步阻塞结算。"""
+        async def forbid_settle() -> None:
+            """切章不得再触发同步阻塞或本地强制结算。"""
             nonlocal settle_called
             settle_called = True
-            raise AssertionError("切章不应触发 settle_before_transition")
+            raise AssertionError("切章不应触发 settle_local_only")
 
-        monkeypatch.setattr(reader, "settle_before_transition", forbid_settle)
+        monkeypatch.setattr(reader.coordinator, "settle_local_only", forbid_settle)
         scenario.requests.clear()
 
         await pilot.press("]")

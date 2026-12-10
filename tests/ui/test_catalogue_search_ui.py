@@ -1,6 +1,5 @@
 """验证目录弹窗 Vim 导航、顶部防抖忽略大小写搜索、按键隔离与选章跳转。"""
 
-import asyncio
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -8,6 +7,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from support.ui_harness import wait_for_page as _wait_for_page
 from textual.app import App
 from textual.pilot import Pilot
 from textual.widgets import Label, ListView, Static
@@ -20,27 +20,8 @@ from weread_cli.storage.progress import ProgressStore
 from weread_cli.terminal import terminal
 from weread_cli.ui.app import WereadApp
 from weread_cli.ui.catalogue import CatalogueScreen
-from weread_cli.ui.graphics_screen import GraphicsScreen
 from weread_cli.ui.search import SearchBar
 from weread_cli.weread.chapter_protocol import encode_id
-
-
-async def _wait_for_page(app: WereadApp, pilot: Pilot[None]) -> GraphicsScreen:
-    """等待 app 与 pilot 展示完成排版的图形书页。"""
-
-    async def ready() -> GraphicsScreen:
-        """轮询直至图形页图片就绪且不在重排。"""
-        while True:
-            screen = app.screen
-            if (
-                isinstance(screen, GraphicsScreen)
-                and screen.picture.image is not None
-                and not screen.rendering
-            ):
-                return screen
-            await pilot.pause(0.02)
-
-    return await asyncio.wait_for(ready(), 15)
 
 
 @asynccontextmanager

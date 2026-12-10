@@ -1,84 +1,15 @@
 """真实阅读界面中途失效的扫码恢复回归。"""
 
 import asyncio
-import io
 from pathlib import Path
 
 import httpx
 import pytest
-from PIL import Image
-from test_position_sync_ui import CloudServer, open_page, sync_app
+from support.ui_harness import RecoveryServer, open_page, sync_app
 
 from weread_cli.ui.graphics_screen import GraphicsScreen
 from weread_cli.ui.library import LibraryScreen
 from weread_cli.ui.login import LoginScreen
-
-
-class RecoveryServer(CloudServer):
-    """仅在 HTTP 边界控制会话失效与扫码回包。"""
-
-    def __init__(
-        self,
-        account: str = "reader",
-        cancel: bool = False,
-        repeat: bool = False,
-        fault: str = "images",
-    ) -> None:
-        """account/cancel/repeat 分别控制换账号、等待扫码及再次失效。"""
-        super().__init__('<img src="https://res.weread.qq.com/test.png">')
-        self.fault = fault
-        self.expired = False
-        self.account, self.cancel, self.repeat = account, cancel, repeat
-        self.scans = 0
-
-    async def respond(self, request: httpx.Request) -> httpx.Response:
-        """request 经过真实客户端，扫码后改用新的合成凭据。"""
-        path = request.url.path
-        if path == "/web/book/chapterInfos":
-            return httpx.Response(
-                200,
-                json={"errCode": -2012}
-                if self.expired and self.fault == "images"
-                else {"data": [{"bookId": "1", "updated": []}]},
-            )
-        if request.url.host == "res.weread.qq.com":
-            picture = io.BytesIO()
-            Image.new("RGB", (8, 8), "red").save(picture, format="PNG")
-            return httpx.Response(200, content=picture.getvalue())
-        if path == "/r/weread-skills":
-            return httpx.Response(200, text="")
-        if path.endswith("getLoginUid"):
-            self.scans += 1
-            return httpx.Response(200, json={"uid": "attempt"})
-        if path.endswith("getLoginInfo"):
-            if self.cancel:
-                return httpx.Response(200, json={})
-            self.expired = self.repeat
-            return httpx.Response(
-                200, json={"webLoginVid": self.account, "accessToken": "fresh-session"}
-            )
-        if path.endswith("renew"):
-            return (
-                httpx.Response(200, json={"errCode": -2012})
-                if self.expired
-                else httpx.Response(200, json={})
-            )
-        if path.endswith("apikeyGet"):
-            if self.expired:
-                return httpx.Response(200, json={"errCode": -2012})
-            return httpx.Response(
-                200,
-                json={
-                    "validKey": True,
-                    "apikey": "key" if self.account == "reader" else "other-key",
-                },
-            )
-        if self.expired and (
-            (path.endswith("/e_2") and self.fault == "stylesheet")
-            or (path.endswith("/e_0") and self.fault == "body")
-        ):
-            return httpx.Response(200, json={"errCode": -2012})
-        return await super().respond(request)
 
 
 @pytest.mark.parametrize("mode", ["same", "different", "cancel", "repeat"])

@@ -127,16 +127,12 @@ async def test_chapter_switch_shows_loading_immediately_while_fetching_uncached_
         chapters=[{"chapterUid": 2, "title": "第一章"}, {"chapterUid": 3, "title": "第二章"}],
         debug_mode=False,
     )
+    from support.ui_harness import wait_for_page
+
     async with app.run_test(size=(100, 40)) as pilot:
         await pilot.pause()
         await pilot.press("enter")
-        async with asyncio.timeout(15):
-            while not (
-                isinstance(app.screen, GraphicsScreen)
-                and not app.screen.rendering
-                and app.screen.picture.image is not None
-            ):
-                await pilot.pause(0.02)
+        await wait_for_page(app, pilot)
         reader = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
         entered = asyncio.Event()
         release = asyncio.Event()
@@ -162,13 +158,7 @@ async def test_chapter_switch_shows_loading_immediately_while_fetching_uncached_
             assert "正在切换章节" in str(loading.query_one(".loading-label", Static).content)
         finally:
             release.set()
-        async with asyncio.timeout(15):
-            while not (
-                isinstance(app.screen, GraphicsScreen)
-                and app.screen.document.chapter.uid == "3"
-                and not app.screen.rendering
-            ):
-                await pilot.pause(0.02)
+        await wait_for_page(app, pilot, chapter_uid="3")
 
 
 async def test_graphics_loading_replaces_toasts_and_docks_debug_bar_at_bottom(
@@ -213,15 +203,9 @@ async def test_graphics_loading_replaces_toasts_and_docks_debug_bar_at_bottom(
         finally:
             first_render_release.set()
 
-        async with asyncio.timeout(15):
-            while not (
-                isinstance(app.screen, GraphicsScreen)
-                and not app.screen.rendering
-                and app.screen.picture.image is not None
-            ):
-                await pilot.pause(0.02)
-        screen = app.screen
-        assert isinstance(screen, GraphicsScreen)
+        from support.ui_harness import wait_for_page
+
+        screen = await wait_for_page(app, pilot)
         loading = screen.query_one("#graphics-loading", LoadingState)
         assert not loading.display
         assert screen.pages.content_size.width > 0 and screen.pages.content_size.height > 0
@@ -276,11 +260,7 @@ async def test_debug_bar_uses_cached_time_summary_without_per_second_sqlite_scan
     import sqlite3
     from dataclasses import replace
 
-    from test_decoupled_reader_sync_ui import (
-        MultiChapterSyncServer,
-        _attach_clock,
-        wait_for_chapter,
-    )
+    from support.ui_harness import MultiChapterSyncServer, attach_clock, wait_for_page
 
     from weread_cli.storage.progress import ProgressStore
     from weread_cli.storage.reading_time import TimeInterval
@@ -323,7 +303,7 @@ async def test_debug_bar_uses_cached_time_summary_without_per_second_sqlite_scan
     async with app.run_test(size=(100, 40)) as pilot:
         await pilot.pause()
         await pilot.press("enter")
-        page = await wait_for_chapter(app, pilot, "2")
+        page = await wait_for_page(app, pilot, chapter_uid="2")
         reader = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
         debug_bar = page.query_one("#debug-status", Static)
 
@@ -331,8 +311,7 @@ async def test_debug_bar_uses_cached_time_summary_without_per_second_sqlite_scan
         assert "本地保留 17秒 · 待确认 10秒" in str(debug_bar.content)
 
         # 2. 每秒刷新 4 次（未到 5 秒检查点）：仅更新有效秒数，绝不打开 SQLite 扫描时长表。
-        now = _attach_clock(reader, page, 100.0)
-        reader.time_saved_at = 100.0
+        now = attach_clock(reader, page, 100.0)
         intervals_calls = 0
         connect_calls = 0
         original_time_intervals = store.time_intervals
@@ -374,7 +353,7 @@ async def test_debug_bar_uses_cached_time_summary_without_per_second_sqlite_scan
         reader.reading_clock.activity()
         now[0] += 26.0
         server.fail_sync_presend = True
-        await reader.settle_current_time()
+        await reader.coordinator.settle_current_time()
         assert "本地保留 23秒 · 待确认 10秒" in str(debug_bar.content)
 
         server.fail_sync_presend = False
@@ -385,7 +364,7 @@ async def test_debug_bar_uses_cached_time_summary_without_per_second_sqlite_scan
 
         # 5. 离书前本地冻结新产生的 3 秒余量 -> 汇总即时刷新本地保留时长（23 + 3 = 26）。
         now[0] += 3.0
-        reader.close_time_interval(local_only=True)
+        reader.coordinator.close_time_interval(local_only=True)
         assert "本地保留 26秒 · 待确认 70秒" in reader.reading_time_status()
 
 
@@ -396,11 +375,7 @@ async def test_debug_bar_reports_unreadable_under_sqlite_lock_and_recovers_after
     """本地存储遇锁冲突时调试栏显示本地记录暂不可读，解锁后下次刷新自动恢复准确秒数。"""
     import sqlite3
 
-    from test_decoupled_reader_sync_ui import (
-        MultiChapterSyncServer,
-        _attach_clock,
-        wait_for_chapter,
-    )
+    from support.ui_harness import MultiChapterSyncServer, attach_clock, wait_for_page
 
     from weread_cli.storage.progress import ProgressStore
     from weread_cli.storage.reading_time import TimeInterval
@@ -428,13 +403,12 @@ async def test_debug_bar_reports_unreadable_under_sqlite_lock_and_recovers_after
     async with app.run_test(size=(100, 40)) as pilot:
         await pilot.pause()
         await pilot.press("enter")
-        page = await wait_for_chapter(app, pilot, "2")
+        page = await wait_for_page(app, pilot, chapter_uid="2")
         reader = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
         debug_bar = page.query_one("#debug-status", Static)
         assert "本地保留 15秒 · 待确认 4秒" in str(debug_bar.content)
 
-        now = _attach_clock(reader, page, 100.0)
-        reader.time_saved_at = 100.0
+        now = attach_clock(reader, page, 100.0)
 
         # 外部独占锁期间触发检查点落盘 -> 调试栏切换为“本地记录暂不可读”且不崩溃。
         writer = sqlite3.connect(store.path)
@@ -459,7 +433,7 @@ async def test_debug_bar_reports_unreadable_under_sqlite_lock_and_recovers_after
         writer = sqlite3.connect(store.path)
         writer.execute("BEGIN EXCLUSIVE")
         try:
-            assert reader.close_time_interval(local_only=True) is None
+            assert reader.coordinator.close_time_interval(local_only=True) is None
             assert "本地记录暂不可读" in str(debug_bar.content)
         finally:
             writer.rollback()

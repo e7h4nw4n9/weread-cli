@@ -1,127 +1,12 @@
 """通过真实书页、临时 SQLite 及受控 HTTP 验证云端恢复生命周期。"""
 
 import asyncio
-import json
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from pathlib import Path
 
-import httpx
 import pytest
-from textual.pilot import Pilot
-from textual_image.renderable.tgp import Image as TGPRenderable
+from support.ui_harness import reader_for, reading_app, wait_for_page
 
-from weread_cli.account.account import AccountService
-from weread_cli.account.credentials import Credentials, CredentialStore
-from weread_cli.storage.progress import ProgressStore
-from weread_cli.terminal import terminal
-from weread_cli.ui.app import WereadApp
-from weread_cli.ui.graphics_screen import GraphicsScreen
 from weread_cli.ui.library import LibraryScreen
-from weread_cli.ui.reader import ReaderScreen
-from weread_cli.weread.chapter_protocol import encode_id
-
-
-async def wait_for_page(app: WereadApp, pilot: Pilot[None]) -> GraphicsScreen:
-    """等待 app/pilot 显示实际完成的图形页，不用内部函数返回充当可见成功。"""
-
-    async def ready() -> GraphicsScreen:
-        """以图片及排版状态为完成条件。"""
-        while True:
-            screen = app.screen
-            if (
-                isinstance(screen, GraphicsScreen)
-                and screen.picture.image is not None
-                and not screen.rendering
-            ):
-                return screen
-            await pilot.pause(0.02)
-
-    return await asyncio.wait_for(ready(), 15)
-
-
-@asynccontextmanager
-async def reading_app(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    cloud: dict[str, int],
-    gate: tuple[asyncio.Event, asyncio.Event] | None = None,
-    quit_sync_timeout: float = WereadApp.QUIT_SYNC_TIMEOUT_SECONDS,
-) -> AsyncIterator[tuple[WereadApp, Pilot[None], ProgressStore]]:
-    """tmp_path 隔离数据库；cloud/gate 控制云端响应和迟到返回时序。"""
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    monkeypatch.setattr(terminal, "Image", TGPRenderable)
-    fixture = json.loads((Path(__file__).parents[1] / "fixtures/chapter.json").read_text())
-    uids = {encode_id(str(uid)): uid for uid in (2, 3, 4)}
-
-    async def respond(request: httpx.Request) -> httpx.Response:
-        """只接受真实读取端点，不允许上传阅读进度或时长。"""
-        path = request.url.path
-        if path == "/r/weread-skills":
-            return httpx.Response(503)
-        if path == "/api/userInfo":
-            return httpx.Response(200, json={})
-        if path.startswith("/web/reader/"):
-            uid = uids[path.rsplit("k", 1)[1]]
-            return httpx.Response(
-                200,
-                text="window.__INITIAL_STATE__="
-                + json.dumps(
-                    {
-                        "reader": {
-                            "psvts": "state",
-                            "bookInfo": {"bookId": "1"},
-                            "currentChapter": {"chapterUid": uid},
-                        }
-                    }
-                ),
-            )
-        if path.startswith("/web/book/chapter/"):
-            name = path.rsplit("/", 1)[1]
-            if name == "e_2":
-                return httpx.Response(200, json={})
-            return httpx.Response(200, text=fixture["parts"][("e_0", "e_1", "e_3").index(name)])
-        assert path == "/api/agent/gateway"
-        api = json.loads(request.content)["api_name"]
-        if api == "/shelf/sync":
-            return httpx.Response(200, json={"books": [{"bookId": "1", "title": "图形阅读测试书"}]})
-        if api == "/book/chapterinfo":
-            return httpx.Response(
-                200,
-                json={
-                    "chapters": [
-                        {"chapterUid": 2, "title": "第一部分", "level": 1},
-                        {"chapterUid": 3, "title": "第一章", "level": 2},
-                        {"chapterUid": 4, "title": "尾声", "level": 1},
-                    ]
-                },
-            )
-        if api == "/book/getprogress":
-            if cloud and gate is not None:
-                gate[0].set()
-                await gate[1].wait()
-            return httpx.Response(200, json={"bookId": "1", "book": cloud})
-        assert api == "/_list"
-        return httpx.Response(200, json={})
-
-    credentials = CredentialStore()
-    credentials.save(Credentials(vid="reader", skey="session", api_key="wrk-test"))
-    store = ProgressStore(tmp_path / "progress.sqlite3")
-    app = WereadApp(
-        AccountService(credentials, httpx.MockTransport(respond)),
-        store,
-        quit_sync_timeout=quit_sync_timeout,
-    )
-    async with app.run_test(size=(100, 40)) as pilot:
-        await pilot.pause()
-        await pilot.press("enter")
-        yield app, pilot, store
-
-
-def reader_for(app: WereadApp) -> ReaderScreen:
-    """从 app 当前阅读栈取得真实控制器。"""
-    return next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
 
 
 async def test_cloud_adoption_survives_another_sync_until_catalogue_cancel(

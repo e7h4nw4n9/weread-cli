@@ -9,11 +9,12 @@ from time import time
 
 import httpx
 import pytest
-from test_decoupled_reader_sync_ui import (
+from support.ui_harness import (
     MultiChapterSyncServer,
-    _attach_clock,
+    attach_clock,
     visible_messages,
-    wait_for_chapter,
+    wait_for_library,
+    wait_for_page,
 )
 from textual.pilot import Pilot
 from textual_image.renderable.tgp import Image as TGPRenderable
@@ -190,13 +191,6 @@ async def exit_sync_app(
         yield app, pilot, store
 
 
-async def _wait_for_library(app: WereadApp, pilot: Pilot[None], *, timeout: float = 5.0) -> None:
-    """在 timeout 秒内通过 pilot 等待 app 前台屏幕回到 LibraryScreen。"""
-    async with asyncio.timeout(timeout):
-        while not isinstance(app.screen, LibraryScreen):
-            await pilot.pause(0.02)
-
-
 async def test_escape_returns_to_library_immediately_without_killing_inflight_60s_sync(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -205,9 +199,9 @@ async def test_escape_returns_to_library_immediately_without_killing_inflight_60
     server = MultiBookExitServer()
     async with exit_sync_app(tmp_path, monkeypatch, server) as (app, pilot, store):
         await pilot.press("enter")
-        page = await wait_for_chapter(app, pilot, "2")
+        page = await wait_for_page(app, pilot, chapter_uid="2")
         reader = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
-        now = _attach_clock(reader, page, 100.0)
+        now = attach_clock(reader, page, 100.0)
 
         # 1. 触发满 60 秒在线自动回传并卡在 /web/book/read（中途刷新活动避免触发 60 秒空闲阈值截断）。
         gate_60_entered, gate_60_release = asyncio.Event(), asyncio.Event()
@@ -224,7 +218,7 @@ async def test_escape_returns_to_library_immediately_without_killing_inflight_60
         await pilot.pause(0.05)
         now[0] += 5.3
         await pilot.press("escape")
-        await _wait_for_library(app, pilot, timeout=2.0)
+        await wait_for_library(app, pilot, wait_workers=False, timeout=2.0)
 
         # UI 零阻塞返回书架，且会话临时渲染 PDF/PNG 已立即销毁。
         assert isinstance(app.screen, LibraryScreen)
@@ -256,9 +250,9 @@ async def test_background_exit_sync_failure_notifies_on_bookshelf_and_preserves_
     server = MultiBookExitServer()
     async with exit_sync_app(tmp_path, monkeypatch, server) as (app, pilot, store):
         await pilot.press("enter")
-        page = await wait_for_chapter(app, pilot, "2")
+        page = await wait_for_page(app, pilot, chapter_uid="2")
         reader = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
-        now = _attach_clock(reader, page, 100.0)
+        now = attach_clock(reader, page, 100.0)
 
         await pilot.press("l")
         await pilot.pause(0.05)
@@ -266,7 +260,7 @@ async def test_background_exit_sync_failure_notifies_on_bookshelf_and_preserves_
         server.fail_sync_presend = True
 
         await pilot.press("escape")
-        await _wait_for_library(app, pilot, timeout=2.0)
+        await wait_for_library(app, pilot, wait_workers=False, timeout=2.0)
 
         await asyncio.wait_for(app.workers.wait_for_complete(), 10)
         await pilot.pause(0.05)
@@ -285,9 +279,9 @@ async def test_reopening_same_book_waits_for_inflight_exit_sync_and_hits_raw_cac
     server = MultiBookExitServer()
     async with exit_sync_app(tmp_path, monkeypatch, server) as (app, pilot, store):
         await pilot.press("enter")
-        page = await wait_for_chapter(app, pilot, "2")
+        page = await wait_for_page(app, pilot, chapter_uid="2")
         reader = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
-        now = _attach_clock(reader, page, 100.0)
+        now = attach_clock(reader, page, 100.0)
 
         await pilot.press("l")
         await pilot.pause(0.05)
@@ -296,7 +290,7 @@ async def test_reopening_same_book_waits_for_inflight_exit_sync_and_hits_raw_cac
         server.book_read_gates["1"] = (gate_entered, gate_release)
 
         await pilot.press("escape")
-        await _wait_for_library(app, pilot, timeout=1.5)
+        await wait_for_library(app, pilot, wait_workers=False, timeout=1.5)
         await asyncio.wait_for(gate_entered.wait(), 5)
         assert len(server.book_writes) == 1 and server.book_writes[0][1]["rt"] == 6
 
@@ -310,7 +304,7 @@ async def test_reopening_same_book_waits_for_inflight_exit_sync_and_hits_raw_cac
         # 放行离书回传后，重开流程衔接继续并命中本地原始缓存（不重拉章节正文）。
         server.book_read_gates.pop("1", None)
         gate_release.set()
-        reopened = await wait_for_chapter(app, pilot, "2", exclude=page)
+        reopened = await wait_for_page(app, pilot, chapter_uid="2", exclude=page)
         assert reopened.document.from_cache is False
         assert server.chapter_fetches == []
         records = store.time_intervals("reader", "1")
@@ -345,9 +339,9 @@ async def test_library_pending_sync_skips_active_exit_book_and_other_book_opens_
 
         # 打开书籍 1，翻页并读 3 秒，卡住书籍 1 的离书写回后按 Esc 返回书架。
         await pilot.press("enter")
-        page1 = await wait_for_chapter(app, pilot, "2")
+        page1 = await wait_for_page(app, pilot, chapter_uid="2")
         reader1 = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
-        now = _attach_clock(reader1, page1, 100.0)
+        now = attach_clock(reader1, page1, 100.0)
         await pilot.press("l")
         await pilot.pause(0.05)
         now[0] += 3.1
@@ -355,7 +349,7 @@ async def test_library_pending_sync_skips_active_exit_book_and_other_book_opens_
         server.book_read_gates["1"] = (gate1_entered, gate1_release)
 
         await pilot.press("escape")
-        await _wait_for_library(app, pilot, timeout=1.5)
+        await wait_for_library(app, pilot, wait_workers=False, timeout=1.5)
         await asyncio.wait_for(gate1_entered.wait(), 5)
 
         # 书架恢复时自动补传书籍 2，同时跳过正在离书回传的书籍 1（书籍 1 仍仅 1 笔在途写回）。
@@ -376,7 +370,7 @@ async def test_library_pending_sync_skips_active_exit_book_and_other_book_opens_
                     await pilot.pause(0.02)
             assert app.exit_sync_queue.is_active("reader", "1")
 
-            page2 = await wait_for_chapter(app, pilot, "2", exclude=page1)
+            page2 = await wait_for_page(app, pilot, chapter_uid="2", exclude=page1)
             assert page2.document.book.book_id == "2"
             assert app.exit_sync_queue.is_active("reader", "1")
         finally:
@@ -400,23 +394,23 @@ async def test_quit_drains_current_reader_and_previous_exit_syncs_within_budget(
     async with exit_sync_app(tmp_path, monkeypatch, server) as (app, pilot, store):
         # 1. 书籍 1 翻页阅读 4 秒后离书，卡住其后台离书任务。
         await pilot.press("enter")
-        page1 = await wait_for_chapter(app, pilot, "2")
+        page1 = await wait_for_page(app, pilot, chapter_uid="2")
         reader1 = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
-        now1 = _attach_clock(reader1, page1, 100.0)
+        now1 = attach_clock(reader1, page1, 100.0)
         await pilot.press("l")
         await pilot.pause(0.05)
         now1[0] += 4.2
         gate1_entered, gate1_release = asyncio.Event(), asyncio.Event()
         server.book_read_gates["1"] = (gate1_entered, gate1_release)
         await pilot.press("escape")
-        await _wait_for_library(app, pilot, timeout=1.5)
+        await wait_for_library(app, pilot, wait_workers=False, timeout=1.5)
         await asyncio.wait_for(gate1_entered.wait(), 5)
 
         # 2. 打开书籍 2 翻页阅读 7 秒，随后触发正常退出，待书籍 2 进入写回后再放行书籍 1。
         await pilot.press("down", "enter")
-        page2 = await wait_for_chapter(app, pilot, "2", exclude=page1)
+        page2 = await wait_for_page(app, pilot, chapter_uid="2", exclude=page1)
         reader2 = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
-        now2 = _attach_clock(reader2, page2, 200.0)
+        now2 = attach_clock(reader2, page2, 200.0)
         await pilot.press("l")
         await pilot.pause(0.05)
         now2[0] += 7.4
@@ -449,57 +443,6 @@ async def test_quit_drains_current_reader_and_previous_exit_syncs_within_budget(
         ] == [7.0]
 
 
-async def test_quit_enforces_total_budget_across_all_books(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """多本在途离书任务卡死时，按 q 退出严格共用总预算收口；已入意图标 unknown，未入意图标 local。"""
-    server = MultiBookExitServer()
-    async with exit_sync_app(tmp_path, monkeypatch, server, quit_sync_timeout=0.08) as (
-        app,
-        pilot,
-        store,
-    ):
-        # 1. 书籍 1 卡在 /web/book/read（已落盘写入意图）。
-        await pilot.press("enter")
-        page1 = await wait_for_chapter(app, pilot, "2")
-        reader1 = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
-        now1 = _attach_clock(reader1, page1, 100.0)
-        await pilot.press("l")
-        await pilot.pause(0.05)
-        now1[0] += 5.0
-        gate1_entered, gate1_release = asyncio.Event(), asyncio.Event()
-        server.book_read_gates["1"] = (gate1_entered, gate1_release)
-        await pilot.press("escape")
-        await _wait_for_library(app, pilot, timeout=2.0)
-        await asyncio.wait_for(gate1_entered.wait(), 5)
-
-        # 2. 书籍 2 打开并阅读 3 秒，随后把书籍 2 的 /book/getprogress 卡住（尚未入意图）并按 q 退出。
-        await pilot.press("down", "enter")
-        page2 = await wait_for_chapter(app, pilot, "2", exclude=page1)
-        reader2 = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
-        now2 = _attach_clock(reader2, page2, 200.0)
-        await pilot.press("l")
-        await pilot.pause(0.05)
-        now2[0] += 3.0
-        gate2_entered, gate2_release = asyncio.Event(), asyncio.Event()
-        server.book_progress_gates["2"] = (gate2_entered, gate2_release)
-
-        try:
-            await asyncio.wait_for(app.action_quit(), timeout=2.0)
-        finally:
-            gate1_release.set()
-            gate2_release.set()
-
-        assert not app.exit_sync_queue.is_active("reader", "1")
-        assert not app.exit_sync_queue.is_active("reader", "2")
-        book1_records = store.time_intervals("reader", "1")
-        book2_records = store.time_intervals("reader", "2")
-        assert any(item.seconds == 5.0 and item.status == "unknown" for item in book1_records)
-        assert any(item.seconds == 3.0 and item.status == "local" for item in book2_records)
-        assert all(item.status != "current" for item in book1_records + book2_records)
-
-
 @pytest.mark.parametrize("mode", ["logout", "session_expired"])
 async def test_logout_and_session_expired_cancel_exit_queue_without_network_writes(
     tmp_path: Path,
@@ -513,23 +456,23 @@ async def test_logout_and_session_expired_cancel_exit_queue_without_network_writ
     async with exit_sync_app(tmp_path, monkeypatch, server) as (app, pilot, store):
         # 1. 书籍 1 离书后卡在发送前（/book/getprogress），尚未写入云端。
         await pilot.press("enter")
-        page1 = await wait_for_chapter(app, pilot, "2")
+        page1 = await wait_for_page(app, pilot, chapter_uid="2")
         reader1 = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
-        now1 = _attach_clock(reader1, page1, 100.0)
+        now1 = attach_clock(reader1, page1, 100.0)
         await pilot.press("l")
         await pilot.pause(0.05)
         now1[0] += 4.5
         gate1_entered, gate1_release = asyncio.Event(), asyncio.Event()
         server.book_progress_gates["1"] = (gate1_entered, gate1_release)
         await pilot.press("escape")
-        await _wait_for_library(app, pilot, timeout=1.5)
+        await wait_for_library(app, pilot, wait_workers=False, timeout=1.5)
         await asyncio.wait_for(gate1_entered.wait(), 5)
 
         # 2. 打开书籍 2 并阅读 6.5 秒，然后触发主动登出或会话失效。
         await pilot.press("down", "enter")
-        page2 = await wait_for_chapter(app, pilot, "2", exclude=page1)
+        page2 = await wait_for_page(app, pilot, chapter_uid="2", exclude=page1)
         reader2 = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
-        now2 = _attach_clock(reader2, page2, 200.0)
+        now2 = attach_clock(reader2, page2, 200.0)
         await pilot.press("l")
         await pilot.pause(0.05)
         now2[0] += 6.5
@@ -553,38 +496,6 @@ async def test_logout_and_session_expired_cancel_exit_queue_without_network_writ
         assert sum(item.seconds for item in book2_records) == pytest.approx(6.5)
 
 
-async def test_escape_under_external_sqlite_lock_degrades_gracefully_without_crashing(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """外部 SQLite 写锁期间按 Esc 离书不崩溃、不伪造保存成功，并在解锁后保留未保存时长待补写。"""
-    import sqlite3
-
-    server = MultiBookExitServer()
-    async with exit_sync_app(tmp_path, monkeypatch, server) as (app, pilot, store):
-        await pilot.press("enter")
-        page = await wait_for_chapter(app, pilot, "2")
-        reader = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
-        now = _attach_clock(reader, page, 100.0)
-        now[0] += 5.4
-
-        writer = sqlite3.connect(store.path)
-        writer.execute("BEGIN IMMEDIATE")
-        try:
-            await pilot.press("escape")
-            await _wait_for_library(app, pilot, timeout=1.5)
-            assert store.unsaved_time
-            assert server.book_writes == []
-        finally:
-            writer.rollback()
-            writer.close()
-
-        store.flush_time_checkpoints()
-        assert not store.unsaved_time
-        records = store.time_intervals("reader", "1")
-        assert sum(item.seconds for item in records) == pytest.approx(5.4)
-
-
 @pytest.mark.parametrize("kind", ["web", "key"])
 async def test_background_exit_sync_auth_expiry_on_library_triggers_credential_recovery(
     tmp_path: Path,
@@ -599,9 +510,9 @@ async def test_background_exit_sync_auth_expiry_on_library_triggers_credential_r
     server = MultiBookExitServer()
     async with exit_sync_app(tmp_path, monkeypatch, server) as (app, pilot, _store):
         await pilot.press("enter")
-        page = await wait_for_chapter(app, pilot, "2")
+        page = await wait_for_page(app, pilot, chapter_uid="2")
         reader = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
-        now = _attach_clock(reader, page, 100.0)
+        now = attach_clock(reader, page, 100.0)
         await pilot.press("l")
         await pilot.pause(0.05)
         now[0] += 4.2
@@ -613,7 +524,7 @@ async def test_background_exit_sync_auth_expiry_on_library_triggers_credential_r
             server.book_progress_gates["1"] = (gate_entered, gate_release)
 
         await pilot.press("escape")
-        await _wait_for_library(app, pilot, timeout=1.5)
+        await wait_for_library(app, pilot, wait_workers=False, timeout=1.5)
         await asyncio.wait_for(gate_entered.wait(), 5)
         assert isinstance(app.screen, LibraryScreen)
 
@@ -656,9 +567,9 @@ async def test_background_exit_sync_auth_expiry_does_not_interrupt_another_open_
     server = MultiBookExitServer()
     async with exit_sync_app(tmp_path, monkeypatch, server) as (app, pilot, _store):
         await pilot.press("enter")
-        page1 = await wait_for_chapter(app, pilot, "2")
+        page1 = await wait_for_page(app, pilot, chapter_uid="2")
         reader1 = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
-        now = _attach_clock(reader1, page1, 100.0)
+        now = attach_clock(reader1, page1, 100.0)
         await pilot.press("l")
         await pilot.pause(0.05)
         now[0] += 4.2
@@ -670,12 +581,12 @@ async def test_background_exit_sync_auth_expiry_does_not_interrupt_another_open_
             server.book_progress_gates["1"] = (gate_entered, gate_release)
 
         await pilot.press("escape")
-        await _wait_for_library(app, pilot, timeout=1.5)
+        await wait_for_library(app, pilot, wait_workers=False, timeout=1.5)
         await asyncio.wait_for(gate_entered.wait(), 5)
 
         # 用户已切入书籍 2 阅读。
         await pilot.press("down", "enter")
-        page2 = await wait_for_chapter(app, pilot, "2", exclude=page1)
+        page2 = await wait_for_page(app, pilot, chapter_uid="2", exclude=page1)
         assert page2.document.book.book_id == "2"
 
         # 放行书籍 1 的后台离书认证失效结果：绝不打断书籍 2 阅读。

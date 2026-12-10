@@ -1,34 +1,15 @@
 """真实书架操作遇外部 SQLite 排他锁时保持可用，不把读取失败当成无记录。"""
 
-import asyncio
 import sqlite3
 from pathlib import Path
 
 import pytest
-from test_reader_lifecycle import reading_app, wait_for_page
-from textual.pilot import Pilot
+from support.ui_harness import reading_app, wait_for_library, wait_for_page
 from textual.widgets import ListView
 
 from weread_cli.core import diagnostics
-from weread_cli.ui.app import WereadApp
 from weread_cli.ui.library import LibraryScreen
 from weread_cli.ui.reader import ReaderScreen
-
-
-async def wait_for_library(app: WereadApp, pilot: Pilot[None]) -> LibraryScreen:
-    """等待 app/pilot 完成实际返回书架及相关后台任务。"""
-
-    async def ready() -> LibraryScreen:
-        """仅以实际书架成为当前屏幕为返回条件。"""
-        while True:
-            screen = app.screen
-            if isinstance(screen, LibraryScreen):
-                return screen
-            await pilot.pause(0.02)
-
-    library = await asyncio.wait_for(ready(), 5)
-    await app.workers.wait_for_complete()
-    return library
 
 
 @pytest.mark.parametrize(

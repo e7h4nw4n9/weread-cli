@@ -11,6 +11,7 @@ from pathlib import Path
 import httpx
 import pytest
 from PIL import Image
+from support.ui_harness import wait_for_page
 from textual.pilot import Pilot
 from textual_image.renderable.tgp import Image as TGPRenderable
 
@@ -21,7 +22,6 @@ from weread_cli.reading.source_positions import prepare_document
 from weread_cli.storage.progress import ProgressStore
 from weread_cli.terminal import terminal
 from weread_cli.ui.app import WereadApp
-from weread_cli.ui.graphics_screen import GraphicsScreen
 from weread_cli.ui.library import LibraryScreen
 from weread_cli.ui.reader import ReaderScreen
 from weread_cli.weread.chapter_protocol import encode_id
@@ -35,32 +35,6 @@ def _image_archive() -> bytes:
     with zipfile.ZipFile(archive, "w") as bundle:
         bundle.writestr("Images/picture-key", image.getvalue())
     return archive.getvalue()
-
-
-async def wait_for_page(
-    app: WereadApp,
-    pilot: Pilot[None],
-    *,
-    chapter_uid: str | None = None,
-    exclude: GraphicsScreen | None = None,
-) -> GraphicsScreen:
-    """等待 app/pilot 显示实际完成的图形页，可指定目标 chapter_uid 或排除旧页面 exclude。"""
-
-    async def ready() -> GraphicsScreen:
-        """轮询直到目标图形页首帧完成且不在排版中。"""
-        while True:
-            screen = app.screen
-            if (
-                isinstance(screen, GraphicsScreen)
-                and screen is not exclude
-                and screen.picture.image is not None
-                and not screen.rendering
-                and (chapter_uid is None or screen.document.chapter.uid == chapter_uid)
-            ):
-                return screen
-            await pilot.pause(0.02)
-
-    return await asyncio.wait_for(ready(), 15)
 
 
 class PrefetchScenario:

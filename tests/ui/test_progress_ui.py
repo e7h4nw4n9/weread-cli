@@ -235,26 +235,15 @@ async def test_selecting_book_resumes_saved_chapter_and_chapter_change_is_commit
     saved = store.save(document, anchor, updated_at=123)
     credentials = CredentialStore()
     credentials.save(Credentials(vid="reader", skey="session", api_key="wrk-test"))
+    from support.ui_harness import wait_for_page
+
     account = AccountService(credentials, transport=httpx.MockTransport(respond))
     app = WereadApp(account=account, progress=store)
     async with app.run_test(size=(100, 40)) as pilot:
         await asyncio.wait_for(app.workers.wait_for_complete(), 5)
         await pilot.pause()
         await pilot.click("#books ListItem")
-
-        async def wait_for_restored_page() -> GraphicsScreen:
-            """从公开可见的书页判断自动恢复已经完成。"""
-            while True:
-                screen = app.screen
-                if (
-                    isinstance(screen, GraphicsScreen)
-                    and screen.picture.image is not None
-                    and not screen.rendering
-                ):
-                    return screen
-                await pilot.pause(0.02)
-
-        screen = await asyncio.wait_for(wait_for_restored_page(), 15)
+        screen = await wait_for_page(app, pilot)
         assert screen.document.chapter.uid == "3"
         assert screen.reading_anchor == anchor
         assert store.load("reader", "1") == saved

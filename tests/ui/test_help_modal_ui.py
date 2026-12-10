@@ -8,6 +8,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from support.ui_harness import wait_for_page as _wait_for_page
 from textual.app import App
 from textual.pilot import Pilot
 from textual.widgets import Footer, Header, ListView, Static
@@ -32,24 +33,6 @@ from weread_cli.ui.navigation import (
 from weread_cli.ui.reader import ReaderScreen
 from weread_cli.ui.search import SearchBar
 from weread_cli.weread.chapter_protocol import encode_id
-
-
-async def _wait_for_page(app: WereadApp, pilot: Pilot[None]) -> GraphicsScreen:
-    """等待 app/pilot 完成首帧排版并显示图形阅读页。"""
-
-    async def ready() -> GraphicsScreen:
-        """持续轮询直到图形页渲染完成。"""
-        while True:
-            screen = app.screen
-            if (
-                isinstance(screen, GraphicsScreen)
-                and screen.picture.image is not None
-                and not screen.rendering
-            ):
-                return screen
-            await pilot.pause(0.02)
-
-    return await asyncio.wait_for(ready(), 15)
 
 
 @asynccontextmanager

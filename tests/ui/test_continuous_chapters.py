@@ -4,7 +4,7 @@ import asyncio
 from pathlib import Path
 
 import pytest
-from test_reader_navigation import reading_app, wait_for_page
+from support.ui_harness import reading_app, wait_for_page
 
 from weread_cli.core.models import Book, Chapter, ChapterDocument
 from weread_cli.ui.reader import ReaderScreen
