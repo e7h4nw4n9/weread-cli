@@ -5,6 +5,7 @@ import json
 import httpx
 from support.ui_harness import visible_messages
 from textual.app import App
+from textual.geometry import Size
 from textual.widgets import Label, ListItem, ListView, Static
 
 from weread_cli.account.account import AccountService
@@ -204,3 +205,40 @@ async def test_startup_config_warnings_display_in_message_host_with_default_fall
         assert any("配置文件读取或解析失败" in msg for msg in visible_messages(app))
         linenos = list(app.screen.query(".book-lineno").results(Static))
         assert [str(w.content) for w in linenos] == [" 1", " 1"]
+
+
+async def test_bookshelf_hovered_visible_first_row_keeps_transparent_background_and_highlight() -> (
+    None
+):
+    """鼠标停留在可视首行并滚动书架时，未选中可视首行保持透明背景，且悬停选中行保留高亮背景。"""
+    books = [
+        {"bookId": f"b{i}", "title": f"书籍 {i:02d}", "readUpdateTime": 1000 - i}
+        for i in range(1, 21)
+    ]
+    app = _make_shelf_app(books)
+    async with app.run_test(size=(80, 10)) as pilot:
+        await pilot.pause()
+        shelf = app.screen.query_one("#books", ListView)
+        items = list(shelf.query(ListItem))
+
+        def row_bgs(y: int) -> list[str | None]:
+            strip = app.screen._compositor.render_strips(Size(80, 10))[y]
+            return list(
+                dict.fromkeys(
+                    (seg.style.bgcolor.name if seg.style and seg.style.bgcolor else None)
+                    for seg in strip._segments
+                )
+            )
+
+        # 悬停在当前选中的首行时，聚焦高亮背景应保持（不被 hover 规则覆盖为透明）。
+        await pilot.hover("#books", offset=(5, 0))
+        await pilot.pause()
+        assert items[0].has_class("-hovered")
+        assert items[0].has_class("-highlight")
+        assert "color(4)" in row_bgs(0)
+
+        # 下移并滚动列表后，新的可视首行（非第 1 条数据）虽带 -hovered，仍须保持默认透明背景。
+        await pilot.press("1", "5", "j")
+        await pilot.pause()
+        assert row_bgs(0) == ["default"]
+        assert "#000000" not in row_bgs(0)

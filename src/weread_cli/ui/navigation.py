@@ -87,6 +87,20 @@ class NavigationList(ListView):
 
     BINDINGS: ClassVar[list[BindingType]] = [*_NAVIGATION_LIST_BINDINGS]
 
+    # textual-ansi 中 ListView 默认 $block-hover-background (#00000019) 与 ansi_default 混合后会退化为纯黑 #000000；
+    # 禁用悬停背景并按顺序重申失焦/聚焦选中态，避免鼠标停留在可视首行并滚动列表时持续出现黑底。
+    DEFAULT_CSS = """
+    NavigationList > ListItem.-hovered {
+        background: transparent;
+    }
+    NavigationList > ListItem.-highlight {
+        background: $block-cursor-blurred-background;
+    }
+    NavigationList:focus > ListItem.-highlight {
+        background: $block-cursor-background;
+    }
+    """
+
     _prefix_state: VimPrefixState | None = None
 
     def _prefix(self) -> VimPrefixState:
