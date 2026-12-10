@@ -13,12 +13,14 @@ from textual.screen import Screen
 from textual.widgets import Label, ListItem, ListView, Static
 
 from weread_cli.account.account import AccountService
+from weread_cli.core.config import AppConfig, LineNumberMode
 from weread_cli.core.diagnostics import failure, info, warning
 from weread_cli.reading.reading_resume import ResumePlan, select_resume
 from weread_cli.rendering.graphics_render import RenderWorkerFactory
-from weread_cli.storage.progress import ProgressStore
+from weread_cli.storage.progress import LastOpenedBook, ProgressStore
 from weread_cli.sync.exit_queue import BookExitSyncQueue
 from weread_cli.sync.position_sync import PositionSync
+from weread_cli.ui.command_hint import CommandHint
 from weread_cli.ui.help_screen import HelpScreen
 from weread_cli.ui.loading import LoadingState
 from weread_cli.ui.navigation import LIBRARY_BINDINGS, NavigationList
@@ -33,6 +35,28 @@ from weread_cli.weread.provider import (
     ProviderError,
     WereadProvider,
 )
+
+
+def line_number_width(total: int) -> int:
+    """根据当前可见列表总行数 total 计算行号列宽（至少 2 列，百本以上自动扩展）。"""
+    return max(2, len(str(max(1, total))))
+
+
+def format_line_number(
+    index: int,
+    selected_index: int | None,
+    total: int,
+    mode: LineNumberMode,
+) -> str:
+    """按行号模式 mode 格式化第 index 行（0-based）的右对齐行号文本；隐藏模式返回空串。"""
+    if mode == "none":
+        return ""
+    width = line_number_width(total)
+    if mode == "absolute" or selected_index is None or index == selected_index:
+        value = index + 1
+    else:
+        value = abs(index - selected_index)
+    return f"{value:>{width}}"
 
 
 class LibraryScreen(Screen[None]):
@@ -63,11 +87,21 @@ class LibraryScreen(Screen[None]):
         height: 1fr; width: 100%; border: none;
         background: transparent; background-tint: transparent;
     }
-    LibraryScreen #books > ListItem {
-        background: transparent; color: $foreground; text-style: none;
-    }
-    LibraryScreen #books > ListItem.-highlight { text-style: bold underline; }
     LibraryScreen .book-row { height: auto; }
+    LibraryScreen .book-lineno {
+        height: 1; margin-right: 1;
+        background: transparent; color: $text-muted; text-style: dim; text-align: right;
+    }
+    LibraryScreen #books > ListItem.-highlight .book-lineno {
+        background: transparent;
+        color: $block-cursor-blurred-foreground;
+        text-style: $block-cursor-blurred-text-style;
+    }
+    LibraryScreen #books:focus > ListItem.-highlight .book-lineno {
+        background: transparent;
+        color: $block-cursor-foreground;
+        text-style: $block-cursor-text-style;
+    }
     LibraryScreen .book-pin { width: 3; height: 1; }
     LibraryScreen .book-title { width: 1fr; padding: 0; }
     """
@@ -80,13 +114,16 @@ class LibraryScreen(Screen[None]):
         home: bool = False,
         debug_mode: bool = False,
         render_worker_factory: RenderWorkerFactory | None = None,
+        config: AppConfig | None = None,
     ) -> None:
-        """account 提供账号边界，progress 为隔离的位置存储，home 表示书架是首页，debug_mode 控制诊断信息，render_worker_factory 可选注入渲染执行器工厂。"""
+        """account 提供账号边界，progress 为隔离的位置存储，home 表示书架是首页，debug_mode 控制诊断信息，render_worker_factory 可选注入渲染执行器工厂，config 注入只读用户配置。"""
         super().__init__()
         self.account = account
         self.home = home
         self.debug_mode = debug_mode
         self.progress = progress
+        self.config = config if config is not None else AppConfig()
+        self.line_number_mode: LineNumberMode = self.config.library.line_numbers
         self._render_worker_factory = render_worker_factory
         self.provider = WereadProvider(
             account.credentials, account.transport, cache_reads=progress is not None
@@ -101,7 +138,10 @@ class LibraryScreen(Screen[None]):
         self.notice_version = 0
         self.loading_books = False
         self._refresh_on_resume = False
+        self._preferred_book_id: str | None = None
         self._rendered_books: list[tuple[str, str, bool]] = []
+        self._line_number_widgets: list[Static] = []
+        self._line_number_texts: list[str] = []
 
     def compose(self) -> ComposeResult:
         """生成顶部隐藏搜索框、单栏书籍列表、居中加载态与底部调试状态栏。"""
@@ -117,6 +157,7 @@ class LibraryScreen(Screen[None]):
         status = Static("", id="library-status", markup=False)
         status.display = self.debug_mode
         yield status
+        yield CommandHint(id="command-hint", bottom_inset=1 if self.debug_mode else 0)
 
     def on_mount(self) -> None:
         """启动当前账号的书架读取。"""
@@ -126,8 +167,13 @@ class LibraryScreen(Screen[None]):
         self.set_interval(30, self.retry_pending_books)
 
     def on_resize(self) -> None:
-        """窗口缩放时同步居中目录加载浮卡。"""
+        """窗口缩放时同步居中目录加载浮卡并重算右下角命令提示位置。"""
         self.center_catalogue_loading()
+        self.query_one("#command-hint", CommandHint).reposition()
+
+    def on_navigation_list_prefix_changed(self, event: NavigationList.PrefixChanged) -> None:
+        """同步右下角按需命令前缀提示浮层。"""
+        self.query_one("#command-hint", CommandHint).set_prefix(event.text)
 
     def center_catalogue_loading(self) -> None:
         """按当前窗口尺寸计算目录加载浮卡的居中偏移。"""
@@ -240,6 +286,21 @@ class LibraryScreen(Screen[None]):
             return
         self.show_status()
 
+    def _visible_book_index(self, book_id: str | None) -> int | None:
+        """返回 book_id 在当前可见列表 self.books 中的索引，不存在时返回 None。"""
+        if book_id is None:
+            return None
+        return next(
+            (index for index, book in enumerate(self.books) if book.book_id == book_id),
+            None,
+        )
+
+    def _select_shelf_index(self, shelf: ListView, index: int) -> None:
+        """将书架列表 shelf 高亮定位到合法索引 index 并滚动至可见。"""
+        if 0 <= index < len(shelf.children):
+            shelf.index = index
+            shelf.scroll_to_widget(shelf.children[index], animate=False)
+
     async def apply_book_filter(self) -> None:
         """按当前搜索关键字忽略大小写过滤书架并保持原排序，仅在展示内容变化时批量重建列表。"""
         async with self._filter_lock:
@@ -255,33 +316,51 @@ class LibraryScreen(Screen[None]):
                 book for book in self.all_books if matches_query(book.title, self.search_query)
             ]
             signature = [(book.book_id, book.title, book.pinned) for book in self.books]
+            preferred_index = self._visible_book_index(self._preferred_book_id)
             if signature != self._rendered_books:
-                items = [
-                    ListItem(
-                        Horizontal(
-                            Static("📌" if book.pinned else "", classes="book-pin"),
-                            Label(book.title, classes="book-title", markup=False),
-                            classes="book-row",
-                        )
-                    )
-                    for book in self.books
-                ]
+                total = len(self.books)
+                selected_index = self._visible_book_index(
+                    selected.book_id if selected is not None else None
+                )
+                target_index = (
+                    preferred_index
+                    if preferred_index is not None
+                    else (selected_index if selected_index is not None else 0)
+                )
+                width = line_number_width(total)
+                lineno_widgets: list[Static] = []
+                lineno_texts: list[str] = []
+                items: list[ListItem] = []
+                for index, book in enumerate(self.books):
+                    row_children: list[Static | Label] = []
+                    if self.line_number_mode != "none":
+                        text = format_line_number(index, target_index, total, self.line_number_mode)
+                        lineno = Static(text, classes="book-lineno", markup=False)
+                        lineno.styles.width = width
+                        lineno_widgets.append(lineno)
+                        lineno_texts.append(text)
+                        row_children.append(lineno)
+                    row_children.append(Static("📌" if book.pinned else "", classes="book-pin"))
+                    row_children.append(Label(book.title, classes="book-title", markup=False))
+                    items.append(ListItem(Horizontal(*row_children, classes="book-row")))
                 await shelf.clear()
                 if not self.is_attached or not self.app.is_running:
                     return
+                self._line_number_widgets = lineno_widgets
+                self._line_number_texts = lineno_texts
                 if items:
                     await shelf.extend(items)
                     if not self.is_attached or not self.app.is_running:
                         return
-                    shelf.index = next(
-                        (
-                            index
-                            for index, book in enumerate(self.books)
-                            if selected is not None and book.book_id == selected.book_id
-                        ),
-                        0,
-                    )
+                    if preferred_index is not None:
+                        self._preferred_book_id = None
+                    self._select_shelf_index(shelf, target_index)
+                    self._refresh_line_numbers(shelf.index)
                 self._rendered_books = signature
+            elif preferred_index is not None:
+                self._select_shelf_index(shelf, preferred_index)
+                self._preferred_book_id = None
+                self._refresh_line_numbers(shelf.index)
             state = self.query_one("#library-state", Static)
             if not self.all_books:
                 state.update("暂无支持阅读的电子书。")
@@ -323,14 +402,83 @@ class LibraryScreen(Screen[None]):
         if not self.loading_books:
             self.query_one("#library-search", SearchBar).open()
 
+    def _open_book(self, book: Book, *, preferred_highlight: bool = False) -> None:
+        """统一入口打开指定书籍 book；preferred_highlight 为真时同步高亮并在返架后优先回位。"""
+        self._preferred_book_id = book.book_id if preferred_highlight else None
+        if preferred_highlight:
+            shelf = self.query_one("#books", NavigationList)
+            visible_index = self._visible_book_index(book.book_id)
+            if visible_index is not None:
+                self._select_shelf_index(shelf, visible_index)
+        self.notice_version += 1
+        self.workers.cancel_group(self, "pending-sync")
+        self.run_worker(self.load_chapters(book), group="catalogue", exclusive=True)
+
+    def _select_last_read_book(self) -> Book | None:
+        """在完整书架有效电子书中忽略置顶分组，综合云端/本地阅读时间与本机最近打开时间选出最新一本书。"""
+        if not self.all_books:
+            return None
+        local_times: dict[str, float] = {}
+        last_opened: LastOpenedBook | None = None
+        if self.progress is not None:
+            try:
+                local_times = self.progress.reading_times(self.provider.account_id)
+                last_opened = self.progress.last_opened_book(self.provider.account_id)
+            except sqlite3.Error as error:
+                failure("library.resume_last", error)
+                self.notify(
+                    "本地阅读记录暂不可读；暂按云端阅读时间查找上次阅读的书。",
+                    severity="warning",
+                )
+        best_book: Book | None = None
+        best_time = 0.0
+        for book in self.all_books:
+            opened_at = (
+                last_opened.opened_at
+                if last_opened is not None and last_opened.book_id == book.book_id
+                else 0.0
+            )
+            effective_time = max(
+                book.read_updated_at,
+                local_times.get(book.book_id, 0.0),
+                opened_at,
+            )
+            if effective_time > best_time:
+                best_time = effective_time
+                best_book = book
+        return best_book
+
+    def action_resume_last_book(self) -> None:
+        """忽略置顶分组与当前搜索过滤，直接打开当前账号上次阅读或最近打开的有效电子书。"""
+        if self.loading_books:
+            return
+        self.query_one("#books", NavigationList).cancel_prefix()
+        target = self._select_last_read_book()
+        if target is None:
+            self.notify("暂无上次阅读记录。")
+            return
+        self._open_book(target, preferred_highlight=True)
+
+    def _refresh_line_numbers(self, selected_index: int | None) -> None:
+        """在相对行号模式下仅对文本实际变化的行就地刷新行号，不重建列表项。"""
+        if self.line_number_mode == "none" or not self._line_number_widgets:
+            return
+        total = len(self._line_number_widgets)
+        for index, widget in enumerate(self._line_number_widgets):
+            text = format_line_number(index, selected_index, total, self.line_number_mode)
+            if text != self._line_number_texts[index]:
+                self._line_number_texts[index] = text
+                widget.update(text)
+
+    def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
+        """高亮行变化时在混合相对行号模式下就地更新行号。"""
+        if event.list_view.id == "books" and self.line_number_mode == "relative":
+            self._refresh_line_numbers(event.list_view.index)
+
     def on_list_view_selected(self, event: ListView.Selected) -> None:
         """event 指定当前选中的书架行。"""
         if event.list_view.id == "books":
-            self.notice_version += 1
-            self.workers.cancel_group(self, "pending-sync")
-            self.run_worker(
-                self.load_chapters(self.books[event.index]), group="catalogue", exclusive=True
-            )
+            self._open_book(self.books[event.index])
 
     def _exit_sync_queue(self) -> BookExitSyncQueue | None:
         """返回宿主应用提供的应用级离书串行队列；独立测试宿主无此队列时返回 None。"""
@@ -571,7 +719,9 @@ class LibraryScreen(Screen[None]):
         report(self, task, self.notice_version, str(error), finished=True, level="error")
 
     async def action_back(self) -> None:
-        """搜索框展开时先清空过滤并关闭搜索框；否则按首页退出或子页返回。"""
+        """三层取消优先级：先取消挂起数字/g 前缀，再清空关闭搜索框，最后退出或返回。"""
+        if self.query_one("#books", NavigationList).cancel_prefix():
+            return
         search = self.query_one("#library-search", SearchBar)
         if search.active:
             had_query = search.close(emit=False)

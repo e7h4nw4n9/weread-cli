@@ -118,12 +118,19 @@ def _run_reader(debug: bool) -> None:
 
     with phase("startup.graphics"):
         initialize_graphics(terminal)
+    from weread_cli.core.config import load_config
     from weread_cli.core.paths import progress_db_path
     from weread_cli.storage.progress import ProgressStore
     from weread_cli.ui.app import WereadApp
 
+    loaded_config = load_config()
     progress = ProgressStore(progress_db_path())
-    application = WereadApp(progress=progress, debug_mode=debug)
+    application = WereadApp(
+        progress=progress,
+        debug_mode=debug,
+        config=loaded_config.config,
+        config_warnings=loaded_config.warnings,
+    )
     application.run()
 
 

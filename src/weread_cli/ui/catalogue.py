@@ -10,6 +10,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Label, ListItem, ListView, Static
 
 from weread_cli.core.models import Chapter
+from weread_cli.ui.command_hint import CommandHint
 from weread_cli.ui.help_screen import HelpScreen
 from weread_cli.ui.navigation import CATALOGUE_BINDINGS, NavigationList
 from weread_cli.ui.search import SearchBar, matches_query
@@ -21,7 +22,7 @@ class CatalogueScreen(ModalScreen[Chapter | None]):
 
     BINDINGS: ClassVar[list[BindingType]] = [*CATALOGUE_BINDINGS]
     DEFAULT_CSS = """
-    CatalogueScreen { align: center middle; }
+    CatalogueScreen { align: center middle; layers: base overlay; }
     CatalogueScreen CenterMiddle { width: 100%; height: 100%; }
     CatalogueScreen #catalogue-dialog {
         width: 75%;
@@ -94,10 +95,22 @@ class CatalogueScreen(ModalScreen[Chapter | None]):
                     id="toc-chapters",
                 )
         yield MessageHost()
+        yield CommandHint(
+            id="command-hint",
+            bottom_inset=1 if getattr(self.app, "debug_mode", False) else 0,
+        )
 
     def on_mount(self) -> None:
         """将键盘焦点交给目录列表。"""
         self.query_one("#toc-chapters", ListView).focus()
+
+    def on_resize(self) -> None:
+        """窗口缩放时同步重算右下角按需命令提示位置。"""
+        self.query_one("#command-hint", CommandHint).reposition()
+
+    def on_navigation_list_prefix_changed(self, event: NavigationList.PrefixChanged) -> None:
+        """同步右下角按需命令前缀提示浮层。"""
+        self.query_one("#command-hint", CommandHint).set_prefix(event.text)
 
     async def apply_chapter_filter(self) -> None:
         """按当前搜索关键字忽略大小写过滤章节并保留缩进层级，批量刷新目录列表。"""
@@ -147,8 +160,10 @@ class CatalogueScreen(ModalScreen[Chapter | None]):
         self.dismiss(self.visible_chapters[event.index])
 
     async def action_cancel(self) -> None:
-        """搜索展开时先清空关闭搜索框并恢复完整目录；否则取消目录返回原图形页。"""
+        """三层取消优先级：先取消挂起数字/g 前缀，再清空关闭搜索框，最后取消目录弹窗。"""
         self._record_activity()
+        if self.query_one("#toc-chapters", NavigationList).cancel_prefix():
+            return
         search = self.query_one("#catalogue-search", SearchBar)
         if search.active:
             had_query = search.close(emit=False)

@@ -17,6 +17,7 @@ from textual.widgets import Button, Static
 
 from weread_cli.account.account import AccountService
 from weread_cli.account.credentials import Credentials, CredentialStore
+from weread_cli.core.config import AppConfig
 from weread_cli.core.diagnostics import failure, info, warning
 from weread_cli.reading.reading_resume import ResumePoint
 from weread_cli.rendering.graphics_render import RenderWorkerFactory
@@ -65,12 +66,16 @@ class WereadApp(App[None]):
         debug_mode: bool = False,
         render_worker_factory: RenderWorkerFactory | None = None,
         quit_sync_timeout: float = QUIT_SYNC_TIMEOUT_SECONDS,
+        config: AppConfig | None = None,
+        config_warnings: Iterable[str] = (),
     ) -> None:
-        """account 提供账号边界；progress 按账号保存本地位置，正式入口提供实际数据库，debug_mode 仅控制诊断展示，render_worker_factory 可选注入渲染执行器工厂，quit_sync_timeout 控制退出收口总预算。"""
+        """account 提供账号边界；progress 按账号保存本地位置，正式入口提供实际数据库，debug_mode 仅控制诊断展示，render_worker_factory 可选注入渲染执行器工厂，quit_sync_timeout 控制退出收口总预算，config 与 config_warnings 注入只读用户配置及启动告警。"""
         super().__init__()
         self.theme = "textual-ansi"
         self.account = account if account is not None else AccountService(CredentialStore.system())
         self.progress = progress
+        self.config = config if config is not None else AppConfig()
+        self._config_warnings = tuple(config_warnings)
         self._render_worker_factory = render_worker_factory
         self._quit_sync_timeout = quit_sync_timeout
         self.recovery: ReadingRecovery | None = None
@@ -210,7 +215,9 @@ class WereadApp(App[None]):
         yield debug_bar
 
     def on_mount(self) -> None:
-        """在后台读取凭据并选择启动页面。"""
+        """在后台读取凭据并选择启动页面，同时一次性展示启动配置告警。"""
+        for message in self._config_warnings:
+            self.notify(message, severity="warning")
         self.run_worker(self.restore_account(), group="account", exclusive=True)
 
     def on_resize(self, event: events.Resize) -> None:
@@ -279,6 +286,7 @@ class WereadApp(App[None]):
                     home=True,
                     debug_mode=self.debug_mode,
                     render_worker_factory=self._render_worker_factory,
+                    config=self.config,
                 )
             )
             if self.recovery is not None:

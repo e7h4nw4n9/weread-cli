@@ -902,6 +902,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 self.pending_cursor_anchor = None
             if not self.has_displayed_content and (message.lines or message.readable_images):
                 self.has_displayed_content = True
+                self._record_last_opened()
                 if self.reading_anchor is None:
                     self.reading_anchor = anchor
                 if self.resume_position is not None and self.resume_position.source == "cloud":
@@ -913,6 +914,18 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         finally:
             if message.processed is not None:
                 message.processed.set()
+
+    def _record_last_opened(self) -> None:
+        """首帧有效内容显示成功后写入本机最近打开记录；锁冲突仅记日志不阻断阅读。"""
+        if self.progress is None:
+            return
+        try:
+            self.progress.record_last_opened(
+                self.document.book.account_id,
+                self.document.book.book_id,
+            )
+        except sqlite3.Error as error:
+            failure("progress.last_opened", error, book_id=self.document.book.book_id)
 
     def refresh_cursor(self) -> None:
         """按当前源锚点更新覆盖层；非文字页不伪造字符停靠点。"""

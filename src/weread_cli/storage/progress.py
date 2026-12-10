@@ -5,7 +5,7 @@ import sqlite3
 import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -15,6 +15,14 @@ from weread_cli.storage import reading_time
 from weread_cli.storage.reading_time import TimeInterval
 from weread_cli.storage.sync_records import get_record, put_record
 from weread_cli.sync.models import PendingPosition, PositionFingerprint, ReadingProgress
+
+
+@dataclass(frozen=True)
+class LastOpenedBook:
+    """按账号记录的本机最近打开书籍标识与时间戳。"""
+
+    book_id: str
+    opened_at: float
 
 
 class ProgressStore:
@@ -42,6 +50,13 @@ class ProgressStore:
                 CREATE TABLE IF NOT EXISTS position_sync (
                     account_id TEXT NOT NULL, book_id TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL,
                     PRIMARY KEY (account_id, book_id, kind)
+                )
+            """)
+            database.execute("""
+                CREATE TABLE IF NOT EXISTS last_opened_book (
+                    account_id TEXT NOT NULL PRIMARY KEY,
+                    book_id TEXT NOT NULL,
+                    opened_at REAL NOT NULL
                 )
             """)
 
@@ -138,6 +153,39 @@ class ProgressStore:
                 (account_id,),
             ).fetchall()
         return {str(book_id): float(timestamp) for book_id, timestamp in rows}
+
+    def record_last_opened(
+        self,
+        account_id: str,
+        book_id: str,
+        *,
+        opened_at: float | None = None,
+    ) -> LastOpenedBook:
+        """覆盖保存 account_id 的本机最近打开书籍与时间戳，不修改本地阅读记录或待同步位置。"""
+        timestamp = time.time() if opened_at is None else opened_at
+        with self._connect() as database:
+            database.execute(
+                """
+                INSERT INTO last_opened_book (account_id, book_id, opened_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT (account_id) DO UPDATE SET
+                    book_id=excluded.book_id,
+                    opened_at=excluded.opened_at
+                """,
+                (account_id, book_id, timestamp),
+            )
+        return LastOpenedBook(book_id, timestamp)
+
+    def last_opened_book(self, account_id: str) -> LastOpenedBook | None:
+        """查询 account_id 的本机最近打开记录，无记录时返回 None。"""
+        with self._connect() as database:
+            row = database.execute(
+                "SELECT book_id, opened_at FROM last_opened_book WHERE account_id=?",
+                (account_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return LastOpenedBook(str(row[0]), float(row[1]))
 
     def pending_position(
         self, account: str, book: str, *, attempt: bool = False

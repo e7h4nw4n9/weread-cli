@@ -192,3 +192,40 @@ def test_finish_attempt_with_receipt_and_adopt_cloud_clear_stale_blocked_record(
         is True
     )
     assert store.sync_blocked(no_pending_event) is False
+
+
+def test_last_opened_book_persists_overwrites_isolates_accounts_and_preserves_reading_invariants(
+    tmp_path: Path,
+) -> None:
+    """本机最近打开记录支持覆写、重启持久化与账号隔离，且绝不改写本地阅读记录或待同步位置。"""
+    path = tmp_path / "last_opened.sqlite3"
+    store = ProgressStore(path)
+    assert store.last_opened_book("alice") is None
+
+    book_a = Book("alice", "book-a", "甲书")
+    doc_a = ChapterDocument(book_a, Chapter("ch-1", "一章"), "正文甲", "txt")
+    anchor_a = ContentAnchor("t0", 1, doc_a.revision)
+    store.save(doc_a, anchor_a, updated_at=100.0)
+
+    first = store.record_last_opened("alice", "book-a", opened_at=200.0)
+    assert first.book_id == "book-a"
+    assert first.opened_at == 200.0
+    assert store.last_opened_book("alice") == first
+    assert store.last_opened_book("bob") is None
+
+    # 覆盖同账号的最近打开记录，同时写入另一账号的独立记录。
+    second = store.record_last_opened("alice", "book-b", opened_at=350.0)
+    bob_record = store.record_last_opened("bob", "book-c", opened_at=500.0)
+
+    reopened = ProgressStore(path)
+    assert reopened.last_opened_book("alice") == second
+    assert reopened.last_opened_book("bob") == bob_record
+
+    # 不变量：绝不修改 reading_progress 的阅读更新时间，也绝不制造待同步位置。
+    saved = reopened.load("alice", "book-a")
+    assert saved is not None
+    assert saved.updated_at == 100.0
+    assert reopened.reading_times("alice") == {"book-a": 100.0}
+    assert reopened.pending_books("alice") == []
+    assert reopened.pending_position("alice", "book-a") is None
+    assert reopened.pending_position("alice", "book-b") is None
