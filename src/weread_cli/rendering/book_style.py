@@ -1,10 +1,11 @@
-"""基于 tinycss2 规范化原书 CSS 中的字体族与字号、剥离原书行距与字间距，保留语义区分并确保本机可控排版。"""
+"""基于 tinycss2 规范化原书 CSS 中的字体族、字号与批注文字颜色、剥离原书行距与字间距，保留语义区分并确保本机可控排版。"""
 
 import re
 from collections.abc import Iterable
 from typing import Any
 
 import tinycss2  # type: ignore[import-untyped]
+from tinycss2.color3 import parse_color  # type: ignore[import-untyped]
 
 _KAITI_KEYWORDS = ("楷", "kaiti", "kaishu", "xiukai", "xingkai", "jinkai")
 _KAITI_ALIASES = frozenset({"kt", "xk"})
@@ -16,6 +17,8 @@ MIN_RELATIVE_FONT_SIZE = 0.75
 MAX_RELATIVE_FONT_SIZE = 1.8
 BASE_PIXEL_FONT_SIZE = 16.0
 BASE_POINT_FONT_SIZE = 12.0
+# RGB 通道极差（0.0–1.0）不超过该阈值视为无彩色（覆盖黑白灰及微偏冷暖纸面灰），剥离以继承终端前景色。
+ACHROMATIC_CHROMA_THRESHOLD = 0.08
 
 _FONT_SIZE_KEYWORDS = {
     "xx-small": "0.75em",
@@ -29,6 +32,8 @@ _FONT_SIZE_KEYWORDS = {
     "xx-large": "1.8em",
 }
 _PASSTHROUGH_KEYWORDS = frozenset({"inherit", "initial", "unset"})
+_COLOR_PASSTHROUGH_KEYWORDS = frozenset({"inherit", "currentcolor"})
+_COLOR_STRIP_KEYWORDS = frozenset({"initial", "unset", "transparent"})
 _FONT_STYLE_KEYWORDS = frozenset({"italic", "oblique"})
 _FONT_WEIGHT_KEYWORDS = frozenset({"bold", "bolder", "lighter"})
 
@@ -192,6 +197,29 @@ def _normalize_font_family_declaration(tokens: list[Any]) -> str | None:
     return f"font-family: {value}" if value else None
 
 
+def _normalize_color_tokens(tokens: list[Any]) -> str | None:
+    """规范化 color 声明的 tokens：透传 inherit/currentColor，剥离无彩色与透明/重置值，保留有彩色原值。"""
+    meaningful = [token for token in tokens if token.type not in ("whitespace", "comment")]
+    if len(meaningful) != 1:
+        return None
+    token = meaningful[0]
+    if token.type == "ident":
+        keyword = str(token.lower_value)
+        if keyword in _COLOR_PASSTHROUGH_KEYWORDS:
+            return str(tinycss2.serialize([token]).strip())
+        if keyword in _COLOR_STRIP_KEYWORDS:
+            return None
+    parsed = parse_color(token)
+    if parsed is None or isinstance(parsed, str):
+        return None
+    if float(parsed.alpha) <= 0.0:
+        return None
+    chroma = max(parsed.red, parsed.green, parsed.blue) - min(parsed.red, parsed.green, parsed.blue)
+    if float(chroma) <= ACHROMATIC_CHROMA_THRESHOLD:
+        return None
+    return str(tinycss2.serialize(tokens).strip())
+
+
 def _normalize_declarations(declarations: list[Any]) -> str:
     """规范化 CSS declarations 列表，保留无关声明并重写目标排版属性。"""
     output: list[str] = []
@@ -201,7 +229,11 @@ def _normalize_declarations(declarations: list[Any]) -> str:
         name = node.lower_name
         if name in ("line-height", "letter-spacing"):
             continue
-        if name == "font-family":
+        if name == "color":
+            normalized_color = _normalize_color_tokens(list(node.value))
+            if normalized_color is not None:
+                output.append(f"color: {normalized_color}")
+        elif name == "font-family":
             declaration = _normalize_font_family_declaration(list(node.value))
             if declaration is not None:
                 output.append(declaration)
@@ -246,7 +278,7 @@ def _serialize_rules(rules: list[Any]) -> str:
 
 
 def normalize_stylesheet(css: str) -> str:
-    """规范化原书样式表中的字体与字号规则，不改动颜色、隐藏状态及布局结构。"""
+    """规范化原书样式表中的字体、字号与批注颜色规则，保留有彩色原值并剥离无彩色，不改动隐藏状态及布局结构。"""
     if not css.strip():
         return ""
     rules = tinycss2.parse_stylesheet(css, skip_comments=True, skip_whitespace=True)
@@ -254,7 +286,7 @@ def normalize_stylesheet(css: str) -> str:
 
 
 def normalize_inline_style(style: str) -> str:
-    """规范化元素内联 style 属性中的字体与字号声明，保留其他内联样式。"""
+    """规范化元素内联 style 属性中的字体、字号与文字颜色声明，保留其他内联样式。"""
     if not style.strip():
         return ""
     declarations = tinycss2.parse_declaration_list(style, skip_comments=True, skip_whitespace=True)

@@ -125,3 +125,72 @@ def test_normalize_strips_letter_spacing_in_stylesheet_and_inline_style() -> Non
     assert "letter-spacing" not in normalized_inline
     assert "font-weight: bold" in normalized_inline
     assert normalize_inline_style("letter-spacing: 0 !important;") == ""
+
+
+@pytest.mark.parametrize(
+    "raw_color",
+    [
+        "#268E47",
+        "#963993",
+        "#c00",
+        "rgb(38, 142, 71)",
+        "rgba(38, 142, 71, 0.85)",
+        "hsl(140, 58%, 35%)",
+        "hsla(302, 45%, 41%, 0.9)",
+        "red",
+        "purple",
+        "inherit",
+        "currentColor",
+    ],
+)
+def test_normalize_preserves_chromatic_and_inherited_colors_without_important(
+    raw_color: str,
+) -> None:
+    """样式表与内联样式中的有彩色及 inherit/currentColor 应原样保留并移除 !important。"""
+    normalized_css = normalize_stylesheet(f".note {{ color: {raw_color} !important; }}")
+    assert f"color: {raw_color}" in normalized_css
+    assert "!important" not in normalized_css
+
+    normalized_inline = normalize_inline_style(f"color: {raw_color} !important; font-weight: bold")
+    assert f"color: {raw_color}" in normalized_inline
+    assert "!important" not in normalized_inline
+    assert "font-weight: bold" in normalized_inline
+
+
+@pytest.mark.parametrize(
+    "raw_color",
+    [
+        "#000",
+        "#000000",
+        "#fff",
+        "#ffffff",
+        "#333333",
+        "#2b2c2e",
+        "#f7f5f2",
+        "rgb(30, 30, 30)",
+        "rgb(245, 243, 240)",
+        "rgba(38, 142, 71, 0)",
+        "hsl(0, 0%, 20%)",
+        "black",
+        "white",
+        "gray",
+        "grey",
+        "darkgray",
+        "transparent",
+        "initial",
+        "unset",
+        "var(--body-color)",
+    ],
+)
+def test_normalize_strips_achromatic_transparent_and_reset_colors(raw_color: str) -> None:
+    """黑/白/灰/近灰无彩色、透明色、重置关键字及无法解析的 color 声明应被剥离。"""
+    normalized_css = normalize_stylesheet(
+        f".body {{ color: {raw_color} !important; text-indent: 2em; }}"
+    )
+    assert "color:" not in normalized_css
+    assert "text-indent: 2em" in normalized_css
+
+    normalized_inline = normalize_inline_style(f"color: {raw_color}; font-weight: bold")
+    assert "color:" not in normalized_inline
+    assert "font-weight: bold" in normalized_inline
+    assert normalize_inline_style(f"color: {raw_color} !important;") == ""

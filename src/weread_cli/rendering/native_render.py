@@ -285,7 +285,8 @@ def paginate(job: dict[str, Any], *, write_full_pdf: bool = False) -> dict[str, 
              background: transparent !important; }}
     html, body {{ font-family: 'Songti SC', serif !important; font-size: {font_size}px !important;
             line-height: {line_height} !important; letter-spacing: {latin_em:g}em !important; }}
-    html, body, *, *::before, *::after {{ color: {foreground} !important; background: transparent !important; }}
+    html, body {{ color: {foreground} !important; }}
+    html, body, *, *::before, *::after {{ background: transparent !important; }}
     img {{ max-width: 100%; max-height: {height - 48}px; height: auto; }}
     .{CJK_SPACING_CLASS} {{ letter-spacing: {cjk_em:g}em !important; }}
     .{PUNCT_SPACING_CLASS} {{ letter-spacing: 0 !important; }}
@@ -310,8 +311,11 @@ def paginate(job: dict[str, Any], *, write_full_pdf: bool = False) -> dict[str, 
     if cjk_em > 0 or latin_em > 0:
         apply_letter_spacing_spans(html.etree_element)
     book_stylesheet = normalize_stylesheet(job["stylesheet"])
+    # 在原书样式之前重置 WeasyPrint UA 对链接与 mark 的默认蓝/黑色，避免未声明颜色的正文在深色终端失真。
+    ua_color_reset = CSS(string=":link, mark { color: inherit; }")
     document = html.render(
         stylesheets=[
+            ua_color_reset,
             CSS(string=book_stylesheet, base_url=BASE_URL, url_fetcher=fetcher),
             CSS(string=css),
         ],

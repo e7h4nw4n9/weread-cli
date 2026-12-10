@@ -7,6 +7,7 @@ from typing import Any
 
 import httpx
 import pytest
+from PIL import Image, ImageChops, ImageFont
 from textual.app import App
 from textual.pilot import Pilot
 from textual.widgets import Static
@@ -308,3 +309,95 @@ async def test_repeated_annotation_popups_do_not_leak_kitty_storage_or_evict_boo
                 f"第 {cycle} 轮关闭弹窗后当前书页图像 {page_image_id} 被终端缓存淘汰"
             )
             assert len(live_store) <= 3, f"第 {cycle} 轮存在未释放的角标图像泄漏：{live_store}"
+
+
+def _badge_bbox(page_path: Path, overlay_bitmap: Image.Image) -> tuple[int, int, int, int]:
+    """比较原书页 PNG 与角标覆盖层位图，返回实际绘制的角标像素边界框。"""
+    with Image.open(page_path) as base_image:
+        diff = ImageChops.difference(base_image.convert("RGBA"), overlay_bitmap.convert("RGBA"))
+    bbox = diff.getbbox()
+    assert bbox is not None
+    return bbox
+
+
+async def test_hint_badge_size_matches_body_font_size_and_scales_with_zoom(
+    tmp_path: Path,
+) -> None:
+    """高分屏与字号缩放下，注释选取角标突破旧 20px 上限、与正文显示字号 1:1 匹配并同步缩放。"""
+    provider = _make_provider(tmp_path)
+    source = '<p>正文一<img alt="详细注释说明" class="qqreader-footnote" src="../Images/note.png"/>后续内容。</p>'
+    document = ChapterDocument(
+        Book("reader", "1", "测试书"), Chapter("2", "第一章"), source, "epub"
+    )
+    app = App[None]()
+    async with app.run_test(size=(90, 26)) as pilot:
+        # 模拟高分屏终端单元格（16x32）：默认 1.0 倍正文字号为 28.8px，高于旧 20px 上限。
+        screen = GraphicsScreen(
+            provider,
+            document,
+            TerminalCapabilities(16, 32, True, "#ffffff", "#1e1e2e"),
+            session=GraphicsSessionOptions(reading_clock=ReadingClock()),
+        )
+        await app.push_screen(screen)
+        await _wait_for_ready(screen, pilot)
+
+        page_path = screen.session.directory / "page-0.png"
+        base_font_px = round(screen.font_size)
+        assert base_font_px == 29
+
+        await pilot.press("c")
+        await pilot.pause()
+        assert screen.pages.hint_overlay.active
+        base_bitmap = screen.pages.hint_overlay.bitmaps[0]
+        base_left, base_top, base_right, base_bottom = _badge_bbox(page_path, base_bitmap)
+        base_width = base_right - base_left
+        base_height = base_bottom - base_top
+        # 与 29px 正文字体高度 1:1 匹配（明显突破旧 20px 上限），且完全位于页面边界内。
+        expected_font = ImageFont.load_default(size=base_font_px)
+        expected_box = expected_font.getbbox("1")
+        expected_height = (expected_box[3] - expected_box[1]) + (base_font_px // 6) * 2
+        assert base_height == pytest.approx(expected_height, abs=2)
+        assert base_height > 24
+        assert 0 <= base_left < base_right <= base_bitmap.width
+        assert 0 <= base_top < base_bottom <= base_bitmap.height
+
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not screen.pages.hint_overlay.active
+        assert screen.pages.hint_overlay.bitmaps == []
+
+        # 通过 + 放大阅读字号倍率（1.0 -> 1.4），角标尺寸应随之同步放大。
+        for _ in range(4):
+            await pilot.press("plus")
+            await _wait_for_ready(screen, pilot)
+        zoomed_in_font_px = round(screen.font_size)
+        assert zoomed_in_font_px > base_font_px
+
+        await pilot.press("c")
+        await pilot.pause()
+        zoomed_in_bitmap = screen.pages.hint_overlay.bitmaps[0]
+        in_left, in_top, in_right, in_bottom = _badge_bbox(
+            screen.session.directory / "page-0.png", zoomed_in_bitmap
+        )
+        assert (in_bottom - in_top) > base_height
+        assert (in_right - in_left) > base_width
+        assert 0 <= in_left < in_right <= zoomed_in_bitmap.width
+        assert 0 <= in_top < in_bottom <= zoomed_in_bitmap.height
+
+        await pilot.press("escape")
+        await pilot.pause()
+
+        # 通过 - 缩小阅读字号倍率（1.4 -> 0.8），角标尺寸应随之缩小至小于初始 1.0 倍尺寸。
+        for _ in range(6):
+            await pilot.press("minus")
+            await _wait_for_ready(screen, pilot)
+        assert round(screen.font_size) < base_font_px
+
+        await pilot.press("c")
+        await pilot.pause()
+        zoomed_out_bitmap = screen.pages.hint_overlay.bitmaps[0]
+        out_left, out_top, out_right, out_bottom = _badge_bbox(
+            screen.session.directory / "page-0.png", zoomed_out_bitmap
+        )
+        assert (out_bottom - out_top) < base_height
+        assert (out_right - out_left) < base_width

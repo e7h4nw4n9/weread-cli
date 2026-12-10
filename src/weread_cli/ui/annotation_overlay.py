@@ -11,22 +11,24 @@ from weread_cli.core.annotations import Annotation
 from weread_cli.rendering.terminal_image import composite_sixel_edges
 
 MAX_VISIBLE_HINT_PAGES = 2
+MIN_HINT_FONT_SIZE = 12
 
 
 def _draw_badges(
     bitmap: PillowImage.Image,
     items: Sequence[tuple[str, Annotation]],
     *,
-    cell_height: int,
+    font_size: int,
     foreground: str,
     background: str,
 ) -> None:
-    """在 bitmap 上按 cell_height、foreground/background 绘制 items 终端反色角标。"""
+    """在 bitmap 上按目标角标字号 font_size 与 foreground/background 绘制 items 终端反色角标。"""
     draw = ImageDraw.Draw(bitmap)
-    font_size = max(12, min(20, round(cell_height * 0.9)))
-    font = ImageFont.load_default(size=font_size)
-    pad_x = max(3, font_size // 4)
-    pad_y = max(2, font_size // 6)
+    badge_font_size = max(MIN_HINT_FONT_SIZE, font_size)
+    font = ImageFont.load_default(size=badge_font_size)
+    pad_x = max(3, badge_font_size // 4)
+    pad_y = max(2, badge_font_size // 6)
+    radius = max(3, badge_font_size // 5)
     page_width, page_height = bitmap.size
     for label, annotation in items:
         left_box, top_box, right_box, bottom_box = font.getbbox(label)
@@ -39,7 +41,7 @@ def _draw_badges(
         y = max(0, min(round(annotation.top) - 2, max(0, page_height - badge_height - 1)))
         draw.rounded_rectangle(
             (x, y, x + badge_width, y + badge_height),
-            radius=3,
+            radius=radius,
             fill=foreground,
             outline=background,
             width=1,
@@ -73,11 +75,11 @@ class AnnotationOverlay:
         page_paths: dict[int, Path],
         *,
         page_rows: int,
-        cell_height: int,
+        font_size: int,
         foreground: str,
         background: str,
     ) -> None:
-        """按 hints_by_page 与 page_paths，在 page_rows/cell_height 及 foreground/background 下绘制角标。"""
+        """按 hints_by_page 与 page_paths，在 page_rows/font_size 及 foreground/background 下绘制角标。"""
         self.clear()
         for slot, (page_index, items) in zip(
             self.slots, sorted(hints_by_page.items()), strict=False
@@ -90,7 +92,7 @@ class AnnotationOverlay:
             _draw_badges(
                 bitmap,
                 items,
-                cell_height=cell_height,
+                font_size=font_size,
                 foreground=foreground,
                 background=background,
             )

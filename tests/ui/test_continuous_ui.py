@@ -6,6 +6,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from textual import events
 from textual.app import App
 from textual.pilot import Pilot
 
@@ -172,3 +173,41 @@ async def test_reading_keys_turn_pages_without_cursor(
         await asyncio.wait_for(app.workers.wait_for_complete(), 15)
         assert screen.current_page == 0
     assert not screen.pages.cursor.widget.display
+
+
+async def test_mouse_scroll_is_ignored_on_reading_pages(
+    continuous_view: tuple[App[None], Pilot[None], GraphicsScreen, ProgressStore],
+) -> None:
+    """阅读页拦截向上/向下鼠标与触控板滚动事件，目标行与滚动偏移量均不变，键盘翻页仍正常。"""
+    app, pilot, screen, store = continuous_view
+    # 先用键盘翻到第 1 页，确保向上与向下方向均存在可滚动空间。
+    await pilot.press("l")
+    await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+    assert screen.current_page == 1
+
+    viewport = screen.pages
+    before_row = viewport.scroll_offset.y
+    before_target = viewport.target_row
+    saved = store.load("reader", "1")
+    assert before_row > 0
+
+    down_event = events.MouseScrollDown(viewport, 5, 5, 0, 1, 0, False, False, False)
+    viewport.post_message(down_event)
+    await pilot.pause()
+    await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+    assert viewport.scroll_offset.y == before_row
+    assert viewport.target_row == before_target
+    assert store.load("reader", "1") == saved
+
+    up_event = events.MouseScrollUp(viewport, 5, 5, 0, -1, 0, False, False, False)
+    viewport.post_message(up_event)
+    await pilot.pause()
+    await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+    assert viewport.scroll_offset.y == before_row
+    assert viewport.target_row == before_target
+    assert store.load("reader", "1") == saved
+
+    # 禁用滚轮后，键盘整页翻页依然正常工作。
+    await pilot.press("h")
+    await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+    assert screen.current_page == 0

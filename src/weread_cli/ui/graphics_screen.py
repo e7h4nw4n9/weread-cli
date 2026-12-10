@@ -1111,9 +1111,10 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         return self.reading_anchor
 
     def _paint_active_hints(self, targets: Sequence[tuple[str, Annotation]]) -> None:
-        """进入选取模式时一次性在当前可见页绘制全部注释角标。"""
+        """进入选取模式时一次性在当前可见页按当前正文显示字号绘制全部注释角标。"""
         self.pages.show_hints(
             list(targets),
+            font_size=self.font_size,
             foreground=self.capabilities.foreground,
             background=self.capabilities.background,
         )

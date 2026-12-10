@@ -61,13 +61,13 @@ def _pdf_char_fonts(pdf_path: Path) -> dict[str, str]:
 
 
 @pytest.mark.asyncio(loop_scope="module")
-async def test_book_annotations_render_with_mapped_fonts_relative_sizes_and_terminal_color(
+async def test_book_annotations_render_with_mapped_fonts_relative_sizes_and_annotation_colors(
     tmp_path: Path,
     native_render_worker: RenderWorkerProcess,
 ) -> None:
-    """《资治通鉴》式批注应保留正文清晰黑体与宽大英文，胡注/章校中文为楷体且英文为 Verdana，同时保持终端前景色与锚点准确。"""
+    """《资治通鉴》式批注应保留正文清晰黑体、胡注/章校楷体与原书批注彩色，同时将写死的无彩色正文回落为终端前景色。"""
     stylesheet = """
-    .content { font-family: "汉仪旗黑50S", "HYQiHei-50s"; font-size: 1em; text-indent: 2em; }
+    .content { font-family: "汉仪旗黑50S", "HYQiHei-50s"; font-size: 1em; text-indent: 2em; color: #2b2c2e; }
     .color-1 { font-family: "汉仪楷体", "ETrump KaiTi", "方正仿宋", "FZFSJW--GB1-0"; font-size: 1em; color: #268E47; }
     .color-5 { font-family: "汉仪楷体", "ETrump KaiTi", "方正仿宋", "FZFSJW--GB1-0"; font-size: 0.8em; color: #963993; }
     """
@@ -135,8 +135,9 @@ async def test_book_annotations_render_with_mapped_fonts_relative_sizes_and_term
             data = page.convert("RGB").tobytes()
             colors = set(zip(data[0::3], data[1::3], data[2::3], strict=True))
             assert (192, 202, 245) in colors
-            assert (38, 142, 71) not in colors
-            assert (150, 57, 147) not in colors
+            assert (38, 142, 71) in colors
+            assert (150, 57, 147) in colors
+            assert (43, 44, 46) not in colors
     finally:
         await session.close()
 

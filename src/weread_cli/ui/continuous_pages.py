@@ -190,10 +190,11 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
         self,
         hints: list[tuple[str, Annotation]],
         *,
+        font_size: float,
         foreground: str,
         background: str,
     ) -> None:
-        """按 foreground/background 在当前可见页上绘制 hints 角标。"""
+        """按当前正文像素字号 font_size 与 foreground/background 在当前可见页上绘制 hints 角标。"""
         if self.session is None or not self.page_rows or not hints:
             self.hint_overlay.clear()
             return
@@ -207,7 +208,7 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
             hints_by_page,
             page_paths,
             page_rows=self.page_rows,
-            cell_height=self.cell_height,
+            font_size=round(font_size),
             foreground=foreground,
             background=background,
         )
@@ -442,16 +443,14 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
         return self.paint_cursor(cell, foreground)
 
     def on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
-        """event 表示用户滚轮下移，与键盘滚动采用同一有界目标更新。"""
+        """拦截阅读页鼠标滚轮与触控板向下滑动 event，同时阻止默认行为与冒泡。"""
+        event.prevent_default()
         event.stop()
-        if self.tracking and not self.disabled:
-            self.move(3)
 
     def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
-        """event 表示用户滚轮上移；重排期间不移动旧画面。"""
+        """拦截阅读页鼠标滚轮与触控板向上滑动 event，同时阻止默认行为与冒泡。"""
+        event.prevent_default()
         event.stop()
-        if self.tracking and not self.disabled:
-            self.move(-3)
 
     def release_images(self) -> None:
         """清空所有协议图像并卸载旧窗口，不影响只保留元数据的整章 PDF。"""
