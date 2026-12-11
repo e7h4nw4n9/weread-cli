@@ -6,8 +6,9 @@ from pathlib import Path
 
 import httpx
 import pytest
+from textual import events
 from textual.app import App
-from textual.widgets import ListItem, Static
+from textual.widgets import ListItem, ListView, Static
 from textual_image.renderable.tgp import Image as TGPRenderable
 
 from weread_cli.account.account import AccountService
@@ -433,3 +434,164 @@ async def test_selecting_book_runs_catalogue_and_resume_concurrently_and_refresh
         refreshed = await wait_for_page(app, pilot)
         assert chapterinfo_calls == 2
         assert [chapter.uid for chapter in refreshed.chapters] == ["c8", "c9"]
+
+
+async def test_clicking_books_after_app_blur_only_focuses_and_does_not_open() -> None:
+    """停留在书籍列表时程序失焦，鼠标点击列表仅获取焦点不打开书籍，再次点击才打开。"""
+    opened: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """返回两本测试书籍，记录是否触发章节目录请求。"""
+        if request.method == "GET":
+            return httpx.Response(200, json={})
+        data = json.loads(request.content)
+        if data["api_name"] == "/shelf/sync":
+            return httpx.Response(
+                200,
+                json={
+                    "books": [
+                        {"bookId": "b1", "title": "第一本书"},
+                        {"bookId": "b2", "title": "第二本书"},
+                    ]
+                },
+            )
+        if data["api_name"] == "/book/chapterinfo":
+            opened.append(data["bookId"])
+            return httpx.Response(200, json={"chapters": []})
+        return httpx.Response(200, json={})
+
+    store = CredentialStore()
+    store.save(Credentials(vid="reader", skey="session", api_key="wrk-test"))
+    app = WereadApp(AccountService(store, httpx.MockTransport(respond)))
+
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        assert isinstance(app.screen, LibraryScreen)
+        shelf = app.screen.query_one("#books", ListView)
+        first_item = shelf.query(ListItem).first()
+
+        # 模拟程序失焦后，用户直接点击书籍列表重新激活窗口。
+        app.post_message(events.AppBlur())
+        await pilot.pause()
+        app.post_message(events.AppFocus())
+        await pilot.click(first_item)
+        await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+
+        assert opened == []
+        assert app.focused is shelf
+
+        # 获取焦点后再次点击，应正常打开书籍。
+        await pilot.click(first_item)
+        await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        assert opened == ["b1"]
+
+
+async def test_enter_after_app_focus_still_opens_book() -> None:
+    """失焦后通过键盘切回窗口并立即按回车，应正常打开书籍。"""
+    opened: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """返回单本测试书籍并记录目录请求。"""
+        if request.method == "GET":
+            return httpx.Response(200, json={})
+        data = json.loads(request.content)
+        if data["api_name"] == "/shelf/sync":
+            return httpx.Response(200, json={"books": [{"bookId": "b1", "title": "第一本书"}]})
+        if data["api_name"] == "/book/chapterinfo":
+            opened.append(data["bookId"])
+            return httpx.Response(200, json={"chapters": []})
+        return httpx.Response(200, json={})
+
+    store = CredentialStore()
+    store.save(Credentials(vid="reader", skey="session", api_key="wrk-test"))
+    app = WereadApp(AccountService(store, httpx.MockTransport(respond)))
+
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+
+        app.post_message(events.AppBlur())
+        await pilot.pause()
+        app.post_message(events.AppFocus())
+        await pilot.press("enter")
+        await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        assert opened == ["b1"]
+
+
+async def test_clicking_books_while_app_unfocused_does_not_open() -> None:
+    """当终端在 AppFocus 到达前先上报鼠标点击时，也不应打开书籍。"""
+    opened: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """返回单本测试书籍并记录目录请求。"""
+        if request.method == "GET":
+            return httpx.Response(200, json={})
+        data = json.loads(request.content)
+        if data["api_name"] == "/shelf/sync":
+            return httpx.Response(200, json={"books": [{"bookId": "b1", "title": "第一本书"}]})
+        if data["api_name"] == "/book/chapterinfo":
+            opened.append(data["bookId"])
+            return httpx.Response(200, json={"chapters": []})
+        return httpx.Response(200, json={})
+
+    store = CredentialStore()
+    store.save(Credentials(vid="reader", skey="session", api_key="wrk-test"))
+    app = WereadApp(AccountService(store, httpx.MockTransport(respond)))
+
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        shelf = app.screen.query_one("#books", ListView)
+        first_item = shelf.query(ListItem).first()
+
+        app.post_message(events.AppBlur())
+        await pilot.pause()
+        assert app.app_focus is False
+
+        await pilot.click(first_item)
+        await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+
+        assert opened == []
+        assert app.focused is shelf
+
+
+async def test_clicking_blank_area_after_blur_does_not_block_next_enter() -> None:
+    """失焦后点击列表空白处激活窗口，紧接着按回车仍应正常打开书籍。"""
+    opened: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """返回单本测试书籍并记录目录请求。"""
+        if request.method == "GET":
+            return httpx.Response(200, json={})
+        data = json.loads(request.content)
+        if data["api_name"] == "/shelf/sync":
+            return httpx.Response(200, json={"books": [{"bookId": "b1", "title": "第一本书"}]})
+        if data["api_name"] == "/book/chapterinfo":
+            opened.append(data["bookId"])
+            return httpx.Response(200, json={"chapters": []})
+        return httpx.Response(200, json={})
+
+    store = CredentialStore()
+    store.save(Credentials(vid="reader", skey="session", api_key="wrk-test"))
+    app = WereadApp(AccountService(store, httpx.MockTransport(respond)))
+
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+
+        app.post_message(events.AppBlur())
+        await pilot.pause()
+        app.post_message(events.AppFocus())
+        # 点击书架底部空白处（非 ListItem）激活窗口。
+        await pilot.click(offset=(50, 35))
+        await pilot.pause()
+
+        await pilot.press("enter")
+        await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        assert opened == ["b1"]

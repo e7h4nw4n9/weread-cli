@@ -528,12 +528,20 @@ class WereadApp(App[None]):
         self.call_after_refresh(self.finish_recovery_transition)
 
     def on_app_focus(self, event: events.AppFocus) -> None:
-        """终端获得焦点时恢复资格，不将后台时间计入阅读。"""
+        """终端获得焦点时恢复资格，不将后台时间计入阅读，并通知书架抑制首击开书。"""
         self.update_reading_focus(True)
+        self._notify_library_focus(True)
 
     def on_app_blur(self, event: events.AppBlur) -> None:
-        """终端失焦立即结算旧区间并暂停。"""
+        """终端失焦立即结算旧区间并暂停，同时通知书架记录失焦状态。"""
         self.update_reading_focus(False)
+        self._notify_library_focus(False)
+
+    def _notify_library_focus(self, focused: bool) -> None:
+        """将终端焦点状态 focused 同步给仍在屏幕栈中的书架页。"""
+        for screen in self.screen_stack:
+            if isinstance(screen, LibraryScreen):
+                screen.on_app_focus_changed(focused)
 
     def update_reading_focus(self, focused: bool) -> None:
         """focused 分发到仍挂载的本书计时器。"""
