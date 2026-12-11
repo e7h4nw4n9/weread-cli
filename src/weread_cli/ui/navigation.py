@@ -378,7 +378,7 @@ GRAPHICS_BINDINGS = [
     *READING_BINDINGS,
     Binding("r", "refresh_chapter", "刷新本章"),
     Binding("s", "sync", "重试同步"),
-    Binding("h,left", "previous_page", "上一页", key_display="h/←"),
+    Binding("h,left,shift+space", "previous_page", "上一页", key_display="h/←/Shift+Space"),
     Binding("l,right,space", "next_page", "下一页", key_display="l/→/Space"),
     Binding(
         "plus,equals_sign,shift+plus,shift+equals_sign", "font(0.1)", "增大字号", key_display="+"

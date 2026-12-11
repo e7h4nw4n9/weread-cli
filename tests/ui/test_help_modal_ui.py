@@ -139,6 +139,7 @@ def test_build_help_sections_groups_four_modules_and_pins_current_module() -> No
     graphics_entries = {
         (entry.key, entry.description) for entry in sections_by_id["graphics"].entries
     }
+    assert ("h/←/Shift+Space", "上一页") in graphics_entries
     assert ("Shift+→", "增大字间距") in graphics_entries
     assert ("Shift+←", "减小字间距") in graphics_entries
 

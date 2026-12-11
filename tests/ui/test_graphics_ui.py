@@ -251,3 +251,36 @@ async def test_font_and_spacing_keep_current_character(
         assert screen.picture.image is not None
         assert screen.pending is None
         await pilot.press("escape")
+
+
+async def test_graphics_shift_space_turns_to_previous_page(tmp_path: Path) -> None:
+    """tmp_path 隔离缓存；验证 Space 翻到下一页后，CSI u Shift+Space 可跳回上一页。"""
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json={}))
+    provider = WereadProvider(Credentials(vid="reader", skey="session"), transport, tmp_path)
+    document = ChapterDocument(
+        Book("reader", "1", "书"),
+        Chapter("2", "章"),
+        '<p>第一页 First</p><p style="break-before:page">第二页 Second</p>',
+        "epub",
+    )
+    app = App[None]()
+    async with app.run_test(size=(100, 40)) as pilot:
+        screen = GraphicsScreen(provider, document, TerminalCapabilities(8, 16, True))
+        await app.push_screen(screen)
+        await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=15)
+        assert screen.session.page_count == 2
+        assert screen.current_page == 0
+
+        await pilot.press("space")
+        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=10)
+        assert screen.current_page == 1
+
+        # 使用真实终端 CSI u 序列验证 Shift+Space 跳回上一页。
+        parser = XTermParser()
+        keys = [event.key for event in parser.feed("\x1b[32;2u") if isinstance(event, events.Key)]
+        assert keys == ["shift+space"]
+        await pilot.press(*keys)
+        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=10)
+        assert screen.current_page == 0
+        await pilot.press("escape")
