@@ -136,10 +136,16 @@ def test_build_help_sections_groups_four_modules_and_pins_current_module() -> No
     for token in ("j/k", "Ctrl+f", "Ctrl+b", "Ctrl+d", "Ctrl+u", "gg", "G", "/", "?", "Esc", "q"):
         assert token in global_keys
 
+    library_entries = {
+        (entry.key, entry.description) for entry in sections_by_id["library"].entries
+    }
+    assert ("Enter / 双击", "打开选中书籍") in library_entries
+
     graphics_entries = {
         (entry.key, entry.description) for entry in sections_by_id["graphics"].entries
     }
-    assert ("h/←/Shift+Space", "上一页") in graphics_entries
+    assert ("h/←/b/PgUp", "上一页") in graphics_entries
+    assert ("l/→/Space/PgDn", "下一页") in graphics_entries
     assert ("Shift+→", "增大字间距") in graphics_entries
     assert ("Shift+←", "减小字间距") in graphics_entries
 

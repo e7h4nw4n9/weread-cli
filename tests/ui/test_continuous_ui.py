@@ -162,10 +162,15 @@ async def test_reading_keys_turn_pages_without_cursor(
         1.8 * screen.capabilities.cell_width, abs=0.01
     )
     saved = store.load("reader", "1")
-    await pilot.press("j", "k", "up", "down", "H", "L", "pageup", "pagedown")
+    await pilot.press("j", "k", "up", "down", "H", "L")
     assert screen.current_page == 0 and store.load("reader", "1") == saved
     assert not screen.pages.cursor.widget.display
-    for forward, backward in [("l", "h"), ("right", "left"), ("space", "h")]:
+    for forward, backward in [
+        ("l", "h"),
+        ("right", "left"),
+        ("space", "b"),
+        ("pagedown", "pageup"),
+    ]:
         await pilot.press(forward)
         await asyncio.wait_for(app.workers.wait_for_complete(), 15)
         assert screen.current_page == 1

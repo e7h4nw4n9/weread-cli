@@ -242,7 +242,7 @@ async def test_selecting_book_resumes_saved_chapter_and_chapter_change_is_commit
     async with app.run_test(size=(100, 40)) as pilot:
         await asyncio.wait_for(app.workers.wait_for_complete(), 5)
         await pilot.pause()
-        await pilot.click("#books ListItem")
+        await pilot.click("#books ListItem", times=2)
         screen = await wait_for_page(app, pilot)
         assert screen.document.chapter.uid == "3"
         assert screen.reading_anchor == anchor

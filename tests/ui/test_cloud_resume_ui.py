@@ -138,7 +138,7 @@ async def selected_book(
         await pilot.pause()
         await asyncio.wait_for(app.workers.wait_for_complete(), 5)
         await pilot.pause()
-        await pilot.click("#books ListItem")
+        await pilot.click("#books ListItem", times=2)
         screen = await wait_for_page(app, pilot)
         yield app, pilot, screen
 

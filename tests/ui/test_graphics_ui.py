@@ -253,8 +253,10 @@ async def test_font_and_spacing_keep_current_character(
         await pilot.press("escape")
 
 
-async def test_graphics_shift_space_turns_to_previous_page(tmp_path: Path) -> None:
-    """tmp_path 隔离缓存；验证 Space 翻到下一页后，CSI u Shift+Space 可跳回上一页。"""
+async def test_graphics_page_turn_keys_include_b_pageup_pagedown_and_shift_space(
+    tmp_path: Path,
+) -> None:
+    """tmp_path 隔离缓存；验证 Space/PageDown 翻下一页后，b/PageUp 与 CSI u Shift+Space 均可翻回上一页。"""
     transport = httpx.MockTransport(lambda request: httpx.Response(200, json={}))
     provider = WereadProvider(Credentials(vid="reader", skey="session"), transport, tmp_path)
     document = ChapterDocument(
@@ -272,11 +274,26 @@ async def test_graphics_shift_space_turns_to_previous_page(tmp_path: Path) -> No
         assert screen.session.page_count == 2
         assert screen.current_page == 0
 
+        # Space 翻下一页，b 翻回上一页。
         await pilot.press("space")
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=10)
         assert screen.current_page == 1
+        await pilot.press("b")
+        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=10)
+        assert screen.current_page == 0
 
-        # 使用真实终端 CSI u 序列验证 Shift+Space 跳回上一页。
+        # PageDown 翻下一页，PageUp 翻回上一页。
+        await pilot.press("pagedown")
+        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=10)
+        assert screen.current_page == 1
+        await pilot.press("pageup")
+        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=10)
+        assert screen.current_page == 0
+
+        # 已配置 CSI u 映射的终端下，Shift+Space 仍兼容翻回上一页。
+        await pilot.press("space")
+        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=10)
+        assert screen.current_page == 1
         parser = XTermParser()
         keys = [event.key for event in parser.feed("\x1b[32;2u") if isinstance(event, events.Key)]
         assert keys == ["shift+space"]

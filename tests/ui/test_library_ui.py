@@ -141,9 +141,9 @@ async def test_selecting_another_book_cancels_previous_catalogue() -> None:
         await app.push_screen(LibraryScreen(account))
         await pilot.pause()
         rows = list(app.screen.query("#books ListItem").results(ListItem))
-        await pilot.click(rows[0])
+        await pilot.click(rows[0], times=2)
         await asyncio.wait_for(first_pending.wait(), timeout=2)
-        await pilot.click(rows[1])
+        await pilot.click(rows[1], times=2)
         await asyncio.wait_for(first_cancelled.wait(), timeout=2)
         await pilot.pause()
         assert isinstance(app.screen, ReaderScreen)
@@ -436,25 +436,18 @@ async def test_selecting_book_runs_catalogue_and_resume_concurrently_and_refresh
         assert [chapter.uid for chapter in refreshed.chapters] == ["c8", "c9"]
 
 
-async def test_clicking_books_after_app_blur_only_focuses_and_does_not_open() -> None:
-    """停留在书籍列表时程序失焦，鼠标点击列表仅获取焦点不打开书籍，再次点击才打开。"""
+def _make_library_click_app(book_count: int = 2) -> tuple[WereadApp, list[str]]:
+    """构造仅返回 book_count 本书的测试应用与目录请求记录，用于书架鼠标/焦点交互验证。"""
     opened: list[str] = []
+    books = [{"bookId": f"b{i}", "title": f"第{i}本书"} for i in range(1, book_count + 1)]
 
     def respond(request: httpx.Request) -> httpx.Response:
-        """返回两本测试书籍，记录是否触发章节目录请求。"""
+        """响应书架同步并记录触发的章节目录请求。"""
         if request.method == "GET":
             return httpx.Response(200, json={})
         data = json.loads(request.content)
         if data["api_name"] == "/shelf/sync":
-            return httpx.Response(
-                200,
-                json={
-                    "books": [
-                        {"bookId": "b1", "title": "第一本书"},
-                        {"bookId": "b2", "title": "第二本书"},
-                    ]
-                },
-            )
+            return httpx.Response(200, json={"books": books})
         if data["api_name"] == "/book/chapterinfo":
             opened.append(data["bookId"])
             return httpx.Response(200, json={"chapters": []})
@@ -462,123 +455,68 @@ async def test_clicking_books_after_app_blur_only_focuses_and_does_not_open() ->
 
     store = CredentialStore()
     store.save(Credentials(vid="reader", skey="session", api_key="wrk-test"))
-    app = WereadApp(AccountService(store, httpx.MockTransport(respond)))
+    return WereadApp(AccountService(store, httpx.MockTransport(respond))), opened
+
+
+async def test_single_click_on_book_only_focuses_and_highlights_without_opening() -> None:
+    """不依赖终端焦点事件：单击书架项仅聚焦并高亮该行，双击才打开书籍（兼容 herdr 等复用器）。"""
+    app, opened = _make_library_click_app(book_count=2)
 
     async with app.run_test(size=(100, 40)) as pilot:
         await pilot.pause()
         await asyncio.wait_for(app.workers.wait_for_complete(), 5)
         assert isinstance(app.screen, LibraryScreen)
         shelf = app.screen.query_one("#books", ListView)
-        first_item = shelf.query(ListItem).first()
+        items = list(shelf.query(ListItem))
+        assert len(items) == 2
 
-        # 模拟程序失焦后，用户直接点击书籍列表重新激活窗口。
-        app.post_message(events.AppBlur())
-        await pilot.pause()
-        app.post_message(events.AppFocus())
-        await pilot.click(first_item)
+        # 未收到 AppBlur/AppFocus（如 herdr 切换 pane 透传点击），单击首行与次行均仅高亮聚焦不打开。
+        await pilot.click(items[0])
         await pilot.pause()
         await asyncio.wait_for(app.workers.wait_for_complete(), 5)
-
         assert opened == []
         assert app.focused is shelf
+        assert shelf.index == 0
 
-        # 获取焦点后再次点击，应正常打开书籍。
-        await pilot.click(first_item)
+        await pilot.click(items[1])
         await pilot.pause()
         await asyncio.wait_for(app.workers.wait_for_complete(), 5)
-        assert opened == ["b1"]
+        assert opened == []
+        assert app.focused is shelf
+        assert shelf.index == 1
 
-
-async def test_enter_after_app_focus_still_opens_book() -> None:
-    """失焦后通过键盘切回窗口并立即按回车，应正常打开书籍。"""
-    opened: list[str] = []
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        """返回单本测试书籍并记录目录请求。"""
-        if request.method == "GET":
-            return httpx.Response(200, json={})
-        data = json.loads(request.content)
-        if data["api_name"] == "/shelf/sync":
-            return httpx.Response(200, json={"books": [{"bookId": "b1", "title": "第一本书"}]})
-        if data["api_name"] == "/book/chapterinfo":
-            opened.append(data["bookId"])
-            return httpx.Response(200, json={"chapters": []})
-        return httpx.Response(200, json={})
-
-    store = CredentialStore()
-    store.save(Credentials(vid="reader", skey="session", api_key="wrk-test"))
-    app = WereadApp(AccountService(store, httpx.MockTransport(respond)))
-
-    async with app.run_test(size=(100, 40)) as pilot:
+        # 左键双击第二本书，应正常打开该书。
+        await pilot.click(items[1], times=2)
         await pilot.pause()
         await asyncio.wait_for(app.workers.wait_for_complete(), 5)
-
-        app.post_message(events.AppBlur())
-        await pilot.pause()
-        app.post_message(events.AppFocus())
-        await pilot.press("enter")
-        await pilot.pause()
-        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
-        assert opened == ["b1"]
+        assert opened == ["b2"]
 
 
-async def test_clicking_books_while_app_unfocused_does_not_open() -> None:
-    """当终端在 AppFocus 到达前先上报鼠标点击时，也不应打开书籍。"""
-    opened: list[str] = []
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        """返回单本测试书籍并记录目录请求。"""
-        if request.method == "GET":
-            return httpx.Response(200, json={})
-        data = json.loads(request.content)
-        if data["api_name"] == "/shelf/sync":
-            return httpx.Response(200, json={"books": [{"bookId": "b1", "title": "第一本书"}]})
-        if data["api_name"] == "/book/chapterinfo":
-            opened.append(data["bookId"])
-            return httpx.Response(200, json={"chapters": []})
-        return httpx.Response(200, json={})
-
-    store = CredentialStore()
-    store.save(Credentials(vid="reader", skey="session", api_key="wrk-test"))
-    app = WereadApp(AccountService(store, httpx.MockTransport(respond)))
+async def test_single_click_then_enter_opens_highlighted_book() -> None:
+    """单击切换书架高亮行后按回车，应打开当前高亮书籍。"""
+    app, opened = _make_library_click_app(book_count=2)
 
     async with app.run_test(size=(100, 40)) as pilot:
         await pilot.pause()
         await asyncio.wait_for(app.workers.wait_for_complete(), 5)
         shelf = app.screen.query_one("#books", ListView)
-        first_item = shelf.query(ListItem).first()
+        second_item = list(shelf.query(ListItem))[1]
 
-        app.post_message(events.AppBlur())
+        await pilot.click(second_item)
         await pilot.pause()
-        assert app.app_focus is False
+        assert opened == []
+        assert shelf.index == 1
 
-        await pilot.click(first_item)
+        await pilot.press("enter")
         await pilot.pause()
         await asyncio.wait_for(app.workers.wait_for_complete(), 5)
-
-        assert opened == []
-        assert app.focused is shelf
+        assert opened == ["b2"]
 
 
-async def test_clicking_blank_area_after_blur_does_not_block_next_enter() -> None:
-    """失焦后点击列表空白处激活窗口，紧接着按回车仍应正常打开书籍。"""
-    opened: list[str] = []
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        """返回单本测试书籍并记录目录请求。"""
-        if request.method == "GET":
-            return httpx.Response(200, json={})
-        data = json.loads(request.content)
-        if data["api_name"] == "/shelf/sync":
-            return httpx.Response(200, json={"books": [{"bookId": "b1", "title": "第一本书"}]})
-        if data["api_name"] == "/book/chapterinfo":
-            opened.append(data["bookId"])
-            return httpx.Response(200, json={"chapters": []})
-        return httpx.Response(200, json={})
-
-    store = CredentialStore()
-    store.save(Credentials(vid="reader", skey="session", api_key="wrk-test"))
-    app = WereadApp(AccountService(store, httpx.MockTransport(respond)))
+@pytest.mark.parametrize("click_blank", [False, True])
+async def test_enter_after_app_blur_and_focus_still_opens_book(click_blank: bool) -> None:
+    """click_blank 控制失焦切回后是否先点击空白处；两种路径按回车均应正常打开书籍。"""
+    app, opened = _make_library_click_app(book_count=1)
 
     async with app.run_test(size=(100, 40)) as pilot:
         await pilot.pause()
@@ -587,9 +525,9 @@ async def test_clicking_blank_area_after_blur_does_not_block_next_enter() -> Non
         app.post_message(events.AppBlur())
         await pilot.pause()
         app.post_message(events.AppFocus())
-        # 点击书架底部空白处（非 ListItem）激活窗口。
-        await pilot.click(offset=(50, 35))
-        await pilot.pause()
+        if click_blank:
+            await pilot.click(offset=(50, 35))
+            await pilot.pause()
 
         await pilot.press("enter")
         await pilot.pause()

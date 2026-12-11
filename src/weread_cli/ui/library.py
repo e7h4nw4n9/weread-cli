@@ -2,7 +2,7 @@
 
 import asyncio
 import sqlite3
-from time import monotonic
+from contextlib import suppress
 from typing import ClassVar
 from uuid import uuid4
 
@@ -38,8 +38,25 @@ from weread_cli.weread.provider import (
     WereadProvider,
 )
 
-# 终端上报 AppFocus 与紧随其后的 MouseDown 之间的短暂保护窗口（秒）。
-_FOCUS_CLICK_GUARD_SECONDS = 0.15
+
+class _BookListItem(ListItem):
+    """书架书籍列表项：左键单击仅聚焦高亮，左键双击才触发选中打开书籍。"""
+
+    def on_click(self, event: events.Click) -> None:
+        """区分单击与双击：单击阻止基类默认选中仅同步焦点与高亮，双击放行给基类打开书籍。"""
+        if event.button != 1:
+            event.prevent_default()
+            event.stop()
+            return
+        if event.chain >= 2:
+            return
+        event.prevent_default()
+        event.stop()
+        parent = self.parent
+        if isinstance(parent, ListView):
+            parent.focus()
+            with suppress(ValueError):
+                parent.index = list(parent.children).index(self)
 
 
 def line_number_width(total: int) -> int:
@@ -147,8 +164,6 @@ class LibraryScreen(Screen[None]):
         self._rendered_books: list[tuple[str, str, bool]] = []
         self._line_number_widgets: list[Static] = []
         self._line_number_texts: list[str] = []
-        self._focus_guard_until: float | None = None
-        self._suppress_focus_click = False
 
     def compose(self) -> ComposeResult:
         """生成顶部隐藏搜索框、单栏书籍列表、居中加载态与底部调试状态栏。"""
@@ -349,7 +364,7 @@ class LibraryScreen(Screen[None]):
                         row_children.append(lineno)
                     row_children.append(Static("📌" if book.pinned else "", classes="book-pin"))
                     row_children.append(Label(book.title, classes="book-title", markup=False))
-                    items.append(ListItem(Horizontal(*row_children, classes="book-row")))
+                    items.append(_BookListItem(Horizontal(*row_children, classes="book-row")))
                 await shelf.clear()
                 if not self.is_attached or not self.app.is_running:
                     return
@@ -482,40 +497,9 @@ class LibraryScreen(Screen[None]):
         if event.list_view.id == "books" and self.line_number_mode == "relative":
             self._refresh_line_numbers(event.list_view.index)
 
-    def on_app_focus_changed(self, focused: bool) -> None:
-        """同步终端聚焦状态 focused：重新聚焦时开启短暂保护窗口，避免激活窗口的鼠标点击误开书。"""
-        if focused:
-            self._focus_guard_until = monotonic() + _FOCUS_CLICK_GUARD_SECONDS
-        else:
-            self._focus_guard_until = None
-            self._suppress_focus_click = False
-
-    def on_mouse_down(self, event: events.MouseDown) -> None:
-        """记录鼠标按下 event 是否属于失焦后激活窗口的列表项首击，仅该次点击抑制打开书籍。"""
-        in_focus_guard = (
-            self._focus_guard_until is not None and monotonic() <= self._focus_guard_until
-        )
-        target = event.widget or event.control
-        clicked_book_item = target is not None and any(
-            isinstance(node, ListItem) for node in target.ancestors_with_self
-        )
-        self._suppress_focus_click = clicked_book_item and (
-            (not self.app.app_focus) or in_focus_guard
-        )
-        self._focus_guard_until = None
-
-    def on_key(self, event: events.Key) -> None:
-        """键盘事件 event 到达时立即清除首击抑制状态，避免键盘切回窗口后按回车被误拦截。"""
-        self._suppress_focus_click = False
-        self._focus_guard_until = None
-
     def on_list_view_selected(self, event: ListView.Selected) -> None:
-        """event 指定当前选中的书架行；失焦后首次鼠标点击仅聚焦列表，不打开书籍。"""
+        """event 指定当前选中的书架行。"""
         if event.list_view.id == "books":
-            if self._suppress_focus_click:
-                self._suppress_focus_click = False
-                event.list_view.focus()
-                return
             self._open_book(self.books[event.index])
 
     def _exit_sync_queue(self) -> BookExitSyncQueue | None:

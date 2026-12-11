@@ -378,8 +378,8 @@ GRAPHICS_BINDINGS = [
     *READING_BINDINGS,
     Binding("r", "refresh_chapter", "刷新本章"),
     Binding("s", "sync", "重试同步"),
-    Binding("h,left,shift+space", "previous_page", "上一页", key_display="h/←/Shift+Space"),
-    Binding("l,right,space", "next_page", "下一页", key_display="l/→/Space"),
+    Binding("h,left,b,pageup,shift+space", "previous_page", "上一页", key_display="h/←/b/PgUp"),
+    Binding("l,right,space,pagedown", "next_page", "下一页", key_display="l/→/Space/PgDn"),
     Binding(
         "plus,equals_sign,shift+plus,shift+equals_sign", "font(0.1)", "增大字号", key_display="+"
     ),
@@ -444,7 +444,7 @@ def build_help_sections(current_module: str | None = None) -> list[HelpSection]:
             "library",
             "书架",
             (
-                HelpEntry("Enter", "打开选中书籍"),
+                HelpEntry("Enter / 双击", "打开选中书籍"),
                 *_entries_from_bindings(LIBRARY_BINDINGS, exclude_actions=_COMMON_HELP_ACTIONS),
             ),
         ),
