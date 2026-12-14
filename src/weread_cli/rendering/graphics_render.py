@@ -379,6 +379,7 @@ def build_paginate_job(
     line_height: float = 1.6,
     letter_spacing_scale: float = DEFAULT_LETTER_SPACING_SCALE,
     foreground: str = "#000000",
+    background: str | None = None,
     margin_y: int = DEFAULT_MARGIN_Y,
     margin_x: int = DEFAULT_MARGIN_X,
     font_family: str = DEFAULT_FONT_FAMILY,
@@ -388,7 +389,7 @@ def build_paginate_job(
     initial_pages: Sequence[int] | None = None,
     write_pdf: bool = False,
 ) -> dict[str, Any]:
-    """根据 source、stylesheet、images、视口及排版参数构造 paginate 渲染子进程 JSON 载荷。"""
+    """根据 source、stylesheet、images、视口及排版参数（含可选终端背景色 background）构造 paginate 渲染子进程 JSON 载荷。"""
     prepared = source if isinstance(source, PreparedDocument) else None
     job: dict[str, Any] = {
         "action": "paginate",
@@ -407,6 +408,8 @@ def build_paginate_job(
         "landing": landing,
         "write_pdf": write_pdf,
     }
+    if background is not None:
+        job["background"] = background
     if prepared is not None:
         job["runs"] = {run_id: run.text for run_id, run in prepared.runs.items()}
     if target_anchor is not None and (
@@ -542,6 +545,7 @@ class RenderSession:
         line_height: float = 1.6,
         letter_spacing_scale: float = DEFAULT_LETTER_SPACING_SCALE,
         foreground: str = "#000000",
+        background: str | None = None,
         margin_y: int = DEFAULT_MARGIN_Y,
         margin_x: int = DEFAULT_MARGIN_X,
         font_family: str = DEFAULT_FONT_FAMILY,
@@ -553,7 +557,7 @@ class RenderSession:
         book_id: str = "",
         chapter_uid: str = "",
     ) -> int:
-        """按 source/stylesheet/images 与像素视口、静态排版参数排版；target_anchor/landing/cell_height/initial_pages 决定首帧直出目标页，write_pdf 控制是否当即落盘整章 PDF，book_id/chapter_uid 参与会话缓存索引。"""
+        """按 source/stylesheet/images 与像素视口、静态排版参数（含可选终端背景色 background）排版；target_anchor/landing/cell_height/initial_pages 决定首帧直出目标页，write_pdf 控制是否当即落盘整章 PDF，book_id/chapter_uid 参与会话缓存索引。"""
         if self.page_count:
             self._clear_artifacts()
         prepared = source if isinstance(source, PreparedDocument) else None
@@ -572,6 +576,7 @@ class RenderSession:
                 line_height=line_height,
                 letter_spacing_scale=letter_spacing_scale,
                 foreground=foreground,
+                background=background or "",
                 book_id=book_id,
                 chapter_uid=chapter_uid,
                 margin_y=margin_y,
@@ -606,6 +611,7 @@ class RenderSession:
             line_height=line_height,
             letter_spacing_scale=letter_spacing_scale,
             foreground=foreground,
+            background=background,
             margin_y=margin_y,
             margin_x=margin_x,
             font_family=font_family,

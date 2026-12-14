@@ -162,23 +162,23 @@ def _prepare_annotations(root: Any) -> tuple[dict[str, dict[str, str]], dict[str
     return candidates, stats
 
 
-def _normalize_document_styles(element: Any) -> None:
-    """递归规范化排版输入节点 element 内的 <style> 与内联 style，跳过 SVG 子树且不改动原文。"""
+def _normalize_document_styles(element: Any, *, background: str | None = None) -> None:
+    """递归规范化排版输入节点 element 内的 <style> 与内联 style，按 background 自适应批注色并跳过 SVG 子树。"""
     # XML 注释等非元素节点的 tag 不是字符串；XHTML 节点可能携带 {namespace} 前缀。
     tag = element.tag.rsplit("}", 1)[-1].lower() if isinstance(element.tag, str) else ""
     if tag == "svg":
         return
     if tag == "style" and element.text:
-        element.text = normalize_stylesheet(element.text)
+        element.text = normalize_stylesheet(element.text, background=background)
     raw_style = element.get("style")
     if raw_style is not None:
-        normalized = normalize_inline_style(raw_style)
+        normalized = normalize_inline_style(raw_style, background=background)
         if normalized:
             element.set("style", normalized)
         else:
             element.attrib.pop("style", None)
     for child in element:
-        _normalize_document_styles(child)
+        _normalize_document_styles(child, background=background)
 
 
 def _select_target_pages(
@@ -315,12 +315,18 @@ def paginate(job: dict[str, Any], *, write_full_pdf: bool = False) -> dict[str, 
         }
         """
     html = HTML(string=job["source"], base_url=BASE_URL, url_fetcher=fetcher)
+    raw_background = job.get("background")
+    background = (
+        raw_background.strip()
+        if isinstance(raw_background, str) and raw_background.strip()
+        else None
+    )
     # 只改变排版输入，不改原文、对象身份或源偏移；脚注标记原地改为紧凑角标，普通缺图保留固定占位。
     candidates, stats = _prepare_annotations(html.etree_element)
-    _normalize_document_styles(html.etree_element)
+    _normalize_document_styles(html.etree_element, background=background)
     if cjk_em > 0 or latin_em > 0:
         apply_letter_spacing_spans(html.etree_element)
-    book_stylesheet = normalize_stylesheet(job["stylesheet"])
+    book_stylesheet = normalize_stylesheet(job["stylesheet"], background=background)
     # 在原书样式之前重置 WeasyPrint UA 对链接与 mark 的默认蓝/黑色，避免未声明颜色的正文在深色终端失真。
     ua_color_reset = CSS(string=":link, mark { color: inherit; }")
     document = html.render(

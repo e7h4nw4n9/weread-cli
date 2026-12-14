@@ -7,6 +7,8 @@ from typing import Any
 import tinycss2  # type: ignore[import-untyped]
 from tinycss2.color3 import parse_color  # type: ignore[import-untyped]
 
+from weread_cli.rendering.color_contrast import adapt_color_for_background, format_adapted_color
+
 _KAITI_KEYWORDS = ("楷", "kaiti", "kaishu", "xiukai", "xingkai", "jinkai")
 _KAITI_ALIASES = frozenset({"kt", "xk"})
 _FANGSONG_KEYWORDS = ("仿宋", "fangsong", "fzfs")
@@ -197,8 +199,24 @@ def _normalize_font_family_declaration(tokens: list[Any]) -> str | None:
     return f"font-family: {value}" if value else None
 
 
-def _normalize_color_tokens(tokens: list[Any]) -> str | None:
-    """规范化 color 声明的 tokens：透传 inherit/currentColor，剥离无彩色与透明/重置值，保留有彩色原值。"""
+def _parse_background_rgb(background: str | None) -> tuple[float, float, float] | None:
+    """将终端背景色字符串 background 解析为 0.0–1.0 sRGB 元组；无效或全透明返回 None。"""
+    if background is None or not background.strip():
+        return None
+    tokens = tinycss2.parse_component_value_list(background)
+    meaningful = [token for token in tokens if token.type not in ("whitespace", "comment")]
+    if len(meaningful) != 1:
+        return None
+    parsed = parse_color(meaningful[0])
+    if parsed is None or isinstance(parsed, str) or float(parsed.alpha) <= 0.0:
+        return None
+    return (float(parsed.red), float(parsed.green), float(parsed.blue))
+
+
+def _normalize_color_tokens(
+    tokens: list[Any], *, background_rgb: tuple[float, float, float] | None = None
+) -> str | None:
+    """规范化 color 声明的 tokens：透传 inherit/currentColor，剥离无彩色与透明/重置值，按 background_rgb 按需自适应有彩色。"""
     meaningful = [token for token in tokens if token.type not in ("whitespace", "comment")]
     if len(meaningful) != 1:
         return None
@@ -217,11 +235,24 @@ def _normalize_color_tokens(tokens: list[Any]) -> str | None:
     chroma = max(parsed.red, parsed.green, parsed.blue) - min(parsed.red, parsed.green, parsed.blue)
     if float(chroma) <= ACHROMATIC_CHROMA_THRESHOLD:
         return None
+    if background_rgb is not None:
+        adapted = adapt_color_for_background(
+            float(parsed.red),
+            float(parsed.green),
+            float(parsed.blue),
+            float(parsed.alpha),
+            background_rgb,
+        )
+        if adapted is not None:
+            rgb_8bit, adapted_alpha = adapted
+            return format_adapted_color(rgb_8bit, adapted_alpha)
     return str(tinycss2.serialize(tokens).strip())
 
 
-def _normalize_declarations(declarations: list[Any]) -> str:
-    """规范化 CSS declarations 列表，保留无关声明并重写目标排版属性。"""
+def _normalize_declarations(
+    declarations: list[Any], *, background_rgb: tuple[float, float, float] | None = None
+) -> str:
+    """规范化 CSS declarations 列表，保留无关声明并按 background_rgb 重写目标排版属性。"""
     output: list[str] = []
     for node in declarations:
         if node.type != "declaration":
@@ -230,7 +261,9 @@ def _normalize_declarations(declarations: list[Any]) -> str:
         if name in ("line-height", "letter-spacing"):
             continue
         if name == "color":
-            normalized_color = _normalize_color_tokens(list(node.value))
+            normalized_color = _normalize_color_tokens(
+                list(node.value), background_rgb=background_rgb
+            )
             if normalized_color is not None:
                 output.append(f"color: {normalized_color}")
         elif name == "font-family":
@@ -250,8 +283,10 @@ def _normalize_declarations(declarations: list[Any]) -> str:
     return "; ".join(output)
 
 
-def _serialize_rules(rules: list[Any]) -> str:
-    """递归规范化 CSS 规则列表并序列化输出。"""
+def _serialize_rules(
+    rules: list[Any], *, background_rgb: tuple[float, float, float] | None = None
+) -> str:
+    """递归规范化 CSS 规则列表并按 background_rgb 序列化输出。"""
     chunks: list[str] = []
     for rule in rules:
         if rule.type == "qualified-rule":
@@ -259,7 +294,7 @@ def _serialize_rules(rules: list[Any]) -> str:
             declarations = tinycss2.parse_declaration_list(
                 rule.content, skip_comments=True, skip_whitespace=True
             )
-            body = _normalize_declarations(declarations)
+            body = _normalize_declarations(declarations, background_rgb=background_rgb)
             if prelude and body:
                 chunks.append(f"{prelude} {{ {body}; }}")
         elif rule.type == "at-rule":
@@ -269,7 +304,7 @@ def _serialize_rules(rules: list[Any]) -> str:
                 nested = tinycss2.parse_rule_list(
                     rule.content, skip_comments=True, skip_whitespace=True
                 )
-                inner = _serialize_rules(nested)
+                inner = _serialize_rules(nested, background_rgb=background_rgb)
                 if inner:
                     chunks.append(f"@{rule.at_keyword} {prelude} {{\n{inner}\n}}")
             else:
@@ -277,17 +312,19 @@ def _serialize_rules(rules: list[Any]) -> str:
     return "\n".join(chunks)
 
 
-def normalize_stylesheet(css: str) -> str:
-    """规范化原书样式表中的字体、字号与批注颜色规则，保留有彩色原值并剥离无彩色，不改动隐藏状态及布局结构。"""
+def normalize_stylesheet(css: str, *, background: str | None = None) -> str:
+    """规范化原书样式表中的字体、字号与批注颜色规则，按终端 background 自适应低对比度有彩色并剥离无彩色。"""
     if not css.strip():
         return ""
+    background_rgb = _parse_background_rgb(background)
     rules = tinycss2.parse_stylesheet(css, skip_comments=True, skip_whitespace=True)
-    return _serialize_rules(rules)
+    return _serialize_rules(rules, background_rgb=background_rgb)
 
 
-def normalize_inline_style(style: str) -> str:
-    """规范化元素内联 style 属性中的字体、字号与文字颜色声明，保留其他内联样式。"""
+def normalize_inline_style(style: str, *, background: str | None = None) -> str:
+    """规范化元素内联 style 属性中的字体、字号与文字颜色声明，按终端 background 自适应低对比度有彩色。"""
     if not style.strip():
         return ""
+    background_rgb = _parse_background_rgb(background)
     declarations = tinycss2.parse_declaration_list(style, skip_comments=True, skip_whitespace=True)
-    return _normalize_declarations(declarations)
+    return _normalize_declarations(declarations, background_rgb=background_rgb)

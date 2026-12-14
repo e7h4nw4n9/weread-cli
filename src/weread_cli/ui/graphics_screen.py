@@ -149,7 +149,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         self.prefer_cache = session_opts.prefer_cache
         self.reading_ready = callback_opts.reading_ready
         self._reading_ready_notified = False
-        self._last_ready_viewport: tuple[int, int, float, float, float, str] | None = None
+        self._last_ready_viewport: tuple[int, int, float, float, float, str, str] | None = None
         self.chapter_requested = False
         self.displayed_frame: tuple[int, int, int] | None = None
         self.session_expired = callback_opts.session_expired
@@ -338,8 +338,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             return False
         return not (self.render_workspace is not None and self.render_workspace.foreground_busy)
 
-    def prerender_viewport(self) -> tuple[int, int, float, float, float, str] | None:
-        """当前书页空闲且像素视口有效时，返回下一章预渲染所需的 (宽, 高, 字号, 行距, 字间距倍率, 前景色)。"""
+    def prerender_viewport(self) -> tuple[int, int, float, float, float, str, str] | None:
+        """当前书页空闲且像素视口有效时，返回下一章预渲染所需的 (宽, 高, 字号, 行距, 字间距倍率, 前景色, 背景色)。"""
         if not self.is_idle_for_prerender():
             return None
         area = self.query_one("#graphics-page").content_size
@@ -359,6 +359,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             self.line_height,
             self.letter_spacing_scale,
             self.capabilities.foreground,
+            self.capabilities.background,
         )
 
     async def wait_until_settled(self) -> None:
@@ -549,6 +550,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 line_height=line_height,
                 letter_spacing_scale=letter_spacing_scale,
                 foreground=self.capabilities.foreground,
+                background=self.capabilities.background,
                 margin_y=self.reader_config.margin_y,
                 margin_x=self.reader_config.margin_x,
                 font_family=self.reader_config.font_family,
@@ -614,6 +616,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                     line_height,
                     letter_spacing_scale,
                     self.capabilities.foreground,
+                    self.capabilities.background,
                 )
                 if self.reading_ready is not None and (
                     not self._reading_ready_notified

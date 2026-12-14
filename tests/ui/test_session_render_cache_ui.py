@@ -359,17 +359,24 @@ async def test_idle_prefetch_prerenders_next_chapter_pdf_and_first_two_pages_for
         return ok
 
     monkeypatch.setattr(WereadProvider, "prefetch_chapter", prefetch_with_multipage_ch3)
+    monkeypatch.setattr(terminal, "_terminal_colors", ("#c0caf5", "#24283b"))
 
     async with open_reading_session(tmp_path, monkeypatch, scenario, delay=0.02) as (app, pilot):
         ch2 = await wait_for_settled_page(app, pilot, chapter_uid="2")
         await pilot.pause(0.05)
         await asyncio.wait_for(app.workers.wait_for_complete(), 15)
 
+        foreground_jobs = [
+            job for job in sent_jobs if job["action"] == "paginate" and not job.get("write_pdf")
+        ]
+        assert foreground_jobs and foreground_jobs[0].get("background") == "#24283b"
+
         prerender_jobs = [
             job for job in sent_jobs if job["action"] == "paginate" and job.get("write_pdf") is True
         ]
         assert len(prerender_jobs) == 1
         assert prerender_jobs[0].get("initial_pages") == [0, 1]
+        assert prerender_jobs[0].get("background") == "#24283b"
 
         # 顺翻进入已预渲染的第 3 章：先调大防抖窗口隔离第 4 章预取，验证切入第 3 章及翻至第 2 页零子进程 IPC。
         monkeypatch.setattr(ReaderScreen, "PREFETCH_DELAY_SECONDS", 5.0)

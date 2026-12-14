@@ -802,3 +802,106 @@ async def test_static_layout_config_affects_fingerprint_jobs_and_net_viewport(
         await second.close()
         await third.close()
         await workspace.close()
+
+
+async def test_workspace_fingerprint_and_jobs_propagate_and_isolate_background(
+    tmp_path: Path,
+) -> None:
+    """build_render_fingerprint 区分 background；不同背景不误命中旧缓存，paginate 与 prerender 均透传 background。"""
+    fp_dark = build_render_fingerprint(
+        revision="rev1",
+        stylesheet="",
+        images={},
+        width=320,
+        height=400,
+        font_size=20,
+        line_height=1.6,
+        foreground="#c0caf5",
+        background="#24283b",
+    )
+    fp_light = build_render_fingerprint(
+        revision="rev1",
+        stylesheet="",
+        images={},
+        width=320,
+        height=400,
+        font_size=20,
+        line_height=1.6,
+        foreground="#c0caf5",
+        background="#ffffff",
+    )
+    assert fp_dark != fp_light
+    assert fp_dark.background == "#24283b"
+
+    worker = FakeRenderWorker()
+    workspace = SessionRenderWorkspace(tmp_path / "render", worker=worker)
+    prepared = prepare_document("<html><body><p>背景隔离正文</p></body></html>")
+    first = RenderSession(tmp_path / "render", workspace=workspace)
+    second = RenderSession(tmp_path / "render", workspace=workspace)
+    third = RenderSession(tmp_path / "render", workspace=workspace)
+    try:
+        # 后台预渲染带深色背景，job 载荷携带 background，后续同背景前台渲染应命中缓存。
+        ok = await workspace.prerender_chapter(
+            prepared,
+            book_id="b1",
+            chapter_uid="c8",
+            stylesheet="",
+            images={},
+            width=320,
+            height=400,
+            foreground="#c0caf5",
+            background="#24283b",
+        )
+        assert ok is True
+        prerender_job = next(job for job in worker.jobs if job["action"] == "paginate")
+        assert prerender_job.get("background") == "#24283b"
+
+        await first.paginate(
+            prepared,
+            stylesheet="",
+            images={},
+            width=320,
+            height=400,
+            foreground="#c0caf5",
+            background="#24283b",
+            book_id="b1",
+            chapter_uid="c8",
+        )
+        assert first.cache_hit is True
+
+        # 仅切换 background 为浅色：不得误命中深色缓存，且新 paginate 载荷写入新 background。
+        await second.paginate(
+            prepared,
+            stylesheet="",
+            images={},
+            width=320,
+            height=400,
+            foreground="#c0caf5",
+            background="#ffffff",
+            book_id="b1",
+            chapter_uid="c8",
+        )
+        assert second.cache_hit is False
+        await second.export_pdf()
+        paginate_jobs = [job for job in worker.jobs if job["action"] == "paginate"]
+        assert len(paginate_jobs) == 2
+        assert paginate_jobs[-1].get("background") == "#ffffff"
+
+        # 再次使用相同浅色背景应命中新条目。
+        await third.paginate(
+            prepared,
+            stylesheet="",
+            images={},
+            width=320,
+            height=400,
+            foreground="#c0caf5",
+            background="#ffffff",
+            book_id="b1",
+            chapter_uid="c8",
+        )
+        assert third.cache_hit is True
+    finally:
+        await first.close()
+        await second.close()
+        await third.close()
+        await workspace.close()

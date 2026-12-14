@@ -423,7 +423,15 @@ class ReaderScreen(Screen[None]):
             or not graphic.is_idle_for_prerender()
         ):
             return
-        width, height, font_size, line_height, letter_spacing_scale, foreground = viewport
+        (
+            width,
+            height,
+            font_size,
+            line_height,
+            letter_spacing_scale,
+            foreground,
+            background,
+        ) = viewport
         await self._render_workspace.prerender_chapter(
             prepared,
             book_id=self.book.book_id,
@@ -436,6 +444,7 @@ class ReaderScreen(Screen[None]):
             line_height=line_height,
             letter_spacing_scale=letter_spacing_scale,
             foreground=foreground,
+            background=background,
             margin_y=self.reader_config.margin_y,
             margin_x=self.reader_config.margin_x,
             font_family=self.reader_config.font_family,
