@@ -10,12 +10,15 @@ from weread_cli.core.diagnostics import failure, warning
 from weread_cli.core.paths import config_path
 
 LineNumberMode = Literal["relative", "absolute", "none"]
+PageLayoutMode = Literal["auto", "center", "full"]
 LogLevelName = Literal["error", "warning", "info", "debug"]
 RenderProtocolMode = Literal["auto", "kitty", "sixel"]
 
 DEFAULT_FONT_SCALE = 1.0
 DEFAULT_LINE_HEIGHT = 1.6
 DEFAULT_LETTER_SPACING_SCALE = 1.0
+DEFAULT_LINE_WIDTH = 36
+DEFAULT_PAGE_LAYOUT: PageLayoutMode = "auto"
 DEFAULT_MARGIN_Y = 24
 DEFAULT_MARGIN_X = 32
 DEFAULT_FONT_FAMILY = "'Songti SC', serif"
@@ -28,6 +31,8 @@ MIN_LINE_HEIGHT = 0.8
 MAX_LINE_HEIGHT = 5.0
 MIN_LETTER_SPACING_SCALE = 0.0
 MAX_LETTER_SPACING_SCALE = 5.0
+MIN_LINE_WIDTH = 20
+MAX_LINE_WIDTH = 120
 MIN_MARGIN_PX = 0
 MAX_MARGIN_PX = 200
 MAX_FONT_FAMILY_LENGTH = 256
@@ -35,6 +40,7 @@ MIN_VIEWPORT_SIZE = 160
 MIN_CONTENT_SIZE = 96
 
 _VALID_LINE_NUMBER_MODES: frozenset[str] = frozenset({"relative", "absolute", "none"})
+_VALID_PAGE_LAYOUTS: frozenset[str] = frozenset({"auto", "center", "full"})
 _VALID_LOG_LEVELS: frozenset[str] = frozenset({"error", "warning", "info", "debug"})
 _VALID_RENDER_PROTOCOLS: frozenset[str] = frozenset({"auto", "kitty", "sixel"})
 _FORBIDDEN_FONT_SUBSTRINGS: tuple[str, ...] = (";", "{", "}", "\\", "/*", "*/", "</")
@@ -70,6 +76,8 @@ class ReaderConfig:
     font_scale: float = DEFAULT_FONT_SCALE
     line_height: float = DEFAULT_LINE_HEIGHT
     letter_spacing_scale: float = DEFAULT_LETTER_SPACING_SCALE
+    line_width: int = DEFAULT_LINE_WIDTH
+    page_layout: PageLayoutMode = DEFAULT_PAGE_LAYOUT
     margin_y: int = DEFAULT_MARGIN_Y
     margin_x: int = DEFAULT_MARGIN_X
     font_family: str = DEFAULT_FONT_FAMILY
@@ -241,6 +249,26 @@ def _is_safe_font_family(value: str) -> bool:
     return not any(token in value for token in _FORBIDDEN_FONT_SUBSTRINGS)
 
 
+def _parse_line_width(section: dict[str, Any], issues: _ConfigIssues) -> int:
+    """解析 reader.line_width，仅允许整数 0（不限制行宽）或 20–120 闭区间。"""
+    if "line_width" not in section:
+        return DEFAULT_LINE_WIDTH
+    raw_value = section["line_width"]
+    if isinstance(raw_value, bool) or not isinstance(raw_value, int):
+        issues.invalid_value(
+            "reader.line_width", "配置项 reader.line_width 类型无效，已回退默认目标行宽。"
+        )
+        return DEFAULT_LINE_WIDTH
+    value = int(raw_value)
+    if value != 0 and (value < MIN_LINE_WIDTH or value > MAX_LINE_WIDTH):
+        issues.invalid_value(
+            "reader.line_width",
+            f"配置项 reader.line_width 超出允许范围（0 或 {MIN_LINE_WIDTH}–{MAX_LINE_WIDTH}），已回退默认目标行宽。",
+        )
+        return DEFAULT_LINE_WIDTH
+    return value
+
+
 def _parse_font_family(section: dict[str, Any], issues: _ConfigIssues) -> str:
     """解析 reader.font_family，拒绝空白或含非法 CSS 字符的声明。"""
     if "font_family" not in section:
@@ -319,6 +347,20 @@ def _parse_reader_section(data: dict[str, Any], issues: _ConfigIssues) -> Reader
             DEFAULT_LETTER_SPACING_SCALE,
             "字间距倍率",
             issues,
+        ),
+        line_width=_parse_line_width(section, issues),
+        page_layout=cast(
+            PageLayoutMode,
+            _parse_enum_field(
+                section,
+                "page_layout",
+                "reader.page_layout",
+                _VALID_PAGE_LAYOUTS,
+                DEFAULT_PAGE_LAYOUT,
+                "auto/center/full",
+                "宽屏布局策略",
+                issues,
+            ),
         ),
         margin_y=_parse_int_field(
             section,

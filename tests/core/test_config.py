@@ -131,6 +131,8 @@ def test_reader_logging_and_rendering_config_parse_valid_values(tmp_path: Path) 
                 "font_scale = 1.2",
                 "line_height = 1.8",
                 "letter_spacing_scale = 0.0",
+                "line_width = 40",
+                'page_layout = " Center "',
                 "margin_y = 30",
                 "margin_x = 48",
                 "font_family = \"'PingFang SC', sans-serif\"",
@@ -155,6 +157,8 @@ def test_reader_logging_and_rendering_config_parse_valid_values(tmp_path: Path) 
             font_scale=1.2,
             line_height=1.8,
             letter_spacing_scale=0.0,
+            line_width=40,
+            page_layout="center",
             margin_y=30,
             margin_x=48,
             font_family="'PingFang SC', sans-serif",
@@ -162,6 +166,34 @@ def test_reader_logging_and_rendering_config_parse_valid_values(tmp_path: Path) 
         logging=LoggingConfig(level="info"),
         rendering=RenderingConfig(protocol="sixel"),
     )
+
+
+@pytest.mark.parametrize(
+    ("toml_content", "expected_line_width", "expected_page_layout"),
+    [
+        ("[reader]\nline_width = 0\n", 0, "auto"),
+        ("[reader]\nline_width = 20\n", 20, "auto"),
+        ("[reader]\nline_width = 120\n", 120, "auto"),
+        ('[reader]\npage_layout = "AUTO"\n', 36, "auto"),
+        ('[reader]\npage_layout = "center"\n', 36, "center"),
+        ('[reader]\npage_layout = "  FULL  "\n', 36, "full"),
+    ],
+)
+def test_reader_line_width_and_page_layout_valid_boundaries(
+    tmp_path: Path,
+    toml_content: str,
+    expected_line_width: int,
+    expected_page_layout: str,
+) -> None:
+    """合法的 line_width 边界值（0、20、120）与 page_layout 枚举应无告警生效。"""
+    target = tmp_path / "config.toml"
+    target.write_text(toml_content, encoding="utf-8")
+
+    result = load_config(target)
+
+    assert result.warnings == ()
+    assert result.config.reader.line_width == expected_line_width
+    assert result.config.reader.page_layout == expected_page_layout
 
 
 def test_reader_numeric_int_values_are_accepted_as_floats(tmp_path: Path) -> None:
@@ -196,6 +228,15 @@ def test_reader_numeric_int_values_are_accepted_as_floats(tmp_path: Path) -> Non
         ("[reader]\nmargin_y = 24.5\n", "margin_y"),
         ("[reader]\nmargin_y = true\n", "margin_y"),
         ("[reader]\nmargin_x = 201\n", "margin_x"),
+        ("[reader]\nline_width = -1\n", "line_width"),
+        ("[reader]\nline_width = 1\n", "line_width"),
+        ("[reader]\nline_width = 19\n", "line_width"),
+        ("[reader]\nline_width = 121\n", "line_width"),
+        ("[reader]\nline_width = 36.5\n", "line_width"),
+        ("[reader]\nline_width = true\n", "line_width"),
+        ('[reader]\nline_width = "36"\n', "line_width"),
+        ('[reader]\npage_layout = "spread"\n', "page_layout"),
+        ("[reader]\npage_layout = 2\n", "page_layout"),
         ('[reader]\nfont_family = "   "\n', "font_family"),
         ('[reader]\nfont_family = "Songti SC; color: red"\n', "font_family"),
         ('[reader]\nfont_family = "Songti SC } body {"\n', "font_family"),

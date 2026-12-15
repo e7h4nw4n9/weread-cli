@@ -21,6 +21,7 @@ from weread_cli.core.positions import (
     PreparedDocument,
 )
 from weread_cli.rendering.letter_spacing import DEFAULT_LETTER_SPACING_SCALE
+from weread_cli.rendering.page_layout import LayoutColumns, spread_pages_for_index
 
 if TYPE_CHECKING:
     from weread_cli.rendering.session_render_cache import (
@@ -387,9 +388,10 @@ def build_paginate_job(
     landing: Literal["start", "end"] = "start",
     cell_height: int | None = None,
     initial_pages: Sequence[int] | None = None,
+    columns: LayoutColumns = 1,
     write_pdf: bool = False,
 ) -> dict[str, Any]:
-    """根据 source、stylesheet、images、视口及排版参数（含可选终端背景色 background）构造 paginate 渲染子进程 JSON 载荷。"""
+    """根据 source、stylesheet、images、视口及排版参数（含可选终端背景色 background 与首帧双页提示 columns）构造 paginate 渲染子进程 JSON 载荷。"""
     prepared = source if isinstance(source, PreparedDocument) else None
     job: dict[str, Any] = {
         "action": "paginate",
@@ -408,6 +410,8 @@ def build_paginate_job(
         "landing": landing,
         "write_pdf": write_pdf,
     }
+    if columns == 2:
+        job["columns"] = 2
     if background is not None:
         job["background"] = background
     if prepared is not None:
@@ -516,8 +520,9 @@ class RenderSession:
         target_anchor: ContentAnchor | None,
         landing: Literal["start", "end"],
         initial_pages: Sequence[int] | None,
+        columns: LayoutColumns = 1,
     ) -> None:
-        """将命中工作区缓存的 entry 的临时 PDF 及目标页位图（由 initial_pages、target_anchor 或 landing 决定）链接到当前会话目录。"""
+        """将命中工作区缓存的 entry 的临时 PDF 及目标页位图（由 initial_pages、target_anchor 或 landing 及 columns 决定）链接到当前会话目录。"""
         assert self._workspace is not None
         self._workspace.materialize_pdf(entry, self.directory)
         candidates: list[int] = []
@@ -527,9 +532,14 @@ class RenderSession:
             )
         elif target_anchor is not None and entry.page_map is not None:
             with suppress(PositionError):
-                candidates.append(entry.page_map.locate(target_anchor))
+                candidates.extend(
+                    spread_pages_for_index(
+                        entry.page_map.locate(target_anchor), entry.page_count, columns
+                    )
+                )
         else:
-            candidates.append(entry.page_count - 1 if landing == "end" else 0)
+            landing_page = entry.page_count - 1 if landing == "end" else 0
+            candidates.extend(spread_pages_for_index(landing_page, entry.page_count, columns))
         for index in dict.fromkeys(candidates):
             self._workspace.materialize_page(entry, index, self.directory / f"page-{index}.png")
 
@@ -553,11 +563,12 @@ class RenderSession:
         landing: Literal["start", "end"] = "start",
         cell_height: int | None = None,
         initial_pages: Sequence[int] | None = None,
+        columns: LayoutColumns = 1,
         write_pdf: bool = False,
         book_id: str = "",
         chapter_uid: str = "",
     ) -> int:
-        """按 source/stylesheet/images 与像素视口、静态排版参数（含可选终端背景色 background）排版；target_anchor/landing/cell_height/initial_pages 决定首帧直出目标页，write_pdf 控制是否当即落盘整章 PDF，book_id/chapter_uid 参与会话缓存索引。"""
+        """按 source/stylesheet/images 与像素视口、静态排版参数（含可选终端背景色 background）排版；target_anchor/landing/cell_height/initial_pages/columns 决定首帧直出目标页，write_pdf 控制是否当即落盘整章 PDF，book_id/chapter_uid 参与会话缓存索引。"""
         if self.page_count:
             self._clear_artifacts()
         prepared = source if isinstance(source, PreparedDocument) else None
@@ -598,6 +609,7 @@ class RenderSession:
                     target_anchor=target_anchor,
                     landing=landing,
                     initial_pages=initial_pages,
+                    columns=columns,
                 )
                 return self.page_count
             generation = self._workspace.chapter_generation(book_id, chapter_uid)
@@ -619,6 +631,7 @@ class RenderSession:
             landing=landing,
             cell_height=cell_height,
             initial_pages=initial_pages,
+            columns=columns,
             write_pdf=write_pdf,
         )
         self._last_paginate_job = dict(job)

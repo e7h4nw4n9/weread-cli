@@ -38,6 +38,12 @@ from weread_cli.rendering.graphics_render import (
     RenderWorker,
     RenderWorkerFactory,
 )
+from weread_cli.rendering.page_layout import (
+    PageLayoutGeometry,
+    resolve_page_layout,
+    row_to_page_for_columns,
+    spread_pages_for_index,
+)
 from weread_cli.rendering.session_render_cache import SessionRenderWorkspace
 from weread_cli.storage.progress import ProgressStore
 from weread_cli.sync.position_sync import PositionSync
@@ -338,23 +344,37 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             return False
         return not (self.render_workspace is not None and self.render_workspace.foreground_busy)
 
+    def _resolve_page_layout(
+        self, area: Size, *, font_size: float | None = None
+    ) -> PageLayoutGeometry:
+        """按当前阅读区网格 area、单元格尺寸、像素字号与本地配置解析单/双页几何布局。"""
+        return resolve_page_layout(
+            viewport_cols=area.width,
+            viewport_rows=area.height,
+            cell_width=self.capabilities.cell_width,
+            cell_height=self.capabilities.cell_height,
+            font_size=self.font_size if font_size is None else font_size,
+            margin_x=self.reader_config.margin_x,
+            line_width=self.reader_config.line_width,
+            page_layout=self.reader_config.page_layout,
+        )
+
     def prerender_viewport(self) -> tuple[int, int, float, float, float, str, str] | None:
-        """当前书页空闲且像素视口有效时，返回下一章预渲染所需的 (宽, 高, 字号, 行距, 字间距倍率, 前景色, 背景色)。"""
+        """当前书页空闲且单页像素视口有效时，返回下一章预渲染所需的 (单页宽, 单页高, 字号, 行距, 字间距倍率, 前景色, 背景色)。"""
         if not self.is_idle_for_prerender():
             return None
         area = self.query_one("#graphics-page").content_size
-        width = area.width * self.capabilities.cell_width
-        height = area.height * self.capabilities.cell_height
+        layout = self._resolve_page_layout(area)
         if not has_sufficient_viewport(
-            width,
-            height,
+            layout.page_width,
+            layout.page_height,
             margin_x=self.reader_config.margin_x,
             margin_y=self.reader_config.margin_y,
         ):
             return None
         return (
-            width,
-            height,
+            layout.page_width,
+            layout.page_height,
             self.font_size,
             self.line_height,
             self.letter_spacing_scale,
@@ -531,6 +551,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 self.letter_spacing_scale,
             )
             font_size = self.font_size
+            layout = self._resolve_page_layout(area, font_size=font_size)
             pending = RenderSession(
                 self.provider.cache_root.parent / "render",
                 worker=self.render_worker,
@@ -544,8 +565,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 self.prepared,
                 stylesheet=self.stylesheet,
                 images=self.resources.paths,
-                width=area.width * self.capabilities.cell_width,
-                height=area.height * self.capabilities.cell_height,
+                width=layout.page_width,
+                height=layout.page_height,
                 font_size=font_size,
                 line_height=line_height,
                 letter_spacing_scale=letter_spacing_scale,
@@ -557,6 +578,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 target_anchor=anchor,
                 landing=self.landing,
                 cell_height=self.capabilities.cell_height,
+                columns=layout.columns,
                 book_id=self.document.book.book_id,
                 chapter_uid=self.document.chapter.uid,
             )
@@ -583,16 +605,23 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 failure("render.locate", error)
                 self.position_notice = f"无法准确恢复本地位置：{error}旧记录已保留，从章首显示。"
                 index, anchor = 0, None
-            row = index * area.height
-            if anchor is not None:
-                row += int(pending.page_map.line_for(anchor).top // self.capabilities.cell_height)
-            row = max(0, min(row, (pending.page_count - 1) * area.height))
-            paths = await self.pages.load_visible(pending, row, area.height)
+            line_top = pending.page_map.line_for(anchor).top if anchor is not None else 0.0
+            row = layout.page_to_row(
+                index,
+                line_top,
+                page_rows=area.height,
+                cell_height=self.capabilities.cell_height,
+            )
+            max_row = max(0, layout.spread_count(pending.page_count) - 1) * area.height
+            row = max(0, min(row, max_row))
+            paths = await self.pages.load_visible(pending, row, area.height, columns=layout.columns)
             if version != self.render_version or self.closing:
                 return
             previous = self.session
             self.session = pending
-            self.current_page = self.target_page = row // area.height
+            self.current_page = self.target_page = row_to_page_for_columns(
+                row, area.height, pending.page_count, layout.columns
+            )
             self.reading_anchor = (
                 anchor if anchor is not None else pending.page_map.first_anchor(index)
             )
@@ -603,6 +632,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 version,
                 row,
                 paths,
+                layout=layout,
                 start_neighbors=False,
             )
             if version == self.render_version and self._can_render():
@@ -610,8 +640,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                     loading.hide()
                 self.post_message(ReadingReady(self))
                 current_viewport = (
-                    area.width * self.capabilities.cell_width,
-                    area.height * self.capabilities.cell_height,
+                    layout.page_width,
+                    layout.page_height,
                     font_size,
                     line_height,
                     letter_spacing_scale,
@@ -636,6 +666,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                     book_id=self.document.book.book_id,
                     chapter_uid=self.document.chapter.uid,
                     page_count=pending.page_count,
+                    columns=layout.columns,
+                    page_width=layout.page_width,
                     font_scale=font_scale,
                     line_height=line_height,
                     letter_spacing_scale=letter_spacing_scale,
@@ -724,11 +756,15 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         if status is None or debug_bar is None:
             return
         count = self.session.page_count
-        text = (
-            f"{self.document.chapter.title} · 第 {self.current_page + 1}/{count} 页"
-            if count
-            else self.document.chapter.title
-        )
+        if count:
+            shown_pages = spread_pages_for_index(self.current_page, count, self.pages.page_columns)
+            if len(shown_pages) > 1:
+                page_label = f"第 {shown_pages[0] + 1}-{shown_pages[-1] + 1}/{count} 页"
+            else:
+                page_label = f"第 {self.current_page + 1}/{count} 页"
+            text = f"{self.document.chapter.title} · {page_label}"
+        else:
+            text = self.document.chapter.title
         text += self.annotations.status_suffix()
         status.update(text)
         show_debug = (
@@ -954,8 +990,13 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 remember=message.remember,
                 rolled_back=message.rolled_back,
             )
-            picture = self.pages.images.get(message.page)
-            if picture is not None and picture.image is not None:
+            visible = self.pages.visible_pages(
+                message.row, self.pages.page_rows, self.session.page_count
+            )
+            if visible and all(
+                (picture := self.pages.images.get(index)) is not None and picture.image is not None
+                for index in visible
+            ):
                 self.displayed_frame = (message.generation, message.version, message.row)
             self.current_page = message.page
             self.visible_lines = message.lines
@@ -1104,20 +1145,22 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             self.pending_cursor_anchor = None
 
     def move_page(self, offset: int) -> None:
-        """按 offset 翻页；只有边界画面已显示且没有待显示目标时才切章。"""
+        """按 offset 翻页（双页模式按整对开翻动）；只有边界画面已显示且没有待显示目标时才切章。"""
         if self.chapter_requested:
             return
         if self.rendering or not self.pages.page_rows:
             self.notify("正在排版，请稍候。")
             return
         self._cancel_background_prerender()
-        target = self.pages.target_row // self.pages.page_rows + offset
-        if 0 <= target < self.session.page_count:
+        columns = self.pages.page_columns
+        total_spreads = self.pages.spread_count(self.session.page_count)
+        target_spread = self.pages.target_row // self.pages.page_rows + offset
+        if 0 <= target_spread < total_spreads:
             self.pending_cursor_anchor = None
-            self.target_page = target
-            self.pages.move(target * self.pages.page_rows - self.pages.target_row)
+            self.target_page = min(target_spread * columns, self.session.page_count - 1)
+            self.pages.move(target_spread * self.pages.page_rows - self.pages.target_row)
         else:
-            boundary = 0 if offset < 0 else (self.session.page_count - 1) * self.pages.page_rows
+            boundary = 0 if offset < 0 else max(0, total_spreads - 1) * self.pages.page_rows
             frame = (self.pages.requested_generation, self.pages.view_version, boundary)
             if (
                 self.pages.target_row == self.pages.displayed_row == boundary
@@ -1134,22 +1177,28 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                     self.notify("已到章节边界。")
 
     def action_next_page(self) -> None:
-        """跳到下一布局页。"""
+        """跳到下一布局页或下一对开。"""
         self.move_page(1)
 
     def action_previous_page(self) -> None:
-        """跳到上一布局页。"""
+        """跳到上一布局页或上一对开。"""
         self.move_page(-1)
 
     def action_line_down(self) -> None:
-        """向下滚动一个终端行，按最终布局保存可见内容。"""
+        """向下滚动一个终端行，按最终布局保存可见内容；双页模式下按整对开翻页。"""
         if not self.rendering:
+            if self.pages.page_columns == 2:
+                self.move_page(1)
+                return
             self.pending_cursor_anchor = None
             self.pages.move(1)
 
     def action_line_up(self) -> None:
-        """向上滚动一个终端行。"""
+        """向上滚动一个终端行；双页模式下按整对开翻页。"""
         if not self.rendering:
+            if self.pages.page_columns == 2:
+                self.move_page(-1)
+                return
             self.pending_cursor_anchor = None
             self.pages.move(-1)
 
@@ -1328,6 +1377,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             generation=self.pages.generation,
             page_rows=self.pages.page_rows,
             cell_height=self.capabilities.cell_height,
+            columns=self.pages.page_columns,
         )
         if result.target_row is None:
             if result.notice:
@@ -1346,6 +1396,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             page_map=self.session.page_map,
             page_rows=self.pages.page_rows,
             cell_height=self.capabilities.cell_height,
+            columns=self.pages.page_columns,
         )
         if had_stack and self.reading_clock is not None:
             self.reading_clock.activity()

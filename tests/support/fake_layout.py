@@ -15,6 +15,7 @@ from weread_cli.rendering.letter_spacing import (
     DEFAULT_LETTER_SPACING_SCALE,
     effective_letter_spacing,
 )
+from weread_cli.rendering.page_layout import spread_pages_for_index
 
 BASE_URL = "https://weread.invalid/"
 _MARGIN_X = 32.0
@@ -743,7 +744,9 @@ def select_target_pages(
         if selected:
             return selected
 
-    fallback = [page_count - 1] if job.get("landing") == "end" else [0]
+    columns = 2 if job.get("columns") == 2 else 1
+    fallback_page = page_count - 1 if job.get("landing") == "end" else 0
+    fallback = spread_pages_for_index(fallback_page, page_count, columns)
     raw_anchor = job.get("target_anchor")
     if not isinstance(raw_anchor, dict):
         return fallback
@@ -764,6 +767,8 @@ def select_target_pages(
         return fallback
 
     page = int(matched["page"])
+    if columns == 2:
+        return spread_pages_for_index(page, page_count, columns)
     line_id = int(matched.get("line", -1))
     if line_id >= 0:
         line_top = min(

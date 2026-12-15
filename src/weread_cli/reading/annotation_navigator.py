@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from weread_cli.core.annotations import Annotation, assign_hint_labels
 from weread_cli.core.positions import ContentAnchor, PageMap, PositionError
 from weread_cli.reading.navigation import JumpOrigin
+from weread_cli.rendering.page_layout import LayoutColumns, page_to_row_for_columns
 
 
 @dataclass(frozen=True)
@@ -136,8 +137,9 @@ class AnnotationNavigator:
         generation: int,
         page_rows: int,
         cell_height: int,
+        columns: LayoutColumns = 1,
     ) -> JumpResult:
-        """校验章内跳转目标、压入跳转前原位置并返回目标视口行号。"""
+        """校验章内跳转目标、压入跳转前原位置并返回目标视口行号（双页按对开对齐）。"""
         if (
             annotation.kind != "jump"
             or annotation.target_page is None
@@ -147,7 +149,13 @@ class AnnotationNavigator:
         ):
             return JumpResult(target_row=None, notice="该注释目标位置不可用。")
         self._jump_stack.append(JumpOrigin(origin_anchor, displayed_row, generation))
-        target_row = annotation.target_page * page_rows + int(annotation.target_top // cell_height)
+        target_row = page_to_row_for_columns(
+            annotation.target_page,
+            annotation.target_top,
+            columns=columns,
+            page_rows=page_rows,
+            cell_height=cell_height,
+        )
         return JumpResult(target_row=target_row)
 
     def jump_back(
@@ -157,8 +165,9 @@ class AnnotationNavigator:
         page_map: PageMap | None,
         page_rows: int,
         cell_height: int,
+        columns: LayoutColumns = 1,
     ) -> JumpBackResult:
-        """弹出栈顶返回点；同代次直跳原行，重排跨代次按精确阅读锚点重新定位。"""
+        """弹出栈顶返回点；同代次直跳原行，重排跨代次按精确阅读锚点重新定位（双页按对开对齐）。"""
         if not self._jump_stack:
             return JumpBackResult(target_row=None, notice="当前没有可返回的跳转位置。")
         origin = self._jump_stack.pop()
@@ -178,7 +187,13 @@ class AnnotationNavigator:
                     notice=f"重排后无法精确定位原阅读位置：{error}",
                     error=error,
                 )
-            target_row = page * page_rows + int(line.top // cell_height)
+            target_row = page_to_row_for_columns(
+                page,
+                line.top,
+                columns=columns,
+                page_rows=page_rows,
+                cell_height=cell_height,
+            )
             return JumpBackResult(target_row=target_row, return_anchor=origin.anchor)
         return JumpBackResult(target_row=origin.row, return_anchor=None)
 

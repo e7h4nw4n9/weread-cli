@@ -1,6 +1,6 @@
 """注释选取模式角标覆盖层：仅复制当前可见页位图并绘制反色角标，不修改原图或重排 PDF。"""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from PIL import Image as PillowImage
@@ -10,7 +10,7 @@ from textual_image.widget import AutoImage, Image, SixelImage
 from weread_cli.core.annotations import Annotation
 from weread_cli.rendering.terminal_image import composite_sixel_edges
 
-MAX_VISIBLE_HINT_PAGES = 2
+MAX_VISIBLE_HINT_PAGES = 4
 MIN_HINT_FONT_SIZE = 12
 
 
@@ -78,8 +78,10 @@ class AnnotationOverlay:
         font_size: int,
         foreground: str,
         background: str,
+        page_width_cols: int,
+        page_offsets: Mapping[int, tuple[int, int]],
     ) -> None:
-        """按 hints_by_page 与 page_paths，在 page_rows/font_size 及 foreground/background 下绘制角标。"""
+        """按 hints_by_page 与 page_paths，在 page_rows/font_size 及 foreground/background 下绘制角标；page_width_cols 与 page_offsets 对齐单/双页槽位。"""
         self.clear()
         for slot, (page_index, items) in zip(
             self.slots, sorted(hints_by_page.items()), strict=False
@@ -100,8 +102,9 @@ class AnnotationOverlay:
                 composed = composite_sixel_edges(bitmap, background)
                 bitmap.close()
                 bitmap = composed
+            slot.styles.width = page_width_cols
             slot.styles.height = page_rows
-            slot.styles.offset = (0, page_index * page_rows)
+            slot.styles.offset = page_offsets[page_index]
             slot.image = bitmap
             slot.display = True
             self.bitmaps.append(bitmap)

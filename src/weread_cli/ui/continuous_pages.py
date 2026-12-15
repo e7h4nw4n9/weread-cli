@@ -16,6 +16,13 @@ from weread_cli.core.annotations import Annotation
 from weread_cli.core.diagnostics import failure, warning
 from weread_cli.core.positions import CharacterBox, PageSpan, VisibleLine
 from weread_cli.rendering.graphics_render import RenderError, RenderSession
+from weread_cli.rendering.page_layout import (
+    LayoutColumns,
+    PageLayoutGeometry,
+    row_to_page_for_columns,
+    spread_count_for_columns,
+    visible_pages_for_columns,
+)
 from weread_cli.rendering.terminal_image import prepare_sixel
 from weread_cli.terminal.terminal import terminal_capabilities
 from weread_cli.ui.annotation_overlay import AnnotationOverlay
@@ -31,7 +38,7 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
     ContinuousPages .book-page { layer: pages; }
     ContinuousPages #reading-cursor { layer: cursor; }
     ContinuousPages .annotation-hint-layer { layer: hints; }
-    ContinuousPages Image { position: absolute; width: 100%; }
+    ContinuousPages Image { position: absolute; }
     """
 
     class FrameChanged(Message):
@@ -63,6 +70,7 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
         self.cursor = CursorOverlay()
         self.hint_overlay = AnnotationOverlay()
         self.session: RenderSession | None = None
+        self.page_geometry = PageLayoutGeometry(1, 0, 0, 0, 0, 0)
         self.page_rows = 0
         self.cell_height = 0
         self.target_row = 0
@@ -101,26 +109,59 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
             else:
                 self.frame(self.scroll_offset.y, False)
 
-    def visible_pages(self, row: int, page_rows: int, count: int) -> range:
-        """按 row/page_rows/count 返回真正与视口相交的页，不预先栅格化整章。"""
-        first = min(row // page_rows, count - 1)
-        last = min((row + self.content_size.height - 1) // page_rows, count - 1)
-        return range(first, last + 1)
+    @property
+    def page_columns(self) -> LayoutColumns:
+        """当前生效的每屏栏数（1 为单栏，2 为双页对开）。"""
+        return self.page_geometry.columns
+
+    @property
+    def page_cols(self) -> int:
+        """当前单张逻辑书页占用的终端列数。"""
+        return (
+            self.page_geometry.page_cols
+            if self.page_geometry.page_cols > 0
+            else self.content_size.width
+        )
+
+    def spread_count(self, count: int) -> int:
+        """返回逻辑总页数 count 在当前布局下的对开总数。"""
+        return spread_count_for_columns(count, self.page_columns)
+
+    def page_offset(self, index: int) -> tuple[int, int]:
+        """返回逻辑页 index 在虚拟画布中的 (列偏移, 行偏移)。"""
+        return self.page_geometry.page_offset(index, self.page_rows)
+
+    def visible_pages(
+        self, row: int, page_rows: int, count: int, *, columns: int | None = None
+    ) -> range:
+        """按 row/page_rows/count 与可选栏数 columns 返回真正与视口相交的逻辑页，不预先栅格化整章。"""
+        active_columns = self.page_columns if columns is None else columns
+        return visible_pages_for_columns(
+            row, page_rows, self.content_size.height, count, active_columns
+        )
 
     async def load_visible(
-        self, session: RenderSession, row: int, page_rows: int
+        self,
+        session: RenderSession,
+        row: int,
+        page_rows: int,
+        *,
+        columns: int | None = None,
     ) -> dict[int, Path]:
         """先验证 session 中 row 处可见页全部可用，失败时不替换原布局。"""
         return {
             index: await session.page(index)
-            for index in self.visible_pages(row, page_rows, session.page_count)
+            for index in self.visible_pages(row, page_rows, session.page_count, columns=columns)
         }
 
     async def mount_window(self, row: int, paths: dict[int, Path]) -> range:
         """按 row 和已生成的 paths 更新可见/邻页窗口，离开窗口即释放协议图像。"""
         assert self.session is not None
         visible = self.visible_pages(row, self.page_rows, self.session.page_count)
-        resident = range(max(0, visible.start - 1), min(self.session.page_count, visible.stop + 1))
+        resident = range(
+            max(0, visible.start - self.page_columns),
+            min(self.session.page_count, visible.stop + self.page_columns),
+        )
         canvas = self.query_one("#page-canvas", Vertical)
         for index in list(self.images):
             if index not in resident:
@@ -128,19 +169,21 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
                 image.image = None
                 image.remove()
         mounted: list[AutoImage | SixelImage] = []
+        width_cols = self.page_cols
         for index in resident:
             path = paths.get(index, self.session.directory / f"page-{index}.png")
             if Image is SixelImage and path.is_file():
                 cell = get_cell_size()
                 path = prepare_sixel(
                     path,
-                    (self.content_size.width * cell.width, self.page_rows * cell.height),
+                    (width_cols * cell.width, self.page_rows * cell.height),
                     terminal_capabilities().background,
                 )
             if index not in self.images:
                 image = Image(path if path.is_file() else None, classes="book-page")
+                image.styles.width = width_cols
                 image.styles.height = self.page_rows
-                image.styles.offset = (0, index * self.page_rows)
+                image.styles.offset = self.page_offset(index)
                 self.images[index] = image
                 mounted.append(image)
             elif path.is_file() and self.images[index].image != path:
@@ -156,7 +199,8 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
             return []
         slices: list[tuple[int, float, float]] = []
         for page in self.visible_pages(row, self.page_rows, self.session.page_count):
-            top = (row - page * self.page_rows) * self.cell_height
+            spread = page // self.page_columns
+            top = (row - spread * self.page_rows) * self.cell_height
             bottom = top + self.content_size.height * self.cell_height
             slices.append((page, max(0.0, float(top)), float(bottom)))
         return slices
@@ -211,13 +255,15 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
             font_size=round(font_size),
             foreground=foreground,
             background=background,
+            page_width_cols=self.page_cols,
+            page_offsets={page: self.page_offset(page) for page in hints_by_page},
         )
 
     def jump_to_row(self, row: int) -> None:
         """以 remember=False 跳转到指定终端行 row，用于注释跳转与返回而不覆盖阅读进度。"""
         if self.session is None or not self.page_rows:
             return
-        max_row = max(0, (self.session.page_count - 1) * self.page_rows)
+        max_row = max(0, (self.spread_count(self.session.page_count) - 1) * self.page_rows)
         clamped = max(0, min(row, max_row))
         self.hint_overlay.clear()
         self.user_scroll_pending = False
@@ -246,11 +292,16 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
         )
         if available:
             self.displayed_row = row
+        current_page = (
+            row_to_page_for_columns(row, self.page_rows, self.session.page_count, self.page_columns)
+            if self.session is not None
+            else 0
+        )
         self.post_message(
             self.FrameChanged(
                 self.generation,
                 self.view_version,
-                row // self.page_rows,
+                current_page,
                 row,
                 self.lines_at(row) if available else [],
                 remember,
@@ -269,13 +320,25 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
         row: int,
         paths: dict[int, Path],
         *,
+        layout: PageLayoutGeometry | None = None,
         start_neighbors: bool = True,
     ) -> range:
-        """安装已验证的 session/paths；page_rows/cell_height 决定比例，generation/row 指定布局与恢复点，start_neighbors 控制是否立即后台补齐邻页。"""
+        """安装已验证的 session/paths；layout 指定单/双页槽位几何，page_rows/cell_height 决定比例，generation/row 指定布局与恢复点，start_neighbors 控制是否立即后台补齐邻页。"""
         self.release_images()
-        self.session, self.page_rows, self.cell_height = session, page_rows, cell_height
+        active_layout = layout or PageLayoutGeometry(
+            columns=1,
+            page_cols=self.content_size.width,
+            page_width=0,
+            page_height=page_rows * cell_height,
+            left_pad_cols=0,
+            gutter_cols=0,
+        )
+        self.session, self.page_geometry = session, active_layout
+        self.page_rows, self.cell_height = page_rows, cell_height
         self.generation, self.target_row = generation, row
-        self.query_one("#page-canvas", Vertical).styles.height = session.page_count * page_rows
+        self.query_one("#page-canvas", Vertical).styles.height = (
+            active_layout.spread_count(session.page_count) * page_rows
+        )
         resident = await self.mount_window(row, paths)
         refreshed, processed = asyncio.Event(), asyncio.Event()
 
@@ -382,7 +445,12 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
                 self.target_row = self.scroll_offset.y
                 warning(
                     "render.page.rollback",
-                    page=self.displayed_row // self.page_rows if self.page_rows else 0,
+                    page=row_to_page_for_columns(
+                        self.displayed_row,
+                        self.page_rows,
+                        session.page_count,
+                        self.page_columns,
+                    ),
                     row=self.displayed_row,
                 )
                 self.frame(self.target_row, False, rolled_back=True)
@@ -402,7 +470,8 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
 
     def character_visible(self, cell: CharacterBox) -> bool:
         """判断 cell 的原生矩形是否位于已显示的图像与当前视口中。"""
-        top = cell.page * self.page_rows + cell.top / self.cell_height
+        spread = cell.page // self.page_columns
+        top = spread * self.page_rows + cell.top / self.cell_height
         bottom = top + cell.height / self.cell_height
         return (
             cell.page in self.images
@@ -420,20 +489,25 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
         if not self.character_visible(cell) or not path.is_file():
             self.cursor.clear()
             return False
+        self.cursor.widget.styles.width = self.page_cols
         self.cursor.widget.styles.height = self.page_rows
-        self.cursor.widget.styles.offset = (0, cell.page * self.page_rows)
+        self.cursor.widget.styles.offset = self.page_offset(cell.page)
         self.cursor.paint(cell, path, foreground)
         return True
 
     def cursor_to(self, cell: CharacterBox, foreground: str) -> bool:
         """使 cell 可见并更新光标；必要时按需加载目标页，返回当前是否已画出光标。"""
-        top = cell.page * self.page_rows + int(cell.top // self.cell_height)
-        bottom = cell.page * self.page_rows + int((cell.top + cell.height) // self.cell_height) + 1
-        row = self.target_row
-        if top < row:
-            row = top
-        elif bottom > row + self.content_size.height:
-            row = bottom - self.content_size.height
+        spread = cell.page // self.page_columns
+        if self.page_columns == 2:
+            row = spread * self.page_rows
+        else:
+            top = spread * self.page_rows + int(cell.top // self.cell_height)
+            bottom = spread * self.page_rows + int((cell.top + cell.height) // self.cell_height) + 1
+            row = self.target_row
+            if top < row:
+                row = top
+            elif bottom > row + self.content_size.height:
+                row = bottom - self.content_size.height
         self.user_scroll_pending = False
         self.view_version += 1
         self.scroll_to(y=row, animate=False, immediate=True, force=True)
