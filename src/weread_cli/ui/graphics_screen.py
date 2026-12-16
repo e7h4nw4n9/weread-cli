@@ -122,7 +122,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
     DEFAULT_CSS = """
     GraphicsScreen #graphics-status { height: auto; padding: 0 1; }
     GraphicsScreen #graphics-error { height: auto; }
-    GraphicsScreen #graphics-mode-status { height: 1; padding: 0 1; }
+    GraphicsScreen #graphics-mode-status { height: 1; padding: 0 1; text-align: right; }
     GraphicsScreen #graphics-body {
         width: 100%; height: 1fr;
         /* Textual 的 Widget.layers 取最外层声明，需包含 #page-canvas 内部层且保持 loading 置顶。 */
@@ -1359,12 +1359,12 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         self._enter_selection(visual=True)
 
     def _copy_text_and_exit(self, text: str) -> None:
-        """将提取的纯文本 text 写入系统剪贴板；成功后提示字数并退出回普通阅读态。"""
+        """将提取的纯文本 text 写入系统剪贴板；成功后提示已复制并退出回普通阅读态。"""
         result = self.write_clipboard(text)
         if result.ok:
             self._selection_paint_pending = False
             self.exit_selection_mode(refresh_status=True)
-            self.notify(f"已复制 {len(text)} 字")
+            self.notify("已复制至剪贴板")
         else:
             self.notify(result.error or "写入剪贴板失败。", severity="error")
 

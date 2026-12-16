@@ -315,7 +315,7 @@ async def test_visual_selection_copy_loop_and_clipboard_failure_handling(tmp_pat
         assert any(severity == "error" and "模拟剪贴板失败" in msg for msg, severity in app.notices)
         assert not any("已复制" in msg for msg, _ in app.notices)
 
-        # 恢复剪贴板成功：按 y 复制并提示「已复制 N 字」、自动退回普通阅读态并彻底释放覆层位图。
+        # 恢复剪贴板成功：按 y 复制并提示「已复制至剪贴板」、自动退回普通阅读态并彻底释放覆层位图。
         copied.clear()
         app.notices.clear()
         next_result = ClipboardResult(ok=True, method="pbcopy")
@@ -325,8 +325,9 @@ async def test_visual_selection_copy_loop_and_clipboard_failure_handling(tmp_pat
         assert not screen.selection_active
         assert not screen.pages.selection_overlay.active
         assert all(bitmap is None for bitmap in screen.pages.selection_overlay.bitmaps)
-        assert any(msg == f"已复制 {len(expected_text)} 字" for msg, _ in app.notices)
+        assert any(msg == "已复制至剪贴板" for msg, _ in app.notices)
         assert "可视选区" not in _status_text(screen)
+        assert screen.query_one("#graphics-mode-status", Static).styles.text_align == "right"
 
 
 async def test_vim_motions_command_hint_debug_inset_three_layer_esc_and_line_numbers(
@@ -502,12 +503,12 @@ async def test_cursor_mode_line_and_paragraph_yank_including_truncated_paragraph
         await _wait_for_ready(screen, pilot)
         assert screen.session.page_count >= 2
 
-        # 1. yy 复制当前行并提示「已复制 N 字」、自动退回普通阅读态。
+        # 1. yy 复制当前行并提示「已复制至剪贴板」、自动退回普通阅读态。
         await pilot.press("v", "y", "y")
         await pilot.pause()
         assert copied[-1] == "首段短句"
         assert not screen.selection_active
-        assert any(msg == "已复制 4 字" for msg, _ in app.notices)
+        assert any(msg == "已复制至剪贴板" for msg, _ in app.notices)
 
         # 2. 2yy 复制连续两行。
         app.notices.clear()
@@ -515,7 +516,7 @@ async def test_cursor_mode_line_and_paragraph_yank_including_truncated_paragraph
         await pilot.pause()
         assert copied[-1] == "首段短句\n次段正文"
         assert not screen.selection_active
-        assert any(msg == f"已复制 {len('首段短句\n次段正文')} 字" for msg, _ in app.notices)
+        assert any(msg == "已复制至剪贴板" for msg, _ in app.notices)
 
         # 3. yip 复制第二段。
         app.notices.clear()
@@ -523,7 +524,7 @@ async def test_cursor_mode_line_and_paragraph_yank_including_truncated_paragraph
         await pilot.pause()
         assert copied[-1] == "次段正文"
         assert not screen.selection_active
-        assert any(msg == "已复制 4 字" for msg, _ in app.notices)
+        assert any(msg == "已复制至剪贴板" for msg, _ in app.notices)
 
         # 4. 单页截断长段：跳到第三段后按 yap，仅复制当前可见页内的可见部分。
         app.notices.clear()
@@ -533,7 +534,7 @@ async def test_cursor_mode_line_and_paragraph_yank_including_truncated_paragraph
         assert copied_truncated.startswith("甲乙丙丁")
         assert len(copied_truncated) < len(long_tail)
         assert not screen.selection_active
-        assert any(msg == f"已复制 {len(copied_truncated)} 字" for msg, _ in app.notices)
+        assert any(msg == "已复制至剪贴板" for msg, _ in app.notices)
 
 
 async def test_dual_page_spread_selection_tab_cross_page_copy_and_odd_last_page(
