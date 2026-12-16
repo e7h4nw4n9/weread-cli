@@ -148,6 +148,11 @@ def test_build_help_sections_groups_four_modules_and_pins_current_module() -> No
     assert ("l/→/Space/PgDn", "下一页") in graphics_entries
     assert ("Shift+→", "增大字间距") in graphics_entries
     assert ("Shift+←", "减小字间距") in graphics_entries
+    assert ("v", "光标定位") in graphics_entries
+    assert ("Ctrl+v", "可视选区") in graphics_entries
+    graphics_keys = " ".join(entry.key for entry in sections_by_id["graphics"].entries)
+    for token in ("Tab", "yy", "yip", "yap", "o / y", "0 / $"):
+        assert token in graphics_keys
 
 
 @pytest.mark.parametrize("size", [(120, 40), (50, 22)])

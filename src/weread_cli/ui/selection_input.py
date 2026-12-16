@@ -113,13 +113,8 @@ class SelectionInputController:
                 count = self._operator_count or 1
                 self.reset()
                 return SelectionKeyOutcome(copy_text=session.yank_lines_text(count))
-            if normalized == "i":
-                self._operator = "yi"
-                self._restart_operator_timer()
-                self._sync_prefix_change()
-                return SelectionKeyOutcome()
-            if normalized == "a":
-                self._operator = "ya"
+            if normalized in ("i", "a"):
+                self._operator = "yi" if normalized == "i" else "ya"
                 self._restart_operator_timer()
                 self._sync_prefix_change()
                 return SelectionKeyOutcome()
@@ -142,9 +137,6 @@ class SelectionInputController:
             return True, session.move_vertical(self._prefix.consume_count() or 1)
         if normalized in ("k", "up"):
             return True, session.move_vertical(-(self._prefix.consume_count() or 1))
-        if normalized == "0":
-            self._prefix.reset()
-            return True, session.move_line_start()
         if normalized == "$":
             self._prefix.reset()
             return True, session.move_line_end()
@@ -169,6 +161,9 @@ class SelectionInputController:
             count = self._prefix.consume_count()
             total_lines = len(session.snapshot.lines) if session.snapshot is not None else 1
             return True, session.goto_line(count if count is not None else total_lines)
+        if normalized == "tab":
+            self._prefix.reset()
+            return True, session.switch_page()
         return False, False
 
     def handle_key(

@@ -461,7 +461,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         if not self._can_render():
             return
         self._cancel_background_prerender()
-        self.exit_selection_mode(refresh_status=False)
+        self.exit_selection_mode(refresh_status=True)
         self.exit_hint_mode()
         if self.pages.user_scroll_pending and self.pending_scroll_anchor is None:
             lines = self.pages.lines_at(self.pages.target_row)
@@ -1117,6 +1117,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             self.notify("正在排版，请稍候。")
             return
         self._cancel_background_prerender()
+        if self.selection_active:
+            self.exit_selection_mode(refresh_status=False)
         columns = self.pages.page_columns
         total_spreads = self.pages.spread_count(self.session.page_count)
         target_spread = self.pages.target_row // self.pages.page_rows + offset
@@ -1312,21 +1314,17 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             return
         if self.hint_active:
             self.exit_hint_mode(refresh_status=False)
-        entered = (
+        if visual:
             self.selection.enter_visual(snapshot)
-            if visual
-            else self.selection.enter_cursor(snapshot)
-        )
-        if not entered:
-            self.notify("当前页面没有可复制的正文。")
-            return
+        else:
+            self.selection.enter_cursor(snapshot)
         self._paint_selection()
         if self.reading_clock is not None:
             self.reading_clock.activity()
         self.update_status()
 
     def action_enter_cursor_mode(self) -> None:
-        """按 v 进入单页光标定位态，默认落于当前可见屏首字。"""
+        """按 v 进入光标定位态，默认落于当前可见屏首字（双页对开下为左页首字）。"""
         self._enter_selection(visual=False)
 
     def action_enter_visual_mode(self) -> None:
@@ -1378,7 +1376,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         if not self._is_page_ready_for_overlay():
             self.notify("正在加载书页，请稍候。")
             return
-        if self.selection_active:
+        exited_selection = self.selection_active
+        if exited_selection:
             self.exit_selection_mode(refresh_status=False)
         if self.hint_active:
             return
@@ -1404,6 +1403,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         )
         result = self.annotations.enter_hint_mode(visible, has_cross_chapter=has_cross_chapter)
         if not result.entered:
+            if exited_selection:
+                self.update_status()
             if result.notice:
                 self.notify(result.notice)
             return
@@ -1417,6 +1418,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
     ) -> None:
         """跳转到 target_row 并同步状态栏，return_anchor 保留返回时的重排基准锚点。"""
         self._cancel_background_prerender()
+        if self.selection_active:
+            self.exit_selection_mode(refresh_status=False)
         self.displayed_frame = None
         self._pending_jump_display = True
         self._pending_return_anchor = return_anchor

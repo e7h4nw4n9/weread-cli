@@ -3,7 +3,7 @@
 import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from weread_cli.core.positions import LAYOUT_WHITESPACE, PageMap, PreparedDocument
 
@@ -64,6 +64,21 @@ class SelectionSnapshot:
     run_order: Mapping[str, int]
 
 
+class _RawGlyph(NamedTuple):
+    """构建选区快照期间按行聚合的原始字素记录。"""
+
+    page: int
+    run_id: str
+    start: int
+    end: int
+    paragraph_id: int
+    text: str
+    x: float
+    top: float
+    width: float
+    height: float
+
+
 def build_selection_snapshot(
     prepared: PreparedDocument,
     page_map: PageMap,
@@ -79,9 +94,7 @@ def build_selection_snapshot(
         return SelectionSnapshot((), (), (), prepared, run_ids, run_order)
 
     # 按 (page, line_id) 聚合同行字素，自动跳过正文插图与图片型脚注标记占位。
-    raw_lines: dict[
-        tuple[int, int], list[tuple[int, str, int, int, int, str, float, float, float, float]]
-    ] = {}
+    raw_lines: dict[tuple[int, int], list[_RawGlyph]] = {}
     for span_index, span in enumerate(page_map.spans):
         if span.run_id.startswith("i") or span.image_kind is not None or not span.cells:
             continue
@@ -109,17 +122,17 @@ def build_selection_snapshot(
             else:
                 glyph_text = raw_text
             raw_lines.setdefault(line_key, []).append(
-                (
-                    span.page,
-                    span.run_id,
-                    start,
-                    end,
-                    run.paragraph_id,
-                    glyph_text,
-                    float(cell["x"]),
-                    cell_top,
-                    float(cell["width"]),
-                    cell_height,
+                _RawGlyph(
+                    page=span.page,
+                    run_id=span.run_id,
+                    start=start,
+                    end=end,
+                    paragraph_id=run.paragraph_id,
+                    text=glyph_text,
+                    x=float(cell["x"]),
+                    top=cell_top,
+                    width=float(cell["width"]),
+                    height=cell_height,
                 )
             )
 
@@ -128,28 +141,28 @@ def build_selection_snapshot(
     pages_seen: list[int] = []
     for line_index, entries in enumerate(raw_lines.values()):
         start_glyph = len(glyphs)
-        page = entries[0][0]
+        page = entries[0].page
         if page not in pages_seen:
             pages_seen.append(page)
-        line_left = min(item[6] for item in entries)
-        line_top = min(item[7] for item in entries)
-        line_bottom = max(item[7] + max(item[9], 1.0) for item in entries)
+        line_left = min(item.x for item in entries)
+        line_top = min(item.top for item in entries)
+        line_bottom = max(item.top + max(item.height, 1.0) for item in entries)
         for column_index, item in enumerate(entries):
             glyphs.append(
                 SelectionGlyph(
                     index=len(glyphs),
                     line_index=line_index,
                     column_index=column_index,
-                    page=item[0],
-                    run_id=item[1],
-                    start=item[2],
-                    end=item[3],
-                    paragraph_id=item[4],
-                    text=item[5],
-                    x=item[6],
-                    top=item[7],
-                    width=item[8],
-                    height=item[9],
+                    page=item.page,
+                    run_id=item.run_id,
+                    start=item.start,
+                    end=item.end,
+                    paragraph_id=item.paragraph_id,
+                    text=item.text,
+                    x=item.x,
+                    top=item.top,
+                    width=item.width,
+                    height=item.height,
                 )
             )
         lines.append(
@@ -371,13 +384,9 @@ class TextSelectionSession:
 
     def move_horizontal(self, delta: int) -> bool:
         """沿阅读顺序水平移动 delta 个字素，严格钳制于当前可见屏边界并更新期望水平位置。"""
-        if not self.active or self.snapshot is None or delta == 0:
+        if delta == 0:
             return False
-        target = max(0, min(len(self.snapshot.glyphs) - 1, self.cursor_index + delta))
-        moved = target != self.cursor_index
-        self.cursor_index = target
-        self.desired_x = self.snapshot.glyphs[target].center_x
-        return moved
+        return self._move_cursor_to(self.cursor_index + delta)
 
     def move_vertical(self, delta: int) -> bool:
         """沿可见行纵向移动 delta 行，严格钳制于首尾行并保持期望水平像素列感。"""
@@ -447,6 +456,18 @@ class TextSelectionSession:
             return False
         target_line = len(self.snapshot.lines) - max(1, count) + 1
         return self.goto_line(target_line)
+
+    def switch_page(self) -> bool:
+        """双页对开模式下在左页与右页首字间一键切换光标（对应 Tab）；单页或奇数末页留白时无操作。"""
+        if not self.active or self.snapshot is None or len(self.snapshot.pages) < 2:
+            return False
+        pages = self.snapshot.pages
+        current_page = self.snapshot.glyphs[self.cursor_index].page
+        next_page = pages[(pages.index(current_page) + 1) % len(pages)]
+        target_line = next((line for line in self.snapshot.lines if line.page == next_page), None)
+        if target_line is None:
+            return False
+        return self._move_cursor_to(target_line.start_glyph)
 
     def move_word_forward(self, count: int = 1) -> bool:
         """按中英标点轻量分词向前跳至下 count 个词首（对应 w）。"""

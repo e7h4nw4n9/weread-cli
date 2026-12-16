@@ -409,6 +409,17 @@ GLOBAL_HELP_ENTRIES: tuple[HelpEntry, ...] = (
     HelpEntry("Ctrl+p", "命令面板（书架或阅读页可退出登录）"),
 )
 
+SELECTION_HELP_ENTRIES: tuple[HelpEntry, ...] = (
+    HelpEntry("[数字]h/j/k/l 或 方向键", "光标定位/可视选区态内移动光标（支持数字前缀步长）"),
+    HelpEntry("0 / $ / w / b / e", "行首/行尾与中英文词首/词尾跳转（光标/选区态）"),
+    HelpEntry("{ / } / H / M / L", "按段上下跳转与视口顶/中/底行跳转（光标/选区态）"),
+    HelpEntry("gg / [数字]G / G", "跳至可见屏首行、指定行或末行（光标/选区态）"),
+    HelpEntry("Tab", "双页对开模式下在左页与右页间一键切换光标（光标/选区态）"),
+    HelpEntry("[数字]yy / yip / yap", "复制当前行（或多行）/ 当前逻辑段落（光标定位态）"),
+    HelpEntry("o / y", "交换选区首尾端点 / 复制选中文本并退出（可视选区态）"),
+    HelpEntry("Esc", "依次清除挂起前缀、退回光标定位态或退出普通阅读态"),
+)
+
 _COMMON_HELP_ACTIONS = frozenset({"back", "cancel", "search", "help"})
 
 
@@ -461,7 +472,10 @@ def build_help_sections(current_module: str | None = None) -> list[HelpSection]:
         HelpSection(
             "graphics",
             "图形阅读",
-            _entries_from_bindings(GRAPHICS_BINDINGS, exclude_actions=_COMMON_HELP_ACTIONS),
+            (
+                *_entries_from_bindings(GRAPHICS_BINDINGS, exclude_actions=_COMMON_HELP_ACTIONS),
+                *SELECTION_HELP_ENTRIES,
+            ),
         ),
         HelpSection("global", "通用", GLOBAL_HELP_ENTRIES),
     ]

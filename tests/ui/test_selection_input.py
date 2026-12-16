@@ -9,16 +9,22 @@ from weread_cli.rendering.graphics_render import build_page_map
 from weread_cli.ui.selection_input import SelectionInputController
 
 
-def _make_session(source: str) -> TextSelectionSession:
-    """为测试正文 source 构造已进入光标定位态的 TextSelectionSession。"""
+def _make_session(
+    source: str,
+    *,
+    width: int = 400,
+    height: int = 400,
+    pages: tuple[int, ...] = (0,),
+) -> TextSelectionSession:
+    """为测试正文 source 构造已进入光标定位态的 TextSelectionSession，支持指定单/双页切片。"""
     prepared = prepare_document(source, "epub")
     layout = layout_html(
         prepared.html,
         stylesheet="",
         images={},
         runs={run_id: run.text for run_id, run in prepared.runs.items()},
-        width=400,
-        height=400,
+        width=width,
+        height=height,
         font_size=20.0,
     )
     page_map = build_page_map(
@@ -29,7 +35,8 @@ def _make_session(source: str) -> TextSelectionSession:
             "cross_chapter_pages": layout.cross_chapter_pages,
         },
     )
-    snapshot = build_selection_snapshot(prepared, page_map, [(0, 0.0, 400.0)])
+    slices = [(page, 0.0, float(height)) for page in pages]
+    snapshot = build_selection_snapshot(prepared, page_map, slices)
     session = TextSelectionSession()
     assert session.enter_cursor(snapshot)
     return session
@@ -144,3 +151,30 @@ def test_motions_count_yank_lines_and_paragraph_yank() -> None:
     controller.handle_key(session, "a", "a")
     yap = controller.handle_key(session, "p", "p")
     assert yap.copy_text == "第三段戊己"
+
+
+def test_tab_switches_spread_page_and_resets_prefix() -> None:
+    """双页对开下按 Tab 在左右页间一键切换光标并清空挂起前缀，单页模式下安全无操作。"""
+    html = "<p>" + "一二三四五六七八" * 10 + "</p>"
+    session = _make_session(html, width=180, height=120, pages=(0, 1))
+    assert session.snapshot is not None and session.snapshot.pages == (0, 1)
+    timers = ManualTimerController()
+    controller = SelectionInputController(timers.schedule)
+
+    controller.handle_key(session, "3", "3")
+    assert controller.prefix_text == "3"
+    outcome = controller.handle_key(session, "tab", "\t")
+    assert outcome.changed is True
+    assert controller.prefix_text == ""
+    assert session.cursor_glyph is not None and session.cursor_glyph.page == 1
+
+    # 可视选区态下按 Tab 同样支持跨左右页扩展选区。
+    assert controller.handle_key(session, "ctrl+v").changed is True
+    assert controller.handle_key(session, "tab", "\t").changed is True
+    assert session.cursor_glyph.page == 0
+    assert any(glyph.page == 0 for glyph in session.selected_glyphs())
+    assert any(glyph.page == 1 for glyph in session.selected_glyphs())
+
+    # 单页快照下 Tab 安全无操作。
+    single_session = _make_session("<p>单页文本</p>")
+    assert controller.handle_key(single_session, "tab", "\t").changed is False

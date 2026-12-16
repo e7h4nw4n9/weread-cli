@@ -349,3 +349,56 @@ def test_paragraph_motions_and_line_paragraph_yank_respect_page_truncation() -> 
     assert trunc_session.move_paragraph_forward()
     assert trunc_session.cursor_index == len(snap_p0.glyphs) - 1
     assert all(glyph.page == 0 for glyph in snap_p0.glyphs)
+
+
+def test_dual_page_spread_switch_page_cross_page_navigation_and_clamped_paragraph_yank() -> None:
+    """双页对开快照支持连续行号、Tab 切页、跨左右页移动/选区，以及跨左右页但截断在当前对开的 yip/yap。"""
+    # 构造至少 3 页：第 1 段在第 0 页，第 2 段从第 0 页跨到第 1 页并继续延伸到第 2 页（下一对开）。
+    html = "<p>左页引子</p><p>" + "甲乙丙丁戊己庚辛" * 16 + "</p>"
+    prep = prepare_document(html, "epub")
+    page_map, page_count = _build_map(html, width=180, height=150, font_size=20.0)
+    assert page_count >= 3
+
+    # 对开 0 包含左页 0 与右页 1（不含页 2）。
+    snap_spread = build_selection_snapshot(prep, page_map, [(0, 0.0, 150.0), (1, 0.0, 150.0)])
+    assert snap_spread.pages == (0, 1)
+    left_lines = [line for line in snap_spread.lines if line.page == 0]
+    right_lines = [line for line in snap_spread.lines if line.page == 1]
+    assert left_lines and right_lines
+    assert [line.index for line in snap_spread.lines] == list(range(len(snap_spread.lines)))
+    assert right_lines[0].index == len(left_lines)
+
+    session = TextSelectionSession()
+    assert session.enter_cursor(snap_spread)
+    assert session.cursor_glyph is not None and session.cursor_glyph.page == 0
+
+    # Tab 一键切换至右页首字，再按 Tab 切回左页首字。
+    assert session.switch_page() is True
+    assert session.cursor_glyph.page == 1
+    assert session.cursor_index == right_lines[0].start_glyph
+    assert session.switch_page() is True
+    assert session.cursor_glyph.page == 0
+    assert session.cursor_index == left_lines[0].start_glyph
+
+    # {count}G 直接跨页落点至右页首行，{count}k 跨页回到左页。
+    assert session.goto_line(len(left_lines) + 1) is True
+    assert session.cursor_glyph.page == 1
+    assert session.move_vertical(-1) is True
+    assert session.cursor_glyph.page == 0
+
+    # 跨左右页的逻辑段落：yip 完整合并左右两页文本，但严格截断在当前对开（不含第 2 页）。
+    assert session.move_paragraph_forward() is True
+    yanked = session.yank_paragraph_text()
+    full_spread_text = extract_text(snap_spread, 0, len(snap_spread.glyphs) - 1)
+    expected_visible_para = full_spread_text.split("\n", 1)[1]
+    assert yanked == expected_visible_para
+    assert len(yanked) < len("甲乙丙丁戊己庚辛" * 16)
+    assert "\n" not in yanked
+
+    # 单页或奇数末页（仅 1 页）时 switch_page 安全无操作。
+    snap_single = build_selection_snapshot(prep, page_map, [(2, 0.0, 150.0)])
+    assert snap_single.pages == (2,)
+    single_session = TextSelectionSession()
+    assert single_session.enter_cursor(snap_single)
+    assert single_session.switch_page() is False
+    assert single_session.cursor_index == 0

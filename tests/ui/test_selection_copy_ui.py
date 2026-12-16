@@ -15,6 +15,7 @@ from textual.widgets import Static
 
 from weread_cli.account.account import AccountService
 from weread_cli.account.credentials import Credentials, CredentialStore
+from weread_cli.core.config import ReaderConfig
 from weread_cli.core.models import Book, Chapter, ChapterDocument
 from weread_cli.terminal.clipboard import ClipboardResult
 from weread_cli.terminal.terminal import TerminalCapabilities
@@ -23,6 +24,7 @@ from weread_cli.ui.graphics_screen import (
     GraphicsCallbacks,
     GraphicsRenderOptions,
     GraphicsScreen,
+    GraphicsSessionOptions,
 )
 from weread_cli.weread.provider import WereadProvider
 
@@ -525,3 +527,216 @@ async def test_cursor_mode_line_and_paragraph_yank_including_truncated_paragraph
         assert len(copied_truncated) < len(long_tail)
         assert not screen.selection_active
         assert any(msg == f"已复制 {len(copied_truncated)} 字" for msg, _ in app.notices)
+
+
+async def test_dual_page_spread_selection_tab_cross_page_copy_and_odd_last_page(
+    tmp_path: Path,
+) -> None:
+    """宽屏双页对开支持连续行号、Tab 切页、跨页移动与选区复制、跨页段落 yip/yap 截断及奇数末页安全退化。"""
+    provider = _make_provider(tmp_path)
+    spanning_para = "甲乙丙丁戊己庚辛壬癸" * 36
+    # 构造稳定 3 页（奇数页）：对开 0 显示页 0/1，对开 1 显示奇数末页 2（右侧留白）。
+    doc = ChapterDocument(
+        Book("reader", "1", "双页示例书"),
+        Chapter("1", "双页章"),
+        f"<p>左页引子</p><p>{spanning_para}</p>",
+        "epub",
+    )
+    copied: list[str] = []
+
+    def fake_copy(text: str) -> ClipboardResult:
+        copied.append(text)
+        return ClipboardResult(ok=True, method="pbcopy")
+
+    app = _RecordingApp()
+    async with app.run_test(size=(160, 14)) as pilot:
+        screen = GraphicsScreen(
+            provider,
+            doc,
+            TerminalCapabilities(8, 16, True, "#f0f0f0", "#1e1e2e"),
+            session=GraphicsSessionOptions(
+                reader_config=ReaderConfig(line_width=20, page_layout="auto")
+            ),
+            callbacks=GraphicsCallbacks(write_clipboard=fake_copy),
+            render=GraphicsRenderOptions(reflow_debounce=0.01),
+        )
+        await app.push_screen(screen)
+        await _wait_for_ready(screen, pilot)
+        assert screen.pages.page_columns == 2
+        assert screen.session.page_count >= 3
+
+        # 1. 进入光标定位态：左右两页同时显示连续混合相对行号，两个覆层槽位均激活。
+        await pilot.press("v")
+        await pilot.pause()
+        assert screen.selection_active
+        assert screen.selection.snapshot is not None
+        assert screen.selection.snapshot.pages == (0, 1)
+        assert screen.pages.selection_overlay.slots[0].display is True
+        assert screen.pages.selection_overlay.slots[1].display is True
+        left_lines = [line for line in screen.selection.snapshot.lines if line.page == 0]
+        right_lines = [line for line in screen.selection.snapshot.lines if line.page == 1]
+        assert left_lines and right_lines
+        assert right_lines[0].index == len(left_lines)
+        assert screen.selection.cursor_glyph is not None and screen.selection.cursor_glyph.page == 0
+
+        # 2. Tab 在左页与右页首字之间一键切换。
+        await pilot.press("tab")
+        await pilot.pause()
+        assert screen.selection.cursor_glyph.page == 1
+        assert screen.selection.cursor_index == right_lines[0].start_glyph
+        await pilot.press("tab")
+        await pilot.pause()
+        assert screen.selection.cursor_glyph.page == 0
+        assert screen.selection.cursor_index == left_lines[0].start_glyph
+
+        # 3. {count}G 直接跨页落点至右页首行，k 跨回左页末行，h/l 跨页且首尾严格钳制不翻页。
+        right_start_line_no = str(len(left_lines) + 1)
+        await pilot.press(*right_start_line_no, "G")
+        await pilot.pause()
+        assert screen.selection.cursor_glyph.page == 1
+        await pilot.press("k")
+        await pilot.pause()
+        assert screen.selection.cursor_glyph.page == 0
+        await pilot.press("G", "$", "l")
+        await pilot.pause()
+        assert screen.selection.cursor_index == len(screen.selection.snapshot.glyphs) - 1
+        assert screen.current_page == 0
+
+        # 4. 跨左右两页连续流式选区复制：从左页末行起选，跨到右页首行并复制。
+        await pilot.press(*str(len(left_lines)), "G", "ctrl+v", "j", "$")
+        await pilot.pause()
+        selected_pages = {glyph.page for glyph in screen.selection.selected_glyphs()}
+        assert selected_pages == {0, 1}
+        assert screen.pages.selection_overlay.slots[0].display is True
+        assert screen.pages.selection_overlay.slots[1].display is True
+        expected_cross = screen.selection.selected_text()
+        await pilot.press("y")
+        await pilot.pause()
+        assert copied[-1] == expected_cross
+        assert not screen.selection_active
+
+        # 5. 跨左右两页的逻辑段落 yip 复制完整左右两页文本，但严格截断在当前对开（不含第 2 页）。
+        await pilot.press("v", "}", "y", "i", "p")
+        await pilot.pause()
+        yanked_para = copied[-1]
+        assert yanked_para.startswith("甲乙丙丁")
+        assert len(yanked_para) < len(spanning_para)
+        assert "\n" not in yanked_para
+
+        # 6. 翻到奇数末页（右侧留白）：仅左页槽位激活，Tab 安全无操作。
+        assert screen.session.page_count % 2 == 1
+        while screen.current_page < screen.session.page_count - 1:
+            await pilot.press("l")
+            await pilot.pause(0.05)
+            await _wait_for_ready(screen, pilot)
+        await pilot.press("v")
+        await pilot.pause()
+        assert screen.selection.snapshot is not None
+        assert len(screen.selection.snapshot.pages) == 1
+        assert screen.pages.selection_overlay.slots[0].display is True
+        assert screen.pages.selection_overlay.slots[1].display is False
+        before_idx = screen.selection.cursor_index
+        await pilot.press("tab")
+        await pilot.pause()
+        assert screen.selection.cursor_index == before_idx
+
+
+async def test_selection_mode_annotation_exclusivity_and_lifecycle_cleanup(
+    tmp_path: Path,
+) -> None:
+    """验证与注释选取模式严格互斥，以及缩放/字号/行距/字间距/还原默认/翻页/卸载时的全量收口与位图释放。"""
+    provider = _make_provider(tmp_path)
+    doc = ChapterDocument(
+        Book("reader", "1", "互斥测试书"),
+        Chapter("1", "第一章"),
+        (
+            '<p>首段正文<img alt="行内脚注说明" class="qqreader-footnote" src="../Images/note.png"/>尾句。</p>'
+            "<p>" + "一二三四五六七八九十" * 20 + "</p>"
+        ),
+        "epub",
+    )
+    app = _RecordingApp()
+    async with app.run_test(size=(70, 14)) as pilot:
+        screen = GraphicsScreen(
+            provider,
+            doc,
+            TerminalCapabilities(8, 16, True, "#f0f0f0", "#1e1e2e"),
+            render=GraphicsRenderOptions(reflow_debounce=0.01),
+        )
+        await app.push_screen(screen)
+        await _wait_for_ready(screen, pilot)
+        hint_widget = screen.query_one("#command-hint", CommandHint)
+
+        # 1. 注释选取模式 -> 进入光标定位态：自动退出注释模式并清理角标覆层。
+        await pilot.press("c")
+        await pilot.pause()
+        assert screen.hint_active and screen.pages.hint_overlay.active
+        screen.action_enter_cursor_mode()
+        await pilot.pause()
+        assert not screen.hint_active and not screen.pages.hint_overlay.active
+        assert screen.selection_active and screen.pages.selection_overlay.active
+
+        # 2. 光标定位态（含挂起前缀）-> 进入注释选取模式：自动退出定位态、清前缀提示并释放选区覆层。
+        await pilot.press("5", "y")
+        await pilot.pause()
+        assert hint_widget.display is True and screen.selection_input.has_pending
+        screen.action_select_annotation()
+        await pilot.pause()
+        assert not screen.selection_active
+        assert not screen.pages.selection_overlay.active
+        assert not screen.selection_input.has_pending
+        assert hint_widget.display is False
+        assert screen.hint_active and screen.pages.hint_overlay.active
+        await pilot.press("escape")
+        await pilot.pause()
+
+        # 3. 字号/行距/字间距/还原默认重排、窗口缩放与翻页均自动退出定位态并彻底释放位图与底图缓存。
+        async def _assert_exited_and_released() -> None:
+            await _wait_for_ready(screen, pilot)
+            assert not screen.selection_active
+            assert not screen.selection_input.has_pending
+            assert hint_widget.display is False
+            assert not screen.pages.selection_overlay.active
+            assert all(bmp is None for bmp in screen.pages.selection_overlay.bitmaps)
+            assert not screen.pages.selection_overlay._base_cache
+
+        for trigger in (
+            lambda: screen.action_font(0.1),
+            lambda: screen.action_spacing(0.2),
+            lambda: screen.action_letter_spacing(0.1),
+            lambda: screen.action_reset_layout(),
+        ):
+            await pilot.press("v", "3")
+            await pilot.pause()
+            assert screen.selection_active and hint_widget.display is True
+            trigger()
+            await pilot.pause(0.05)
+            await _assert_exited_and_released()
+
+        # 窗口缩放触发重排同样自动收口。
+        await pilot.press("v", "2")
+        await pilot.pause()
+        assert screen.selection_active and hint_widget.display is True
+        await pilot.resize_terminal(82, 16)
+        await pilot.pause(0.05)
+        await _assert_exited_and_released()
+
+        # 翻页滚动同样自动收口。
+        await pilot.press("v", "4")
+        await pilot.pause()
+        assert screen.selection_active and hint_widget.display is True
+        screen.move_page(1)
+        await pilot.pause(0.05)
+        await _assert_exited_and_released()
+
+        # 卸载书页时彻底收口并释放全部覆层位图。
+        await pilot.press("v", "7")
+        await pilot.pause()
+        assert screen.selection_active and hint_widget.display is True
+        screen.dismiss(None)
+        await pilot.pause(0.05)
+        assert not screen.selection_active
+        assert not screen.selection_input.has_pending
+        assert not screen.pages.selection_overlay.active
+        assert all(bmp is None for bmp in screen.pages.selection_overlay.bitmaps)
+        assert not screen.pages.selection_overlay._base_cache

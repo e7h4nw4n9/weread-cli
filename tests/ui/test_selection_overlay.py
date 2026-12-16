@@ -234,3 +234,114 @@ def test_selection_overlay_draws_hybrid_relative_line_numbers_in_left_margin_onl
     assert tight_bitmap is not None
     assert _max_alpha_in_rect(tight_bitmap, 0, 0, 220, 140) == 0
     overlay.clear()
+
+
+def test_selection_overlay_dual_page_slots_and_sixel_edge_compositing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """双页对开同步渲染左右两槽连续行号与跨页选区，切回单页自动清空次槽；Sixel 模式执行边缘抗锯齿合成。"""
+    from textual_image.widget import SixelImage
+
+    from weread_cli.ui import selection_overlay as overlay_module
+
+    left_path = tmp_path / "page-0.png"
+    right_path = tmp_path / "page-1.png"
+    PillowImage.new("RGBA", (220, 120), (0, 0, 0, 0)).save(left_path)
+    PillowImage.new("RGBA", (220, 120), (0, 0, 0, 0)).save(right_path)
+
+    left_line = SelectionLine(
+        index=0, page=0, top=16.0, bottom=40.0, start_glyph=0, end_glyph=1, left=48.0
+    )
+    right_line = SelectionLine(
+        index=1, page=1, top=16.0, bottom=40.0, start_glyph=1, end_glyph=2, left=48.0
+    )
+    left_glyph = _glyph(0, x=48.0, top=16.0, width=20.0, height=24.0, line_index=0, page=0)
+    right_glyph = _glyph(1, x=48.0, top=16.0, width=20.0, height=24.0, line_index=1, page=1)
+
+    overlay = SelectionOverlay()
+    overlay.paint(
+        [
+            PageSelectionRender(
+                page=0,
+                path=left_path,
+                cursor=None,
+                selected_glyphs=(left_glyph,),
+                lines=(left_line,),
+                current_line_index=1,
+                font_size=20,
+                offset=(2, 0),
+            ),
+            PageSelectionRender(
+                page=1,
+                path=right_path,
+                cursor=right_glyph,
+                selected_glyphs=(right_glyph,),
+                lines=(right_line,),
+                current_line_index=1,
+                font_size=20,
+                offset=(34, 0),
+            ),
+        ],
+        page_width_cols=28,
+        page_rows=8,
+        foreground="#ffffff",
+        background="#102030",
+    )
+    assert overlay.slots[0].display is True and overlay.slots[1].display is True
+    assert overlay.slots[0].styles.offset.x.value == 2
+    assert overlay.slots[1].styles.offset.x.value == 34
+    assert overlay.bitmaps[0] is not None and overlay.bitmaps[1] is not None
+    # 左页绘制半透明选区底块与弱化相对行号，右页绘制当前行高亮行号与反色光标。
+    assert overlay.bitmaps[0].getpixel((55, 25)) == (255, 255, 255, SELECTION_HIGHLIGHT_ALPHA)
+    assert _max_alpha_in_rect(overlay.bitmaps[0], 0, 16, 44, 40) <= LINE_NUMBER_DIM_ALPHA
+    assert _max_alpha_in_rect(overlay.bitmaps[1], 0, 16, 44, 40) >= 240
+
+    # 切回单页（如奇数末页右页留白）时自动清理并隐藏次槽位。
+    overlay.paint(
+        [
+            PageSelectionRender(
+                page=0,
+                path=left_path,
+                cursor=left_glyph,
+                lines=(left_line,),
+                current_line_index=0,
+                font_size=20,
+                offset=(2, 0),
+            )
+        ],
+        page_width_cols=28,
+        page_rows=8,
+        foreground="#ffffff",
+        background="#102030",
+    )
+    assert overlay.slots[0].display is True
+    assert overlay.slots[1].display is False and overlay.bitmaps[1] is None
+
+    # Sixel 模式下执行 composite_sixel_edges：半透明选区像素与背景色预合成且转为不透明。
+    monkeypatch.setattr(overlay_module, "Image", SixelImage)
+    overlay.paint(
+        [
+            PageSelectionRender(
+                page=0,
+                path=left_path,
+                cursor=None,
+                selected_glyphs=(left_glyph,),
+                lines=(left_line,),
+                current_line_index=0,
+                font_size=20,
+                offset=(2, 0),
+            )
+        ],
+        page_width_cols=28,
+        page_rows=8,
+        foreground="#ffffff",
+        background="#102030",
+    )
+    sixel_bitmap = overlay.bitmaps[0]
+    assert sixel_bitmap is not None
+    pixel = sixel_bitmap.getpixel((55, 25))
+    assert isinstance(pixel, tuple) and len(pixel) == 4
+    r, g, b, a = pixel
+    assert a == 255
+    assert r > 16 and g > 32 and b > 48
+    overlay.clear()
