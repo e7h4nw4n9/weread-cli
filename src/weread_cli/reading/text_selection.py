@@ -41,7 +41,7 @@ class SelectionGlyph:
 
 @dataclass(frozen=True)
 class SelectionLine:
-    """可见屏内按阅读顺序编号的单个排版行，聚合该行起止字素索引与垂直边界。"""
+    """可见屏内按阅读顺序编号的单个排版行，聚合该行起止字素索引、左边界与垂直边界。"""
 
     index: int
     page: int
@@ -49,6 +49,7 @@ class SelectionLine:
     bottom: float
     start_glyph: int
     end_glyph: int
+    left: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -130,6 +131,7 @@ def build_selection_snapshot(
         page = entries[0][0]
         if page not in pages_seen:
             pages_seen.append(page)
+        line_left = min(item[6] for item in entries)
         line_top = min(item[7] for item in entries)
         line_bottom = max(item[7] + max(item[9], 1.0) for item in entries)
         for column_index, item in enumerate(entries):
@@ -158,6 +160,7 @@ def build_selection_snapshot(
                 bottom=line_bottom,
                 start_glyph=start_glyph,
                 end_glyph=len(glyphs),
+                left=line_left,
             )
         )
 
@@ -237,6 +240,43 @@ def _separator_between(
     if has_whitespace and _needs_inline_space(prev.text, curr.text):
         return " "
     return ""
+
+
+def _glyph_word_class(text: str) -> Literal["space", "cjk", "word", "punct"]:
+    """将字素文本 text 归类为空白、东亚宽字符子句、ASCII/字母数字词或标点符号，用于轻量词跳。"""
+    if not text:
+        return "space"
+    ch = text[0]
+    if ch.isspace():
+        return "space"
+    category = unicodedata.category(ch)
+    if category and category[0] in ("P", "S"):
+        return "punct"
+    if _is_east_asian_wide(ch):
+        return "cjk"
+    if ch.isalnum() or ch == "_":
+        return "word"
+    return "punct"
+
+
+def _is_same_word_token(snapshot: SelectionSnapshot, left_idx: int, right_idx: int) -> bool:
+    """判断相邻字素 left_idx 与 right_idx 是否同属一个连续词段（无跨段或隐式空格分隔）。"""
+    left = snapshot.glyphs[left_idx]
+    right = snapshot.glyphs[right_idx]
+    if _glyph_word_class(left.text) != _glyph_word_class(right.text):
+        return False
+    return _separator_between(snapshot, left, right) == ""
+
+
+def _paragraph_starts(snapshot: SelectionSnapshot) -> list[int]:
+    """按阅读顺序收集当前可见屏快照中每个逻辑段落首字的字素索引。"""
+    if not snapshot.glyphs:
+        return []
+    starts = [0]
+    for index in range(1, len(snapshot.glyphs)):
+        if snapshot.glyphs[index].paragraph_id != snapshot.glyphs[index - 1].paragraph_id:
+            starts.append(index)
+    return starts
 
 
 def extract_text(snapshot: SelectionSnapshot, start_index: int, end_index: int) -> str:
@@ -358,6 +398,176 @@ class TextSelectionSession:
         moved = chosen.index != self.cursor_index
         self.cursor_index = chosen.index
         return moved
+
+    def _move_cursor_to(self, target_index: int) -> bool:
+        """将光标钳制移动到 target_index 并同步期望水平像素位置，返回位置是否变化。"""
+        if not self.active or self.snapshot is None:
+            return False
+        clamped = max(0, min(len(self.snapshot.glyphs) - 1, target_index))
+        moved = clamped != self.cursor_index
+        self.cursor_index = clamped
+        self.desired_x = self.snapshot.glyphs[clamped].center_x
+        return moved
+
+    def move_line_start(self) -> bool:
+        """移动至当前排版行行首（对应 Vim 0）。"""
+        if not self.active or self.snapshot is None:
+            return False
+        line = self.snapshot.lines[self.snapshot.glyphs[self.cursor_index].line_index]
+        return self._move_cursor_to(line.start_glyph)
+
+    def move_line_end(self) -> bool:
+        """移动至当前排版行行尾（对应 Vim $）。"""
+        if not self.active or self.snapshot is None:
+            return False
+        line = self.snapshot.lines[self.snapshot.glyphs[self.cursor_index].line_index]
+        return self._move_cursor_to(line.end_glyph - 1)
+
+    def goto_line(self, line_number: int) -> bool:
+        """按 1-based 行号 line_number 钳制直达目标排版行首（对应 gg / {count}G / G）。"""
+        if not self.active or self.snapshot is None or not self.snapshot.lines:
+            return False
+        target_line = max(0, min(len(self.snapshot.lines) - 1, line_number - 1))
+        return self._move_cursor_to(self.snapshot.lines[target_line].start_glyph)
+
+    def move_viewport_top(self, count: int = 1) -> bool:
+        """移动至当前视口第 count 行首（1-based，默认顶行，对应 H）。"""
+        return self.goto_line(max(1, count))
+
+    def move_viewport_middle(self) -> bool:
+        """移动至当前视口中间行首（对应 M）。"""
+        if not self.active or self.snapshot is None or not self.snapshot.lines:
+            return False
+        middle_index = (len(self.snapshot.lines) - 1) // 2
+        return self._move_cursor_to(self.snapshot.lines[middle_index].start_glyph)
+
+    def move_viewport_bottom(self, count: int = 1) -> bool:
+        """移动至当前视口倒数第 count 行首（1-based，默认末行，对应 L）。"""
+        if not self.active or self.snapshot is None or not self.snapshot.lines:
+            return False
+        target_line = len(self.snapshot.lines) - max(1, count) + 1
+        return self.goto_line(target_line)
+
+    def move_word_forward(self, count: int = 1) -> bool:
+        """按中英标点轻量分词向前跳至下 count 个词首（对应 w）。"""
+        if not self.active or self.snapshot is None or count <= 0:
+            return False
+        snapshot = self.snapshot
+        glyphs = snapshot.glyphs
+        total = len(glyphs)
+        idx = self.cursor_index
+        for _ in range(count):
+            if idx >= total - 1:
+                break
+            if _glyph_word_class(glyphs[idx].text) != "space":
+                while idx + 1 < total and _is_same_word_token(snapshot, idx, idx + 1):
+                    idx += 1
+                idx += 1
+            while idx < total and _glyph_word_class(glyphs[idx].text) == "space":
+                idx += 1
+            if idx >= total:
+                idx = total - 1
+                break
+        return self._move_cursor_to(idx)
+
+    def move_word_backward(self, count: int = 1) -> bool:
+        """按中英标点轻量分词向后跳至前 count 个词首（对应 b）。"""
+        if not self.active or self.snapshot is None or count <= 0:
+            return False
+        snapshot = self.snapshot
+        glyphs = snapshot.glyphs
+        idx = self.cursor_index
+        for _ in range(count):
+            if idx <= 0:
+                break
+            idx -= 1
+            while idx > 0 and _glyph_word_class(glyphs[idx].text) == "space":
+                idx -= 1
+            while idx > 0 and _is_same_word_token(snapshot, idx - 1, idx):
+                idx -= 1
+        return self._move_cursor_to(idx)
+
+    def move_word_end(self, count: int = 1) -> bool:
+        """按中英标点轻量分词向前跳至第 count 个词尾（对应 e）。"""
+        if not self.active or self.snapshot is None or count <= 0:
+            return False
+        snapshot = self.snapshot
+        glyphs = snapshot.glyphs
+        total = len(glyphs)
+        idx = self.cursor_index
+        for _ in range(count):
+            if idx >= total - 1:
+                break
+            idx += 1
+            while idx < total - 1 and _glyph_word_class(glyphs[idx].text) == "space":
+                idx += 1
+            while idx + 1 < total and _is_same_word_token(snapshot, idx, idx + 1):
+                idx += 1
+        return self._move_cursor_to(idx)
+
+    def move_paragraph_forward(self, count: int = 1) -> bool:
+        """在当前可见屏内向下跳转 count 个逻辑段首，末段之后钳制至可见屏末字（对应 }）。"""
+        if not self.active or self.snapshot is None or count <= 0:
+            return False
+        starts = _paragraph_starts(self.snapshot)
+        last_index = len(self.snapshot.glyphs) - 1
+        idx = self.cursor_index
+        for _ in range(count):
+            next_start = next((pos for pos in starts if pos > idx), None)
+            if next_start is None:
+                idx = last_index
+                break
+            idx = next_start
+        return self._move_cursor_to(idx)
+
+    def move_paragraph_backward(self, count: int = 1) -> bool:
+        """在当前可见屏内向上跳转 count 个逻辑段首，首段之前钳制至可见屏首字（对应 {）。"""
+        if not self.active or self.snapshot is None or count <= 0:
+            return False
+        starts = _paragraph_starts(self.snapshot)
+        idx = self.cursor_index
+        for _ in range(count):
+            prev_starts = [pos for pos in starts if pos < idx]
+            if not prev_starts:
+                idx = 0
+                break
+            idx = prev_starts[-1]
+        return self._move_cursor_to(idx)
+
+    def swap_selection_ends(self) -> bool:
+        """可视选区态下交换选区起点与活动光标端点（对应 o），并同步期望水平位置。"""
+        if not self.active or self.mode != "visual" or self.anchor_index is None:
+            return False
+        if self.anchor_index == self.cursor_index:
+            return False
+        self.anchor_index, self.cursor_index = self.cursor_index, self.anchor_index
+        assert self.snapshot is not None
+        self.desired_x = self.snapshot.glyphs[self.cursor_index].center_x
+        return True
+
+    def yank_lines_text(self, count: int = 1) -> str:
+        """提取自当前光标行起最多 count 个可见排版行的纯文本（对应 yy / {count}yy）。"""
+        if not self.active or self.snapshot is None or not self.snapshot.lines:
+            return ""
+        current_line = self.snapshot.glyphs[self.cursor_index].line_index
+        end_line = min(len(self.snapshot.lines) - 1, current_line + max(1, count) - 1)
+        start_glyph = self.snapshot.lines[current_line].start_glyph
+        end_glyph = self.snapshot.lines[end_line].end_glyph - 1
+        return extract_text(self.snapshot, start_glyph, end_glyph)
+
+    def yank_paragraph_text(self) -> str:
+        """提取当前光标所属逻辑段落在当前可见屏内的纯文本（对应 yip / yap）。"""
+        if not self.active or self.snapshot is None:
+            return ""
+        glyphs = self.snapshot.glyphs
+        target_paragraph = glyphs[self.cursor_index].paragraph_id
+        low = self.cursor_index
+        while low > 0 and glyphs[low - 1].paragraph_id == target_paragraph:
+            low -= 1
+        high = self.cursor_index
+        while high + 1 < len(glyphs) and glyphs[high + 1].paragraph_id == target_paragraph:
+            high += 1
+        return extract_text(self.snapshot, low, high)
 
     def selection_range(self) -> tuple[int, int] | None:
         """可视选区态返回有序闭区间 (start, end)，其余状态返回 None。"""

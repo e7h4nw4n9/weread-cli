@@ -224,3 +224,128 @@ def test_extract_text_handles_soft_wrap_cjk_english_br_pre_txt_and_paragraphs() 
     map_txt, _ = _build_map(txt_src, format_name="txt", width=400, height=300, font_size=20.0)
     snap_txt = build_selection_snapshot(prep_txt, map_txt, [(0, 0.0, 300.0)])
     assert extract_text(snap_txt, 0, len(snap_txt.glyphs) - 1) == txt_src
+
+
+def test_vim_line_viewport_goto_and_visual_swap_motions() -> None:
+    """验证 0/$ 行首尾、H/M/L 视口顶中底、gg/{count}G/G 1-based 钳制直达与可视选区 o 换端。"""
+    source = "<p>第一行甲乙</p><p>第二行丙丁</p><p>第三行戊己</p><p>第四行庚辛</p><p>第五行壬癸</p>"
+    prepared = prepare_document(source, "epub")
+    page_map, _ = _build_map(source, width=400, height=400, font_size=20.0)
+    snapshot = build_selection_snapshot(prepared, page_map, [(0, 0.0, 400.0)])
+    assert len(snapshot.lines) == 5
+    assert all(line.left > 0 for line in snapshot.lines)
+
+    session = TextSelectionSession()
+    assert session.enter_cursor(snapshot)
+    assert session.cursor_glyph is not None and session.cursor_glyph.text == "第"
+
+    # $ 行尾、0 行首。
+    assert session.move_line_end()
+    assert session.cursor_glyph.text == "乙"
+    assert session.move_line_start()
+    assert session.cursor_glyph.text == "第"
+
+    # L 末行、M 中间行（第 3 行）、H 首行。
+    assert session.move_viewport_bottom()
+    assert session.cursor_glyph.line_index == 4
+    assert session.cursor_glyph.text == "第"
+    assert session.move_viewport_middle()
+    assert session.cursor_glyph.line_index == 2
+    assert session.move_viewport_top()
+    assert session.cursor_glyph.line_index == 0
+
+    # {count}G 与越界钳制。
+    assert session.goto_line(4)
+    assert session.cursor_glyph.line_index == 3
+    assert session.goto_line(999)
+    assert session.cursor_glyph.line_index == 4
+    assert session.goto_line(1)
+    assert session.cursor_glyph.line_index == 0
+
+    # 可视选区态 o 交换起止端点，继续移动可从另一端微调。
+    assert session.enter_visual()
+    assert session.move_horizontal(3)
+    assert session.selected_text() == "第一行甲"
+    assert session.swap_selection_ends()
+    assert session.cursor_glyph.text == "第"
+    assert session.move_horizontal(1)
+    assert session.selected_text() == "一行甲"
+
+
+def test_vim_word_motions_across_cjk_punctuation_and_ascii() -> None:
+    """验证 w/b/e 在中文连续子句、中英标点与 ASCII 词间的轻量分词跳转与倍数支持。"""
+    source = "<p>你好，世界！hello world.</p>"
+    prepared = prepare_document(source, "epub")
+    page_map, _ = _build_map(source, width=600, height=200, font_size=20.0)
+    snapshot = build_selection_snapshot(prepared, page_map, [(0, 0.0, 200.0)])
+
+    session = TextSelectionSession()
+    assert session.enter_cursor(snapshot)
+    assert session.cursor_glyph is not None and session.cursor_glyph.text == "你"
+
+    # w 依次跳至「，」「世」「！」「h」「w」「.」。
+    expected_w = ["，", "世", "！", "h", "w", "."]
+    for expected in expected_w:
+        assert session.move_word_forward()
+        assert session.cursor_glyph.text == expected
+    assert not session.move_word_forward()
+
+    # 2b 一次回跳两个词首：. -> w -> h。
+    assert session.move_word_backward(2)
+    assert session.cursor_glyph.text == "h"
+    assert session.move_word_backward(4)
+    assert session.cursor_glyph.text == "你"
+    assert not session.move_word_backward()
+
+    # e 依次跳至词尾：好 -> ， -> 界 -> ！ -> o -> d -> .。
+    expected_e = ["好", "，", "界", "！", "o", "d", "."]
+    for expected in expected_e:
+        assert session.move_word_end()
+        assert session.cursor_glyph.text == expected
+    assert not session.move_word_end()
+
+
+def test_paragraph_motions_and_line_paragraph_yank_respect_page_truncation() -> None:
+    """验证 {/} 段首跳转、yy/{count}yy 行复制与 yip/yap 段复制，且截断段落严格限定在当前可见页。"""
+    multi_para = "<p>第一段甲乙</p><p>第二段丙丁</p><p>第三段戊己</p>"
+    prep = prepare_document(multi_para, "epub")
+    page_map, _ = _build_map(multi_para, width=400, height=400, font_size=20.0)
+    snap = build_selection_snapshot(prep, page_map, [(0, 0.0, 400.0)])
+
+    session = TextSelectionSession()
+    assert session.enter_cursor(snap)
+    assert session.yank_lines_text(1) == "第一段甲乙"
+    assert session.yank_lines_text(2) == "第一段甲乙\n第二段丙丁"
+    assert session.yank_lines_text(99) == "第一段甲乙\n第二段丙丁\n第三段戊己"
+
+    # } 跳至下一段首，{ 回到上一段首。
+    assert session.move_paragraph_forward()
+    assert session.cursor_glyph is not None and session.cursor_glyph.text == "第"
+    assert session.cursor_glyph.line_index == 1
+    assert session.yank_paragraph_text() == "第二段丙丁"
+    assert session.move_paragraph_forward(2)
+    assert session.cursor_index == len(snap.glyphs) - 1
+    assert session.move_paragraph_backward()
+    assert session.cursor_glyph.line_index == 2
+    assert session.cursor_glyph.column_index == 0
+    assert session.move_paragraph_backward()
+    assert session.cursor_glyph.line_index == 1
+
+    # 单页截断段落：长段跨页后，当前页内的 yip/yap 与 {/} 严格限定在当前可见页内。
+    long_para = "<p>开头段落</p><p>" + "一二三四五六七八九十" * 12 + "</p>"
+    prep_long = prepare_document(long_para, "epub")
+    map_long, page_count = _build_map(long_para, width=200, height=160, font_size=20.0)
+    assert page_count >= 2
+    snap_p0 = build_selection_snapshot(prep_long, map_long, [(0, 0.0, 160.0)])
+    full_long_p0 = extract_text(snap_p0, 0, len(snap_p0.glyphs) - 1)
+    assert full_long_p0.startswith("开头段落\n一二三")
+    visible_second_para = full_long_p0.split("\n", 1)[1]
+    assert len(visible_second_para) < 120
+
+    trunc_session = TextSelectionSession()
+    assert trunc_session.enter_cursor(snap_p0)
+    assert trunc_session.move_paragraph_forward()
+    assert trunc_session.yank_paragraph_text() == visible_second_para
+    assert trunc_session.move_paragraph_forward()
+    assert trunc_session.cursor_index == len(snap_p0.glyphs) - 1
+    assert all(glyph.page == 0 for glyph in snap_p0.glyphs)

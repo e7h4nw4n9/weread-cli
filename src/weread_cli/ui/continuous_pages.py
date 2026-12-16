@@ -16,7 +16,7 @@ from textual_image.widget import AutoImage, Image, SixelImage
 from weread_cli.core.annotations import Annotation
 from weread_cli.core.diagnostics import failure, warning
 from weread_cli.core.positions import PageSpan, VisibleLine
-from weread_cli.reading.text_selection import SelectionGlyph
+from weread_cli.reading.text_selection import SelectionGlyph, SelectionLine
 from weread_cli.rendering.graphics_render import RenderError, RenderSession
 from weread_cli.rendering.page_layout import (
     LayoutColumns,
@@ -238,22 +238,31 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
         pages: Sequence[int],
         cursor: SelectionGlyph | None,
         selected_glyphs: Sequence[SelectionGlyph],
+        lines: Sequence[SelectionLine] = (),
+        current_line_index: int | None = None,
+        font_size: float = 16.0,
         foreground: str,
         background: str,
     ) -> None:
-        """在可见页 pages 上绘制反色块状光标与连续流式选区高亮，不修改原缓存图像。"""
+        """在可见页 pages 上绘制反色块状光标、连续流式选区高亮与左侧混合相对行号，不修改原缓存图像。"""
         if self.session is None or not self.page_rows or not pages:
             self.selection_overlay.clear()
             return
         selected_by_page: dict[int, list[SelectionGlyph]] = {}
         for glyph in selected_glyphs:
             selected_by_page.setdefault(glyph.page, []).append(glyph)
+        lines_by_page: dict[int, list[SelectionLine]] = {}
+        for line in lines:
+            lines_by_page.setdefault(line.page, []).append(line)
         renders = [
             PageSelectionRender(
                 page=page_index,
                 path=self.session.directory / f"page-{page_index}.png",
                 cursor=cursor if cursor is not None and cursor.page == page_index else None,
                 selected_glyphs=tuple(selected_by_page.get(page_index, ())),
+                lines=tuple(lines_by_page.get(page_index, ())),
+                current_line_index=current_line_index,
+                font_size=round(font_size),
                 offset=self.page_offset(page_index),
             )
             for page_index in pages

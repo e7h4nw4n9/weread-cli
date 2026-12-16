@@ -6,24 +6,39 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from PIL import Image as PillowImage
-from PIL import ImageColor
+from PIL import ImageColor, ImageDraw, ImageFont
 from textual_image.widget import AutoImage, Image, SixelImage
 
-from weread_cli.reading.text_selection import SelectionGlyph
+from weread_cli.reading.text_selection import SelectionGlyph, SelectionLine
 from weread_cli.rendering.terminal_image import composite_sixel_edges
 
 MAX_SELECTION_SLOTS = 2
 SELECTION_HIGHLIGHT_ALPHA = 64
+LINE_NUMBER_DIM_ALPHA = 112
+MIN_LINE_NUMBER_FONT_SIZE = 8
+MIN_LINE_NUMBER_MARGIN_PX = 10
+
+
+def format_hybrid_line_number(line_index: int, current_line_index: int | None) -> tuple[str, bool]:
+    """计算 line_index 的混合相对行号文本及是否当前行：当前行显示 1-based 绝对行号，其余显示相对距离。"""
+    if current_line_index is not None and line_index == current_line_index:
+        return (str(line_index + 1), True)
+    if current_line_index is not None:
+        return (str(abs(line_index - current_line_index)), False)
+    return (str(line_index + 1), False)
 
 
 @dataclass(frozen=True)
 class PageSelectionRender:
-    """单张可见页的选区高亮、反色光标与画布偏移输入。"""
+    """单张可见页的选区高亮、反色光标、混合相对行号与画布偏移输入。"""
 
     page: int
     path: Path
     cursor: SelectionGlyph | None
     selected_glyphs: tuple[SelectionGlyph, ...] = ()
+    lines: tuple[SelectionLine, ...] = ()
+    current_line_index: int | None = None
+    font_size: int = 16
     offset: tuple[int, int] = (0, 0)
 
 
@@ -98,6 +113,60 @@ def _draw_inverse_cursor(
         orig_crop.close()
 
 
+def _draw_line_numbers(
+    bitmap: PillowImage.Image,
+    lines: Sequence[SelectionLine],
+    current_line_index: int | None,
+    fg_rgb: tuple[int, int, int],
+    font_size: int,
+) -> None:
+    """在单页既有左侧留白内右对齐绘制混合相对行号，字号自适应收敛确保绝不侵占正文区域。"""
+    if not lines:
+        return
+    margin_px = math.floor(min(line.left for line in lines))
+    if margin_px < MIN_LINE_NUMBER_MARGIN_PX:
+        return
+    gap = max(4, min(10, margin_px // 4))
+    right_edge = margin_px - gap
+    if right_edge <= 0:
+        return
+    available_width = max(1, right_edge - 2)
+
+    entries = [(line, *format_hybrid_line_number(line.index, current_line_index)) for line in lines]
+    min_line_height = min(max(1.0, line.bottom - line.top) for line in lines)
+    target_size = max(
+        MIN_LINE_NUMBER_FONT_SIZE,
+        min(round(font_size * 0.7), round(min_line_height * 0.72)),
+    )
+    font = ImageFont.load_default(size=target_size)
+    max_width = max(font.getbbox(label)[2] - font.getbbox(label)[0] for _, label, _ in entries)
+    while target_size > MIN_LINE_NUMBER_FONT_SIZE and max_width > available_width:
+        target_size -= 1
+        font = ImageFont.load_default(size=target_size)
+        max_width = max(font.getbbox(label)[2] - font.getbbox(label)[0] for _, label, _ in entries)
+    if max_width > right_edge:
+        return
+
+    page_h = bitmap.size[1]
+    layer = PillowImage.new("RGBA", bitmap.size, (0, 0, 0, 0))
+    try:
+        draw = ImageDraw.Draw(layer)
+        for line, label, is_current in entries:
+            left_box, top_box, right_box, bottom_box = font.getbbox(label)
+            text_h = bottom_box - top_box
+            x = max(-left_box, right_edge - right_box)
+            y = round((line.top + line.bottom - text_h) / 2.0) - top_box
+            if y + top_box < 0:
+                y = -top_box
+            elif y + bottom_box > page_h:
+                y = max(-top_box, page_h - bottom_box)
+            alpha = 255 if is_current else LINE_NUMBER_DIM_ALPHA
+            draw.text((x, y), label, fill=(*fg_rgb, alpha), font=font)
+        bitmap.alpha_composite(layer)
+    finally:
+        layer.close()
+
+
 class SelectionOverlay:
     """预挂载至多两张覆盖图，模式活跃期缓存底图副本加速重绘，退出即彻底释放协议图与位图内存。"""
 
@@ -168,6 +237,9 @@ class SelectionOverlay:
                 page_req.path,
                 page_req.cursor,
                 page_req.selected_glyphs,
+                page_req.lines,
+                page_req.current_line_index,
+                page_req.font_size,
                 page_req.offset,
                 page_width_cols,
                 page_rows,
@@ -185,6 +257,13 @@ class SelectionOverlay:
             _draw_selection_bands(bitmap, page_req.selected_glyphs, fg_rgb)
             if page_req.cursor is not None:
                 _draw_inverse_cursor(bitmap, base, page_req.cursor, fg_rgb, bg_rgb)
+            _draw_line_numbers(
+                bitmap,
+                page_req.lines,
+                page_req.current_line_index,
+                fg_rgb,
+                page_req.font_size,
+            )
             if Image is SixelImage:
                 composed = composite_sixel_edges(bitmap, background)
                 bitmap.close()

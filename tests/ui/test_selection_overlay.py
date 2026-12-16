@@ -5,11 +5,13 @@ from pathlib import Path
 import pytest
 from PIL import Image as PillowImage
 
-from weread_cli.reading.text_selection import SelectionGlyph
+from weread_cli.reading.text_selection import SelectionGlyph, SelectionLine
 from weread_cli.ui.selection_overlay import (
+    LINE_NUMBER_DIM_ALPHA,
     SELECTION_HIGHLIGHT_ALPHA,
     PageSelectionRender,
     SelectionOverlay,
+    format_hybrid_line_number,
 )
 
 
@@ -134,3 +136,101 @@ def test_selection_overlay_merges_same_line_highlight_seamlessly_and_releases_bi
     assert all(item is None for item in overlay.bitmaps)
     with pytest.raises((ValueError, AttributeError)):
         first_bitmap.getpixel((0, 0))
+
+
+def _max_alpha_in_rect(bitmap: PillowImage.Image, x0: int, y0: int, x1: int, y1: int) -> int:
+    """返回矩形区域 [x0, x1) x [y0, y1) 内的最大像素 alpha 值，用于验证行号亮度与留白边界。"""
+    crop = bitmap.crop((x0, y0, x1, y1))
+    try:
+        alpha = crop.getchannel("A")
+        try:
+            low, high = alpha.getextrema()
+            del low
+            assert isinstance(high, (int, float))
+            return int(high)
+        finally:
+            alpha.close()
+    finally:
+        crop.close()
+
+
+def test_selection_overlay_draws_hybrid_relative_line_numbers_in_left_margin_only(
+    tmp_path: Path,
+) -> None:
+    """混合相对行号仅绘制在左侧留白：当前行 100% 前景绝对号，其余行弱化相对距，且绝不侵占正文区。"""
+    assert format_hybrid_line_number(2, 2) == ("3", True)
+    assert format_hybrid_line_number(0, 2) == ("2", False)
+    assert format_hybrid_line_number(4, 2) == ("2", False)
+
+    page_path = tmp_path / "page-0.png"
+    PillowImage.new("RGBA", (220, 140), (0, 0, 0, 0)).save(page_path)
+
+    lines = (
+        SelectionLine(
+            index=0, page=0, top=10.0, bottom=34.0, start_glyph=0, end_glyph=1, left=48.0
+        ),
+        SelectionLine(
+            index=1, page=0, top=46.0, bottom=70.0, start_glyph=1, end_glyph=2, left=48.0
+        ),
+        SelectionLine(
+            index=2, page=0, top=82.0, bottom=106.0, start_glyph=2, end_glyph=3, left=48.0
+        ),
+    )
+    cursor_line1 = _glyph(1, x=48.0, top=46.0, width=20.0, height=24.0, line_index=1)
+
+    overlay = SelectionOverlay()
+    overlay.paint(
+        [
+            PageSelectionRender(
+                page=0,
+                path=page_path,
+                cursor=cursor_line1,
+                lines=lines,
+                current_line_index=1,
+                font_size=20,
+            )
+        ],
+        page_width_cols=28,
+        page_rows=9,
+        foreground="#f0f0f0",
+        background="#101820",
+    )
+    bitmap = overlay.bitmaps[0]
+    assert bitmap is not None
+
+    # 当前行（第 1 行）左侧留白以全不透明前景色绘制绝对行号（抗锯齿核心接近 255）；其余行以弱化半透明绘制相对距离。
+    current_alpha = _max_alpha_in_rect(bitmap, 0, 46, 44, 70)
+    assert current_alpha >= 240
+    dim_alpha_top = _max_alpha_in_rect(bitmap, 0, 10, 44, 34)
+    dim_alpha_bottom = _max_alpha_in_rect(bitmap, 0, 82, 44, 106)
+    assert 0 < dim_alpha_top <= LINE_NUMBER_DIM_ALPHA < current_alpha
+    assert 0 < dim_alpha_bottom <= LINE_NUMBER_DIM_ALPHA < current_alpha
+
+    # 留白间隙及正文左边界（x >= 44 在非光标行）保持完全透明，不压字。
+    assert _max_alpha_in_rect(bitmap, 44, 10, 220, 34) == 0
+    assert _max_alpha_in_rect(bitmap, 44, 82, 220, 106) == 0
+
+    # 左侧留白不足时不压字（跳过行号绘制）。
+    tight_lines = (
+        SelectionLine(index=0, page=0, top=10.0, bottom=34.0, start_glyph=0, end_glyph=1, left=4.0),
+    )
+    overlay.paint(
+        [
+            PageSelectionRender(
+                page=0,
+                path=page_path,
+                cursor=None,
+                lines=tight_lines,
+                current_line_index=0,
+                font_size=20,
+            )
+        ],
+        page_width_cols=28,
+        page_rows=9,
+        foreground="#f0f0f0",
+        background="#101820",
+    )
+    tight_bitmap = overlay.bitmaps[0]
+    assert tight_bitmap is not None
+    assert _max_alpha_in_rect(tight_bitmap, 0, 0, 220, 140) == 0
+    overlay.clear()

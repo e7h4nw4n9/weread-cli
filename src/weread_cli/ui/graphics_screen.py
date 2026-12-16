@@ -56,10 +56,12 @@ from weread_cli.terminal.clipboard import ClipboardWriter, copy_to_clipboard
 from weread_cli.terminal.terminal import TerminalCapabilities, refresh_terminal_capabilities
 from weread_cli.ui.annotation_modal import AnnotationModal
 from weread_cli.ui.catalogue import CatalogueScreen
+from weread_cli.ui.command_hint import CommandHint
 from weread_cli.ui.continuous_pages import ContinuousPages
 from weread_cli.ui.help_screen import HelpScreen
 from weread_cli.ui.loading import LoadingState
 from weread_cli.ui.navigation import GRAPHICS_BINDINGS
+from weread_cli.ui.selection_input import SelectionInputController
 from weread_cli.ui.session_recovery import ReadingReady
 from weread_cli.ui.task_messages import MessageHost, report
 from weread_cli.weread.chapter_protocol import ContentError
@@ -216,6 +218,9 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         self.pending_scroll_anchor: ContentAnchor | None = None
         self.write_clipboard: ClipboardWriter = callback_opts.write_clipboard or copy_to_clipboard
         self.selection = TextSelectionSession()
+        self.selection_input = SelectionInputController(
+            self.set_timer, on_prefix_change=self._update_command_hint
+        )
         self.target_page = 0
         self.current_page = 0
         self.reading_anchor: ContentAnchor | None = None
@@ -314,10 +319,12 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             yield self.pages
             yield LoadingState("正在加载书页…", id="graphics-loading")
         debug_bar = Static("", id="debug-status", markup=False)
-        debug_bar.display = (
+        debug_visible = (
             bool(getattr(self.app, "debug_mode", False)) and self.reading_time_status is not None
         )
+        debug_bar.display = debug_visible
         yield debug_bar
+        yield CommandHint(id="command-hint", bottom_inset=1 if debug_visible else 0)
 
     def on_mount(self) -> None:
         """等待首次布局完成，再测量可用阅读区域并启动首代次排版。"""
@@ -418,7 +425,9 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         )
 
     def on_resize(self, event: events.Resize) -> None:
-        """收到 event 后先核对网格尺寸与单元格像素是否实质变化，仅变化时清理旧图并重排。"""
+        """收到 event 后先同步右下角命令提示位置，再核对视口是否实质变化并按需重排。"""
+        for hint in self.query("#command-hint").results(CommandHint):
+            hint.reposition()
         if not self.ready or not self._can_render():
             return
         capabilities = refresh_terminal_capabilities(event.size, event.pixel_size)
@@ -1260,21 +1269,33 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             slices = [item for item in slices if item[0] == self.current_page]
         return build_selection_snapshot(self.prepared, self.session.page_map, slices)
 
+    def _update_command_hint(self, text: str) -> None:
+        """同步右下角按需命令前缀提示浮层的展示文本与显隐状态。"""
+        if not self.is_mounted:
+            return
+        for hint in self.query("#command-hint").results(CommandHint):
+            hint.set_prefix(text)
+
     def _paint_selection(self) -> None:
-        """按当前选区状态在统一覆层上绘制反色块状光标与连续流式选区高亮。"""
+        """按当前选区状态在统一覆层上绘制反色块状光标、连续流式选区高亮与混合相对行号。"""
         if not self.selection.active or self.selection.snapshot is None:
             self.pages.selection_overlay.clear()
             return
+        cursor = self.selection.cursor_glyph
         self.pages.show_selection(
             pages=self.selection.snapshot.pages,
-            cursor=self.selection.cursor_glyph,
+            cursor=cursor,
             selected_glyphs=self.selection.selected_glyphs(),
+            lines=self.selection.snapshot.lines,
+            current_line_index=cursor.line_index if cursor is not None else None,
+            font_size=self.font_size,
             foreground=self.capabilities.foreground,
             background=self.capabilities.background,
         )
 
     def exit_selection_mode(self, *, refresh_status: bool = True) -> None:
-        """退出光标定位或可视选区模式并彻底释放覆层位图，refresh_status 控制是否立即更新顶部状态行。"""
+        """退出光标定位或可视选区模式、清空挂起前缀并彻底释放覆层位图。"""
+        self.selection_input.reset()
         was_active = self.selection.exit()
         self.pages.selection_overlay.clear()
         if was_active and refresh_status:
@@ -1312,9 +1333,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         """按 Ctrl+v 从当前可见屏首字直接进入可视选区态。"""
         self._enter_selection(visual=True)
 
-    def _copy_current_selection(self) -> None:
-        """提取当前可视选区纯文本并写入系统剪贴板；成功后提示字数并退出回普通阅读态。"""
-        text = self.selection.selected_text()
+    def _copy_text_and_exit(self, text: str) -> None:
+        """将提取的纯文本 text 写入系统剪贴板；成功后提示字数并退出回普通阅读态。"""
         result = self.write_clipboard(text)
         if result.ok:
             self.exit_selection_mode(refresh_status=True)
@@ -1322,36 +1342,18 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         else:
             self.notify(result.error or "写入剪贴板失败。", severity="error")
 
-    def _handle_selection_key(self, key: str) -> None:
-        """处理光标定位态与可视选区态的按键，其余未绑定按键均静默吞掉以防误触。"""
-        if key in ("h", "left"):
-            changed = self.selection.move_horizontal(-1)
-        elif key in ("l", "right"):
-            changed = self.selection.move_horizontal(1)
-        elif key in ("j", "down"):
-            changed = self.selection.move_vertical(1)
-        elif key in ("k", "up"):
-            changed = self.selection.move_vertical(-1)
-        elif self.selection.mode == "cursor":
-            if key == "ctrl+v":
-                changed = self.selection.enter_visual()
-            elif key in ("escape", "v", "q"):
-                self.exit_selection_mode(refresh_status=True)
-                return
-            else:
-                return
-        else:
-            if key in ("escape", "ctrl+v"):
-                changed = self.selection.exit_to_cursor()
-            elif key == "y":
-                self._copy_current_selection()
-                return
-            else:
-                return
-
+    def _handle_selection_key(self, key: str, character: str | None = None) -> None:
+        """处理光标定位态与可视选区态的全部 Vim 前缀、移动、三层 Esc 与复制按键。"""
+        outcome = self.selection_input.handle_key(self.selection, key, character)
+        if outcome.exited:
+            self.exit_selection_mode(refresh_status=True)
+            return
+        if outcome.copy_text is not None:
+            self._copy_text_and_exit(outcome.copy_text)
+            return
         if self.reading_clock is not None:
             self.reading_clock.activity()
-        if changed:
+        if outcome.changed:
             self._paint_selection()
             self.update_status()
 
@@ -1484,7 +1486,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         if self.selection_active:
             event.stop()
             event.prevent_default()
-            self._handle_selection_key(event.key)
+            self._handle_selection_key(event.key, event.character)
             return
         result = self.annotations.handle_key(event.key, event.character)
         if not result.handled:

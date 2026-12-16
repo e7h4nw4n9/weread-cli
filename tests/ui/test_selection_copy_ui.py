@@ -5,7 +5,9 @@ import json
 from pathlib import Path
 
 import httpx
+import pytest
 from support.fake_render_worker import FakeRenderWorker
+from support.fake_timer import ManualTimerController
 from textual.app import App
 from textual.notifications import SeverityLevel
 from textual.pilot import Pilot
@@ -16,6 +18,7 @@ from weread_cli.account.credentials import Credentials, CredentialStore
 from weread_cli.core.models import Book, Chapter, ChapterDocument
 from weread_cli.terminal.clipboard import ClipboardResult
 from weread_cli.terminal.terminal import TerminalCapabilities
+from weread_cli.ui.command_hint import CommandHint
 from weread_cli.ui.graphics_screen import (
     GraphicsCallbacks,
     GraphicsRenderOptions,
@@ -27,9 +30,10 @@ from weread_cli.weread.provider import WereadProvider
 class _RecordingApp(App[None]):
     """记录界面通知文案与级别，用于端到端断言提示信息而不依赖超时计时。"""
 
-    def __init__(self) -> None:
-        """初始化空通知记录列表。"""
+    def __init__(self, *, debug_mode: bool = False) -> None:
+        """初始化空通知记录列表及可选调试模式标记。"""
         super().__init__()
+        self.debug_mode = debug_mode
         self.notices: list[tuple[str, SeverityLevel]] = []
 
     def notify(
@@ -314,3 +318,210 @@ async def test_visual_selection_copy_loop_and_clipboard_failure_handling(tmp_pat
         assert all(bitmap is None for bitmap in screen.pages.selection_overlay.bitmaps)
         assert any(msg == f"已复制 {len(expected_text)} 字" for msg, _ in app.notices)
         assert "可视选区" not in _status_text(screen)
+
+
+async def test_vim_motions_command_hint_debug_inset_three_layer_esc_and_line_numbers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证混合相对行号绘制、CommandHint 前缀与 --debug 避让、超时复位、全套 Vim 移动与三层 Esc。"""
+    provider = _make_provider(tmp_path)
+    doc = ChapterDocument(
+        Book("reader", "1", "示例书"),
+        Chapter("1", "第一章"),
+        "<p>你好，世界！hello world.</p>"
+        "<p>第二段甲乙丙丁</p>"
+        "<p>第三段戊己庚辛</p>"
+        "<p>第四段壬癸子丑</p>",
+        "epub",
+    )
+    timers = ManualTimerController()
+    monkeypatch.setattr(GraphicsScreen, "set_timer", timers.schedule)
+    app = _RecordingApp(debug_mode=True)
+    async with app.run_test(size=(80, 26)) as pilot:
+        screen = GraphicsScreen(
+            provider,
+            doc,
+            TerminalCapabilities(8, 16, True, "#f0f0f0", "#1e1e2e"),
+            callbacks=GraphicsCallbacks(reading_time_status=lambda: "有效阅读 00:01"),
+        )
+        await app.push_screen(screen)
+        await _wait_for_ready(screen, pilot)
+
+        hint = screen.query_one("#command-hint", CommandHint)
+        assert hint.display is False
+
+        # 进入光标定位态后，左侧留白自动绘制混合相对行号。
+        await pilot.press("v")
+        await pilot.pause()
+        assert screen.selection_active
+        bitmap = screen.pages.selection_overlay.bitmaps[0]
+        assert bitmap is not None
+        assert screen.selection.snapshot is not None
+        first_line = screen.selection.snapshot.lines[0]
+        left_margin_crop = bitmap.crop(
+            (0, int(first_line.top), max(1, int(first_line.left) - 4), int(first_line.bottom))
+        )
+        try:
+            _, max_alpha = left_margin_crop.getchannel("A").getextrema()
+            assert isinstance(max_alpha, (int, float)) and max_alpha >= 240
+        finally:
+            left_margin_crop.close()
+
+        # --debug 模式下 CommandHint 右下角贴边并避让底部状态栏（y = height - 2）。
+        await pilot.press("2")
+        await pilot.pause()
+        assert hint.display is True
+        assert str(hint.content) == "2"
+        assert int(hint.styles.offset.y.value) == screen.size.height - 2
+
+        # 2j 移动两行，CommandHint 清空隐藏；$ 行尾，0 严格放行回行首。
+        await pilot.press("j")
+        await pilot.pause()
+        assert hint.display is False
+        assert screen.selection.cursor_glyph is not None
+        assert screen.selection.cursor_glyph.line_index == 2
+
+        await pilot.press("$")
+        await pilot.pause()
+        assert screen.selection.cursor_glyph.text == "辛"
+        await pilot.press("0")
+        await pilot.pause()
+        assert screen.selection.cursor_glyph.text == "第"
+
+        # gg / {count}G / G 与 H / M / L。
+        await pilot.press("g")
+        await pilot.pause()
+        assert hint.display is True and str(hint.content) == "g"
+        await pilot.press("g")
+        await pilot.pause()
+        assert hint.display is False
+        assert screen.selection.cursor_glyph.line_index == 0
+
+        await pilot.press("G")
+        await pilot.pause()
+        assert screen.selection.cursor_glyph.line_index == len(screen.selection.snapshot.lines) - 1
+        await pilot.press("H")
+        await pilot.pause()
+        assert screen.selection.cursor_glyph.line_index == 0
+        await pilot.press("L")
+        await pilot.pause()
+        assert screen.selection.cursor_glyph.line_index == len(screen.selection.snapshot.lines) - 1
+        await pilot.press("M")
+        await pilot.pause()
+        assert (
+            screen.selection.cursor_glyph.line_index
+            == (len(screen.selection.snapshot.lines) - 1) // 2
+        )
+
+        # w / b / e 与 {/} 段跳。
+        await pilot.press("g", "g", "w", "w")
+        await pilot.pause()
+        assert screen.selection.cursor_glyph.text == "世"
+        await pilot.press("e")
+        await pilot.pause()
+        assert screen.selection.cursor_glyph.text == "界"
+        await pilot.press("b")
+        await pilot.pause()
+        assert screen.selection.cursor_glyph.text == "世"
+        await pilot.press("}")
+        await pilot.pause()
+        assert screen.selection.cursor_glyph.line_index == 1
+        await pilot.press("{")
+        await pilot.pause()
+        assert screen.selection.cursor_glyph.line_index == 0
+
+        # 超时自动复位挂起 y/yi 前缀。
+        await pilot.press("y", "i")
+        await pilot.pause()
+        assert hint.display is True and str(hint.content) == "yi"
+        assert await timers.flush(pilot) >= 1
+        assert hint.display is False
+
+        # 可视选区 o 换端 + 三层 Esc（清前缀 -> 退光标态 -> 退普通态）。
+        await pilot.press("ctrl+v", "l", "l")
+        await pilot.pause()
+        assert screen.selection.selected_text() == "你好，"
+        await pilot.press("o", "l")
+        await pilot.pause()
+        assert screen.selection.selected_text() == "好，"
+
+        await pilot.press("3")
+        await pilot.pause()
+        assert hint.display is True and str(hint.content) == "3"
+        await pilot.press("escape")
+        await pilot.pause()
+        assert hint.display is False
+        assert str(screen.selection.mode) == "visual"
+
+        await pilot.press("escape")
+        await pilot.pause()
+        assert str(screen.selection.mode) == "cursor"
+
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not screen.selection_active
+        assert not screen.pages.selection_overlay.active
+
+
+async def test_cursor_mode_line_and_paragraph_yank_including_truncated_paragraph(
+    tmp_path: Path,
+) -> None:
+    """验证光标定位态 yy/{count}yy、yip/yap 复制并退回普通态，以及单页截断段落仅复制可见部分。"""
+    provider = _make_provider(tmp_path)
+    long_tail = "甲乙丙丁戊己庚辛壬癸" * 18
+    doc = ChapterDocument(
+        Book("reader", "1", "示例书"),
+        Chapter("1", "第一章"),
+        f"<p>首段短句</p><p>次段正文</p><p>{long_tail}</p>",
+        "epub",
+    )
+    copied: list[str] = []
+
+    def fake_copy(text: str) -> ClipboardResult:
+        copied.append(text)
+        return ClipboardResult(ok=True, method="pbcopy")
+
+    app = _RecordingApp()
+    async with app.run_test(size=(60, 14)) as pilot:
+        screen = GraphicsScreen(
+            provider,
+            doc,
+            TerminalCapabilities(8, 16, True, "#f0f0f0", "#1e1e2e"),
+            callbacks=GraphicsCallbacks(write_clipboard=fake_copy),
+        )
+        await app.push_screen(screen)
+        await _wait_for_ready(screen, pilot)
+        assert screen.session.page_count >= 2
+
+        # 1. yy 复制当前行并提示「已复制 N 字」、自动退回普通阅读态。
+        await pilot.press("v", "y", "y")
+        await pilot.pause()
+        assert copied[-1] == "首段短句"
+        assert not screen.selection_active
+        assert any(msg == "已复制 4 字" for msg, _ in app.notices)
+
+        # 2. 2yy 复制连续两行。
+        app.notices.clear()
+        await pilot.press("v", "2", "y", "y")
+        await pilot.pause()
+        assert copied[-1] == "首段短句\n次段正文"
+        assert not screen.selection_active
+        assert any(msg == f"已复制 {len('首段短句\n次段正文')} 字" for msg, _ in app.notices)
+
+        # 3. yip 复制第二段。
+        app.notices.clear()
+        await pilot.press("v", "j", "y", "i", "p")
+        await pilot.pause()
+        assert copied[-1] == "次段正文"
+        assert not screen.selection_active
+        assert any(msg == "已复制 4 字" for msg, _ in app.notices)
+
+        # 4. 单页截断长段：跳到第三段后按 yap，仅复制当前可见页内的可见部分。
+        app.notices.clear()
+        await pilot.press("v", "2", "j", "y", "a", "p")
+        await pilot.pause()
+        copied_truncated = copied[-1]
+        assert copied_truncated.startswith("甲乙丙丁")
+        assert len(copied_truncated) < len(long_tail)
+        assert not screen.selection_active
+        assert any(msg == f"已复制 {len(copied_truncated)} 字" for msg, _ in app.notices)
