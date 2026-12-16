@@ -9,6 +9,12 @@ from textual_image.widget import AutoImage, Image, SixelImage
 
 from weread_cli.core.annotations import Annotation
 from weread_cli.rendering.terminal_image import composite_sixel_edges
+from weread_cli.ui.overlay_lifecycle import (
+    DeferredSlotCleaner,
+    StaleSlotResources,
+    detach_slot_renderable,
+    update_slot_image,
+)
 
 MAX_VISIBLE_HINT_PAGES = 4
 MIN_HINT_FONT_SIZE = 12
@@ -63,6 +69,7 @@ class AnnotationOverlay:
         for widget in self.slots:
             widget.display = False
         self.bitmaps: list[PillowImage.Image] = []
+        self._cleaner = DeferredSlotCleaner()
 
     @property
     def active(self) -> bool:
@@ -82,10 +89,14 @@ class AnnotationOverlay:
         page_offsets: Mapping[int, tuple[int, int]],
     ) -> None:
         """按 hints_by_page 与 page_paths，在 page_rows/font_size 及 foreground/background 下绘制角标；page_width_cols 与 page_offsets 对齐单/双页槽位。"""
-        self.clear()
-        for slot, (page_index, items) in zip(
-            self.slots, sorted(hints_by_page.items()), strict=False
-        ):
+        stale_batch = StaleSlotResources(renderables=[], bitmaps=list(self.bitmaps))
+        self.bitmaps.clear()
+        is_sixel = Image is SixelImage
+        used_slots = 0
+
+        for page_index, items in sorted(hints_by_page.items()):
+            if used_slots >= MAX_VISIBLE_HINT_PAGES:
+                break
             path = page_paths.get(page_index)
             if not items or path is None or not path.is_file():
                 continue
@@ -98,22 +109,36 @@ class AnnotationOverlay:
                 foreground=foreground,
                 background=background,
             )
-            if Image is SixelImage:
+            if is_sixel:
                 composed = composite_sixel_edges(bitmap, background)
                 bitmap.close()
                 bitmap = composed
-            slot.styles.width = page_width_cols
-            slot.styles.height = page_rows
-            slot.styles.offset = page_offsets[page_index]
-            slot.image = bitmap
-            slot.display = True
+            slot = self.slots[used_slots]
+            old_renderable = detach_slot_renderable(slot)
+            if old_renderable is not None:
+                stale_batch.renderables.append(old_renderable)
+            update_slot_image(
+                slot,
+                bitmap,
+                width_cols=page_width_cols,
+                height_rows=page_rows,
+                offset=page_offsets[page_index],
+                is_sixel=is_sixel,
+            )
             self.bitmaps.append(bitmap)
+            used_slots += 1
 
-    def clear(self) -> None:
-        """先释放协议图像并隐藏槽位，再关闭由本组件持有的全部位图。"""
-        for widget in self.slots:
-            widget.image = None
-            widget.display = False
-        for bitmap in self.bitmaps:
-            bitmap.close()
+        for unused_index in range(used_slots, MAX_VISIBLE_HINT_PAGES):
+            self._cleaner.clear_slot(self.slots[unused_index], None, stale_batch)
+
+        self._cleaner.defer_or_release(self.slots, stale_batch, immediate=False)
+
+    def clear(self, *, immediate: bool = False) -> None:
+        """脱离协议图像并隐藏全部角标槽位；immediate=True 时同步释放所有旧图与旧位图。"""
+        stale_batch = StaleSlotResources(renderables=[], bitmaps=list(self.bitmaps))
         self.bitmaps.clear()
+        for widget in self.slots:
+            self._cleaner.clear_slot(widget, None, stale_batch)
+        if immediate:
+            self._cleaner.release_all()
+        self._cleaner.defer_or_release(self.slots, stale_batch, immediate=immediate)

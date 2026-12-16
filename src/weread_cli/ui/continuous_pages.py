@@ -526,12 +526,17 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
 
     def release_images(self) -> None:
         """清空所有协议图像并卸载旧窗口，不影响只保留元数据的整章 PDF。"""
-        self.selection_overlay.clear()
-        self.hint_overlay.clear()
+        self.selection_overlay.clear(immediate=True)
+        self.hint_overlay.clear(immediate=True)
         for image in self.images.values():
             image.image = None
             image.remove()
         self.images.clear()
+
+    def on_unmount(self) -> None:
+        """组件卸载时同步收口两套覆层的挂起清理回调与终端显存，防止离书后泄漏。"""
+        self.selection_overlay.clear(immediate=True)
+        self.hint_overlay.clear(immediate=True)
 
     def close(self) -> None:
         """退出时使所有旧视口请求失效并释放图像。"""

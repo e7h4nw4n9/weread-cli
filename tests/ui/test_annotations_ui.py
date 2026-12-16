@@ -401,3 +401,132 @@ async def test_hint_badge_size_matches_body_font_size_and_scales_with_zoom(
         )
         assert (out_bottom - out_top) < base_height
         assert (out_right - out_left) < base_width
+
+
+async def test_annotation_overlay_tgp_defers_delete_until_after_refresh_and_supports_immediate_clear(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AnnotationOverlay 重绘与隐藏须在刷新后再释放旧图，clear(immediate=True) 须同步释放。"""
+    import textual_image.renderable.tgp as tgp_mod
+    import textual_image.widget as ti_widget
+    from textual.app import ComposeResult
+    from textual.containers import Vertical
+
+    from weread_cli.core.annotations import Annotation
+    from weread_cli.ui import annotation_overlay as ao_mod
+    from weread_cli.ui.annotation_overlay import AnnotationOverlay
+
+    events: list[tuple[str, int | None]] = []
+
+    def fake_send_tgp(*, payload: str | None = None, **kwargs: object) -> None:
+        del payload
+        action = kwargs.get("a")
+        img_id = kwargs.get("i") or kwargs.get("I")
+        id_int = int(img_id) if isinstance(img_id, int) else None
+        if action in {"p", "d"}:
+            events.append((str(action), id_int))
+
+    fake_cell = type("CellSize", (), {"width": 10, "height": 20})()
+    monkeypatch.setattr(tgp_mod, "_send_tgp_message", fake_send_tgp)
+    monkeypatch.setattr(tgp_mod, "get_cell_size", lambda: fake_cell)
+    monkeypatch.setattr(ti_widget._base, "get_cell_size", lambda: fake_cell)
+    monkeypatch.setattr(ao_mod, "Image", ti_widget.TGPImage)
+
+    page_path = tmp_path / "page-0.png"
+    Image.new("RGBA", (200, 100), (0, 0, 0, 0)).save(page_path)
+
+    note1 = Annotation(
+        annotation_id="n1",
+        kind="popup",
+        page=0,
+        x=20.0,
+        top=10.0,
+        width=16.0,
+        height=16.0,
+        text="注释一",
+    )
+    note2 = Annotation(
+        annotation_id="n2",
+        kind="popup",
+        page=0,
+        x=60.0,
+        top=30.0,
+        width=16.0,
+        height=16.0,
+        text="注释二",
+    )
+
+    overlay = AnnotationOverlay()
+
+    class _OverlayApp(App[None]):
+        def compose(self) -> ComposeResult:
+            yield Vertical(*overlay.slots)
+
+    async with _OverlayApp().run_test(size=(40, 10)) as pilot:
+        overlay.paint(
+            {0: [("1", note1)]},
+            {0: page_path},
+            page_rows=5,
+            font_size=14,
+            foreground="#ffffff",
+            background="#101820",
+            page_width_cols=20,
+            page_offsets={0: (0, 0)},
+        )
+        await pilot.pause(0.05)
+        first_bitmap = overlay.bitmaps[0]
+        first_id = next(img_id for action, img_id in events if action == "p")
+        events.clear()
+
+        # 重绘替换：paint 返回后绝不能同步发出 a=d；下一帧上屏后先 a=p 再 a=d 且关闭旧位图。
+        overlay.paint(
+            {0: [("2", note2)]},
+            {0: page_path},
+            page_rows=5,
+            font_size=14,
+            foreground="#ffffff",
+            background="#101820",
+            page_width_cols=20,
+            page_offsets={0: (0, 0)},
+        )
+        assert overlay.slots[0].display is True
+        assert not any(action == "d" for action, _ in events)
+        await pilot.pause(0.05)
+        placed_idx = next(idx for idx, (action, _) in enumerate(events) if action == "p")
+        deleted_idx = next(
+            idx
+            for idx, (action, img_id) in enumerate(events)
+            if action == "d" and img_id == first_id
+        )
+        assert placed_idx < deleted_idx
+        with pytest.raises((ValueError, AttributeError)):
+            first_bitmap.getpixel((0, 0))
+
+        # 退出 clear()：延迟到隐藏帧刷新后再删图。
+        second_id = events[placed_idx][1]
+        events.clear()
+        overlay.clear()
+        assert not overlay.active
+        assert overlay.bitmaps == []
+        assert not any(action == "d" for action, _ in events)
+        await pilot.pause(0.05)
+        assert ("d", second_id) in events
+
+        # 重新绘制后 clear(immediate=True)：同步立即删图（卸载收口路径）。
+        events.clear()
+        overlay.paint(
+            {0: [("1", note1)]},
+            {0: page_path},
+            page_rows=5,
+            font_size=14,
+            foreground="#ffffff",
+            background="#101820",
+            page_width_cols=20,
+            page_offsets={0: (0, 0)},
+        )
+        await pilot.pause(0.05)
+        third_id = next(img_id for action, img_id in events if action == "p")
+        events.clear()
+        overlay.clear(immediate=True)
+        assert ("d", third_id) in events

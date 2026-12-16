@@ -740,3 +740,82 @@ async def test_selection_mode_annotation_exclusivity_and_lifecycle_cleanup(
         assert not screen.pages.selection_overlay.active
         assert all(bmp is None for bmp in screen.pages.selection_overlay.bitmaps)
         assert not screen.pages.selection_overlay._base_cache
+
+
+async def test_selection_key_repeat_coalesces_paints_and_cancels_on_exit_or_copy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """同一事件循环批次连按移动键应合批为单次覆层绘制；退出或复制立即取消挂起刷新无滞后回绘。"""
+    provider = _make_provider(tmp_path)
+    doc = ChapterDocument(
+        Book("reader", "1", "示例书"),
+        Chapter("1", "第一章"),
+        "<p>甲乙丙丁戊己庚辛壬癸</p><p>子丑寅卯辰巳午未申酉</p>",
+        "epub",
+    )
+    copied: list[str] = []
+
+    def fake_clipboard(text: str) -> ClipboardResult:
+        copied.append(text)
+        return ClipboardResult(ok=True, method="pbcopy")
+
+    app = _RecordingApp()
+    async with app.run_test(size=(80, 20)) as pilot:
+        screen = GraphicsScreen(
+            provider,
+            doc,
+            TerminalCapabilities(8, 16, True, "#f0f0f0", "#1e1e2e"),
+            callbacks=GraphicsCallbacks(write_clipboard=fake_clipboard),
+        )
+        await app.push_screen(screen)
+        await _wait_for_ready(screen, pilot)
+
+        await pilot.press("v")
+        await pilot.pause()
+        assert screen.selection_active
+
+        paint_calls = 0
+        original_paint = screen.pages.selection_overlay.paint
+
+        def spy_paint(*args: object, **kwargs: object) -> object:
+            nonlocal paint_calls
+            paint_calls += 1
+            return original_paint(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(screen.pages.selection_overlay, "paint", spy_paint)
+
+        # 1. 同批次连续 5 次右移合批为 1 次绘制，最终落点与状态栏准确。
+        for _ in range(5):
+            screen._handle_selection_key("l", "l")
+        assert paint_calls == 0
+        await pilot.pause(0.02)
+        assert paint_calls == 1
+        assert screen.selection.cursor_glyph is not None
+        assert screen.selection.cursor_glyph.text == "己"
+        assert "光标定位" in _status_text(screen)
+
+        # 2. 同批次连按移动后紧接 Esc 退出：不产生滞后回绘，覆层与状态栏均收口。
+        paint_calls = 0
+        screen._handle_selection_key("j", "j")
+        screen._handle_selection_key("l", "l")
+        screen._handle_selection_key("escape", None)
+        await pilot.pause(0.02)
+        assert paint_calls == 0
+        assert not screen.selection_active
+        assert not screen.pages.selection_overlay.active
+        assert "光标定位" not in _status_text(screen)
+
+        # 3. 可视选区同批次扩选后紧接 y 复制：准确复制并退出，无滞后回绘。
+        await pilot.press("ctrl+v")
+        await pilot.pause()
+        paint_calls = 0
+        screen._handle_selection_key("l", "l")
+        screen._handle_selection_key("l", "l")
+        screen._handle_selection_key("y", "y")
+        await pilot.pause(0.02)
+        assert copied == ["甲乙丙"]
+        assert paint_calls == 0
+        assert not screen.selection_active
+        assert not screen.pages.selection_overlay.active
+        assert "可视选区" not in _status_text(screen)

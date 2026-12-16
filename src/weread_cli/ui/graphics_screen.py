@@ -218,6 +218,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         self.pending_scroll_anchor: ContentAnchor | None = None
         self.write_clipboard: ClipboardWriter = callback_opts.write_clipboard or copy_to_clipboard
         self.selection = TextSelectionSession()
+        self._selection_paint_pending = False
         self.selection_input = SelectionInputController(
             self.set_timer, on_prefix_change=self._update_command_hint
         )
@@ -1295,8 +1296,30 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             background=self.capabilities.background,
         )
 
+    def _schedule_selection_paint(self) -> None:
+        """在当前事件循环末尾合批连按移动事件，避免一帧内重复合成选区覆层位图。"""
+        if not self.is_mounted:
+            self._paint_selection()
+            self.update_status()
+            return
+        if self._selection_paint_pending:
+            return
+        self._selection_paint_pending = True
+        self.call_later(self._flush_selection_paint)
+
+    def _flush_selection_paint(self) -> None:
+        """执行合批后的选区覆层重绘与状态栏刷新；已退出或关闭时静默丢弃。"""
+        if not self._selection_paint_pending:
+            return
+        self._selection_paint_pending = False
+        if self.closing or not self.selection.active:
+            return
+        self._paint_selection()
+        self.update_status()
+
     def exit_selection_mode(self, *, refresh_status: bool = True) -> None:
         """退出光标定位或可视选区模式、清空挂起前缀并彻底释放覆层位图。"""
+        self._selection_paint_pending = False
         self.selection_input.reset()
         was_active = self.selection.exit()
         self.pages.selection_overlay.clear()
@@ -1314,6 +1337,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             return
         if self.hint_active:
             self.exit_hint_mode(refresh_status=False)
+        self._selection_paint_pending = False
         if visual:
             self.selection.enter_visual(snapshot)
         else:
@@ -1335,6 +1359,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         """将提取的纯文本 text 写入系统剪贴板；成功后提示字数并退出回普通阅读态。"""
         result = self.write_clipboard(text)
         if result.ok:
+            self._selection_paint_pending = False
             self.exit_selection_mode(refresh_status=True)
             self.notify(f"已复制 {len(text)} 字")
         else:
@@ -1352,8 +1377,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         if self.reading_clock is not None:
             self.reading_clock.activity()
         if outcome.changed:
-            self._paint_selection()
-            self.update_status()
+            self._schedule_selection_paint()
 
     def _paint_active_hints(self, targets: Sequence[tuple[str, Annotation]]) -> None:
         """进入选取模式时一次性在当前可见页按当前正文显示字号绘制全部注释角标。"""

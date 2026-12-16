@@ -218,11 +218,11 @@ def initialize_graphics(terminal: TerminalProbe) -> None:
     )
 
     from weread_cli.terminal.terminal import (
-        patch_tgp_cleanup,
+        patch_graphics_runtime,
         set_terminal_cell_size,
         set_terminal_colors,
     )
 
     set_terminal_cell_size(terminal.cell_width, terminal.cell_height)
-    patch_tgp_cleanup()
+    patch_graphics_runtime()
     set_terminal_colors(terminal.foreground, terminal.background)

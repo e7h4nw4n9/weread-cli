@@ -345,3 +345,325 @@ def test_selection_overlay_dual_page_slots_and_sixel_edge_compositing(
     assert a == 255
     assert r > 16 and g > 32 and b > 48
     overlay.clear()
+
+
+async def test_selection_overlay_tgp_defers_old_image_delete_until_after_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TGP 模式下光标跳转与退出须在新帧上屏后再释放旧图与旧位图，防止同步 a=d 引发整页闪烁。"""
+    import textual_image.renderable.tgp as tgp_mod
+    import textual_image.widget as ti_widget
+    from textual.app import App, ComposeResult
+    from textual.containers import Vertical
+
+    from weread_cli.ui import selection_overlay as overlay_module
+
+    events: list[tuple[str, int | None]] = []
+
+    def fake_send_tgp(*, payload: str | None = None, **kwargs: object) -> None:
+        del payload
+        action = kwargs.get("a")
+        img_id = kwargs.get("i") or kwargs.get("I")
+        id_int = int(img_id) if isinstance(img_id, int) else None
+        if action in {"p", "d"}:
+            events.append((str(action), id_int))
+
+    fake_cell = type("CellSize", (), {"width": 10, "height": 20})()
+    monkeypatch.setattr(tgp_mod, "_send_tgp_message", fake_send_tgp)
+    monkeypatch.setattr(tgp_mod, "get_cell_size", lambda: fake_cell)
+    monkeypatch.setattr(ti_widget._base, "get_cell_size", lambda: fake_cell)
+    monkeypatch.setattr(overlay_module, "Image", ti_widget.TGPImage)
+
+    page_path = tmp_path / "page-0.png"
+    base = PillowImage.new("RGBA", (200, 100), (0, 0, 0, 0))
+    base.putpixel((25, 15), (255, 255, 255, 255))
+    base.save(page_path)
+
+    g0 = _glyph(0, x=20.0, top=10.0)
+    g1 = _glyph(1, x=44.0, top=10.0)
+    g2 = _glyph(2, x=68.0, top=10.0)
+    line0 = SelectionLine(
+        index=0, page=0, top=10.0, bottom=30.0, start_glyph=0, end_glyph=3, left=20.0
+    )
+
+    overlay = SelectionOverlay()
+
+    class _OverlayApp(App[None]):
+        def compose(self) -> ComposeResult:
+            yield Vertical(*overlay.slots)
+
+    app = _OverlayApp()
+    async with app.run_test(size=(40, 10)) as pilot:
+        # 首次进入光标态并渲染首帧。
+        overlay.paint(
+            [
+                PageSelectionRender(
+                    page=0, path=page_path, cursor=g0, lines=(line0,), current_line_index=0
+                )
+            ],
+            page_width_cols=20,
+            page_rows=5,
+            foreground="#ffffff",
+            background="#101820",
+        )
+        await pilot.pause(0.05)
+        first_bitmap = overlay.bitmaps[0]
+        assert first_bitmap is not None
+        first_id = next(img_id for action, img_id in events if action == "p")
+        events.clear()
+
+        # 光标跳转 g0 -> g1：paint 返回后、下一帧上屏前绝不能同步删除旧图或隐藏槽位。
+        overlay.paint(
+            [
+                PageSelectionRender(
+                    page=0, path=page_path, cursor=g1, lines=(line0,), current_line_index=0
+                )
+            ],
+            page_width_cols=20,
+            page_rows=5,
+            foreground="#ffffff",
+            background="#101820",
+        )
+        assert overlay.slots[0].display is True
+        assert not any(action == "d" for action, _ in events)
+
+        # 下一帧上屏后：先放置新图 (a=p)，再删除旧图 (a=d)，且旧位图已关闭释放。
+        await pilot.pause(0.05)
+        placed_idx = next(idx for idx, (action, _) in enumerate(events) if action == "p")
+        deleted_idx = next(
+            idx
+            for idx, (action, img_id) in enumerate(events)
+            if action == "d" and img_id == first_id
+        )
+        assert placed_idx < deleted_idx
+        with pytest.raises((ValueError, AttributeError)):
+            first_bitmap.getpixel((0, 0))
+
+        # 快速连续两次跳转（g1 -> g2 在同一帧前）同样不抢跑删图且最终释放全部旧位图。
+        second_bitmap = overlay.bitmaps[0]
+        assert second_bitmap is not None
+        second_id = events[placed_idx][1]
+        events.clear()
+
+        overlay.paint(
+            [
+                PageSelectionRender(
+                    page=0, path=page_path, cursor=g0, lines=(line0,), current_line_index=0
+                )
+            ],
+            page_width_cols=20,
+            page_rows=5,
+            foreground="#ffffff",
+            background="#101820",
+        )
+        mid_bitmap = overlay.bitmaps[0]
+        assert mid_bitmap is not None
+        overlay.paint(
+            [
+                PageSelectionRender(
+                    page=0, path=page_path, cursor=g2, lines=(line0,), current_line_index=0
+                )
+            ],
+            page_width_cols=20,
+            page_rows=5,
+            foreground="#ffffff",
+            background="#101820",
+        )
+        assert not any(action == "d" for action, _ in events)
+        await pilot.pause(0.05)
+        placed_idx2 = next(idx for idx, (action, _) in enumerate(events) if action == "p")
+        deleted_idx2 = next(
+            idx
+            for idx, (action, img_id) in enumerate(events)
+            if action == "d" and img_id == second_id
+        )
+        assert placed_idx2 < deleted_idx2
+        for stale_bmp in (second_bitmap, mid_bitmap):
+            with pytest.raises((ValueError, AttributeError)):
+                stale_bmp.getpixel((0, 0))
+
+        # 退出模式 clear() 也延迟到隐藏帧刷新后再删图；immediate=True 同步清空。
+        third_id = events[placed_idx2][1]
+        events.clear()
+        overlay.clear()
+        assert not overlay.active
+        assert not any(action == "d" for action, _ in events)
+        await pilot.pause(0.05)
+        assert ("d", third_id) in events
+
+
+def test_selection_overlay_caches_line_number_strip_on_horizontal_move_and_closes_on_clear(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """横向移动行号不变时应复用窄条带缓存；纵向换行时替换并关闭旧条带；clear 时全部关闭清空。"""
+    from PIL import ImageFont
+
+    page_path = tmp_path / "page-0.png"
+    PillowImage.new("RGBA", (220, 140), (0, 0, 0, 0)).save(page_path)
+
+    lines = (
+        SelectionLine(
+            index=0, page=0, top=10.0, bottom=34.0, start_glyph=0, end_glyph=2, left=48.0
+        ),
+        SelectionLine(
+            index=1, page=0, top=46.0, bottom=70.0, start_glyph=2, end_glyph=4, left=48.0
+        ),
+    )
+    g0 = _glyph(0, x=48.0, top=10.0, line_index=0)
+    g1 = _glyph(1, x=72.0, top=10.0, line_index=0)
+    g2 = _glyph(2, x=48.0, top=46.0, line_index=1)
+
+    font_loads = 0
+    original_load = ImageFont.load_default
+
+    def spy_load_default(*args: object, **kwargs: object) -> object:
+        nonlocal font_loads
+        font_loads += 1
+        return original_load(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ImageFont, "load_default", spy_load_default)
+
+    overlay = SelectionOverlay()
+    overlay.paint(
+        [
+            PageSelectionRender(
+                page=0, path=page_path, cursor=g0, lines=lines, current_line_index=0, font_size=20
+            )
+        ],
+        page_width_cols=28,
+        page_rows=9,
+        foreground="#f0f0f0",
+        background="#101820",
+    )
+    assert font_loads >= 1
+    first_strip = next(iter(overlay._line_number_cache.values()))
+    assert first_strip is not None
+    # 窄条带宽度远小于整页宽度 220。
+    assert first_strip.size[0] < 60
+    assert first_strip.size[1] == 140
+
+    # 横向移动 g0 -> g1（同一行）：命中条带缓存，不再重新加载字体绘制行号。
+    font_loads = 0
+    overlay.paint(
+        [
+            PageSelectionRender(
+                page=0, path=page_path, cursor=g1, lines=lines, current_line_index=0, font_size=20
+            )
+        ],
+        page_width_cols=28,
+        page_rows=9,
+        foreground="#f0f0f0",
+        background="#101820",
+    )
+    assert font_loads == 0
+    assert next(iter(overlay._line_number_cache.values())) is first_strip
+
+    # 纵向移动 g1 -> g2（换行）：重绘新条带并同步关闭旧条带位图。
+    overlay.paint(
+        [
+            PageSelectionRender(
+                page=0, path=page_path, cursor=g2, lines=lines, current_line_index=1, font_size=20
+            )
+        ],
+        page_width_cols=28,
+        page_rows=9,
+        foreground="#f0f0f0",
+        background="#101820",
+    )
+    assert font_loads >= 1
+    second_strip = next(iter(overlay._line_number_cache.values()))
+    assert second_strip is not None and second_strip is not first_strip
+    with pytest.raises((ValueError, AttributeError)):
+        first_strip.getpixel((0, 0))
+
+    # clear 后彻底关闭并清空条带缓存。
+    overlay.clear(immediate=True)
+    assert overlay._line_number_cache == {}
+    with pytest.raises((ValueError, AttributeError)):
+        second_strip.getpixel((0, 0))
+
+
+async def test_selection_overlay_same_geometry_update_skips_full_relayout_except_sixel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """非 Sixel 同几何同尺寸增量更新应仅触发 refresh(layout=False)；几何变化或 Sixel 走完整布局更新。"""
+    import textual_image.renderable.tgp as tgp_mod
+    import textual_image.widget as ti_widget
+    from textual.app import App, ComposeResult
+    from textual.containers import Vertical
+
+    from weread_cli.ui import selection_overlay as overlay_module
+
+    fake_cell = type("CellSize", (), {"width": 10, "height": 20})()
+    monkeypatch.setattr(tgp_mod, "_send_tgp_message", lambda **kwargs: None)
+    monkeypatch.setattr(tgp_mod, "get_cell_size", lambda: fake_cell)
+    monkeypatch.setattr(ti_widget._base, "get_cell_size", lambda: fake_cell)
+    monkeypatch.setattr(overlay_module, "Image", ti_widget.TGPImage)
+
+    page_path = tmp_path / "page-0.png"
+    PillowImage.new("RGBA", (200, 100), (0, 0, 0, 0)).save(page_path)
+    g0 = _glyph(0, x=20.0, top=10.0)
+    g1 = _glyph(1, x=44.0, top=10.0)
+    g2 = _glyph(2, x=68.0, top=10.0)
+
+    overlay = SelectionOverlay()
+
+    class _OverlayApp(App[None]):
+        def compose(self) -> ComposeResult:
+            yield Vertical(*overlay.slots)
+
+    async with _OverlayApp().run_test(size=(40, 10)) as pilot:
+        overlay.paint(
+            [PageSelectionRender(page=0, path=page_path, cursor=g0, offset=(2, 1))],
+            page_width_cols=20,
+            page_rows=5,
+            foreground="#ffffff",
+            background="#101820",
+        )
+        await pilot.pause(0.03)
+
+        slot = overlay.slots[0]
+        refresh_layouts: list[bool] = []
+        original_refresh = slot.refresh
+
+        def spy_refresh(*args: object, layout: bool = False, **kwargs: object) -> object:
+            refresh_layouts.append(layout)
+            return original_refresh(*args, layout=layout, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(slot, "refresh", spy_refresh)
+
+        # 1. 同几何、同像素尺寸更新：跳过 layout=True，仅局部重绘 layout=False。
+        overlay.paint(
+            [PageSelectionRender(page=0, path=page_path, cursor=g1, offset=(2, 1))],
+            page_width_cols=20,
+            page_rows=5,
+            foreground="#ffffff",
+            background="#101820",
+        )
+        assert refresh_layouts == [False]
+        await pilot.pause(0.03)
+
+        # 2. 偏移量变化：必须走完整布局更新 layout=True。
+        refresh_layouts.clear()
+        overlay.paint(
+            [PageSelectionRender(page=0, path=page_path, cursor=g2, offset=(4, 1))],
+            page_width_cols=20,
+            page_rows=5,
+            foreground="#ffffff",
+            background="#101820",
+        )
+        assert True in refresh_layouts
+        await pilot.pause(0.03)
+
+        # 3. Sixel 模式即使几何不变也走标准布局更新路径。
+        monkeypatch.setattr(overlay_module, "Image", ti_widget.SixelImage)
+        refresh_layouts.clear()
+        overlay.paint(
+            [PageSelectionRender(page=0, path=page_path, cursor=g0, offset=(4, 1))],
+            page_width_cols=20,
+            page_rows=5,
+            foreground="#ffffff",
+            background="#101820",
+        )
+        assert True in refresh_layouts
+        overlay.clear(immediate=True)
