@@ -43,8 +43,8 @@ from weread_cli.ui.graphics_screen import (
     GraphicsSessionOptions,
 )
 from weread_cli.ui.help_screen import HelpScreen
+from weread_cli.ui.keybindings import LOADING_BINDINGS
 from weread_cli.ui.loading import LoadingState
-from weread_cli.ui.navigation import LOADING_BINDINGS
 from weread_cli.ui.session_recovery import SessionExpired
 from weread_cli.ui.sync_notice import SyncNotice
 from weread_cli.ui.task_messages import MessageHost, report

@@ -402,3 +402,97 @@ def test_dual_page_spread_switch_page_cross_page_navigation_and_clamped_paragrap
     assert single_session.enter_cursor(snap_single)
     assert single_session.switch_page() is False
     assert single_session.cursor_index == 0
+
+
+def test_yank_word_motions_and_word_text_objects() -> None:
+    """验证 yw/ye/yb（含屏首空操作、屏末含末字与计数）以及 yiw/yaw（含尾随/前导空白回退）。"""
+    source = "<p>你好，世界！hello world.</p>"
+    prepared = prepare_document(source, "epub")
+    page_map, _ = _build_map(source, width=600, height=200, font_size=20.0)
+    snapshot = build_selection_snapshot(prepared, page_map, [(0, 0.0, 200.0)])
+
+    session = TextSelectionSession()
+    assert session.enter_cursor(snapshot)
+
+    # 屏首：yw 复制当前中文子句，2yw 含后续标点，ye 复制至词尾，yb 边界空操作，且均不移动光标。
+    assert session.yank_motion_text("w") == "你好"
+    assert session.yank_motion_text("w", count=2) == "你好，"
+    assert session.yank_motion_text("e") == "你好"
+    assert session.yank_motion_text("b") == ""
+    assert session.cursor_index == 0
+
+    # 移至 "hello" 的 'h'：yw 排他包含后续空格（停在 'w' 前），ye 仅含 "hello"，yiw/yaw 区分空格。
+    assert session.move_word_forward(4)
+    assert session.cursor_glyph is not None and session.cursor_glyph.text == "h"
+    assert session.yank_motion_text("w") == "hello "
+    assert session.yank_motion_text("w", count=2) == "hello world"
+    assert session.yank_motion_text("e") == "hello"
+    assert session.yank_motion_text("e", count=2) == "hello world"
+    assert session.yank_motion_text("b") == "！"
+    assert session.yank_word_text(around=False) == "hello"
+    assert session.yank_word_text(around=True) == "hello "
+
+    # 移至 "world" 中间的 'r'：yiw 扩展完整词，yaw 因右侧无空格回退吸收左侧空格。
+    assert session.move_word_forward(1)
+    assert session.move_horizontal(2)
+    assert session.cursor_glyph.text == "r"
+    assert session.yank_word_text(around=False) == "world"
+    assert session.yank_word_text(around=True) == " world"
+
+    # 移至末字 '.'：yw 到达可见屏末字时应包含末字自身。
+    assert session.move_line_end()
+    assert session.cursor_glyph.text == "."
+    assert session.yank_motion_text("w") == "."
+    assert session.yank_motion_text("e") == "."
+    assert session.yank_motion_text("b") == "world"
+
+
+def test_yank_char_line_viewport_goto_and_paragraph_motions() -> None:
+    """验证 y0/y$/yh/yl 字符级、yj/yk/ygg/yG/yH/yM/yL 整行级与 y{/y} 段级复制规则。"""
+    source = "<p>第一行甲乙</p><p>第二行丙丁</p><p>第三行戊己</p><p>第四行庚辛</p><p>第五行壬癸</p>"
+    prepared = prepare_document(source, "epub")
+    page_map, _ = _build_map(source, width=400, height=400, font_size=20.0)
+    snapshot = build_selection_snapshot(prepared, page_map, [(0, 0.0, 400.0)])
+    assert len(snapshot.lines) == 5
+
+    session = TextSelectionSession()
+    assert session.enter_cursor(snapshot)
+
+    # 屏首：y0/yh/y{ 均为空操作；yl/2yl/y$/yj/y} 正常工作。
+    assert session.yank_motion_text("0") == ""
+    assert session.yank_motion_text("h") == ""
+    assert session.yank_motion_text("{") == ""
+    assert session.yank_motion_text("l") == "第"
+    assert session.yank_motion_text("l", count=3) == "第一行"
+    assert session.yank_motion_text("$") == "第一行甲乙"
+    assert session.yank_motion_text("j") == "第一行甲乙\n第二行丙丁"
+    assert session.yank_motion_text("j", count=2) == "第一行甲乙\n第二行丙丁\n第三行戊己"
+    assert session.yank_motion_text("}") == "第一行甲乙"
+    assert session.yank_motion_text("}", count=2) == "第一行甲乙\n第二行丙丁"
+
+    # 移至第 3 行（索引 2）第 3 字「行」：验证反向/正向行内、整行与段级复制。
+    assert session.goto_line(3)
+    assert session.move_horizontal(2)
+    assert session.cursor_glyph is not None and session.cursor_glyph.text == "行"
+    assert session.yank_motion_text("0") == "第三"
+    assert session.yank_motion_text("$") == "行戊己"
+    assert session.yank_motion_text("h") == "三"
+    assert session.yank_motion_text("h", count=2) == "第三"
+    assert session.yank_motion_text("l", count=2) == "行戊"
+    assert session.yank_motion_text("k") == "第二行丙丁\n第三行戊己"
+    assert session.yank_motion_text("gg") == "第一行甲乙\n第二行丙丁\n第三行戊己"
+    assert session.yank_motion_text("gg", count=4, explicit_count=True) == "第三行戊己\n第四行庚辛"
+    assert session.yank_motion_text("G") == "第三行戊己\n第四行庚辛\n第五行壬癸"
+    assert session.yank_motion_text("G", count=2, explicit_count=True) == "第二行丙丁\n第三行戊己"
+    assert session.yank_motion_text("H") == "第一行甲乙\n第二行丙丁\n第三行戊己"
+    assert session.yank_motion_text("H", count=2) == "第二行丙丁\n第三行戊己"
+    assert session.yank_motion_text("M") == "第三行戊己"
+    assert session.yank_motion_text("L") == "第三行戊己\n第四行庚辛\n第五行壬癸"
+    assert session.yank_motion_text("L", count=2) == "第三行戊己\n第四行庚辛"
+    assert session.yank_motion_text("{") == "第三"
+    assert session.yank_motion_text("{", count=2) == "第二行丙丁\n第三"
+
+    # 末段：y} 钳制至可见屏末字时应包含末字自身。
+    assert session.goto_line(5)
+    assert session.move_horizontal(2)
+    assert session.yank_motion_text("}") == "行壬癸"

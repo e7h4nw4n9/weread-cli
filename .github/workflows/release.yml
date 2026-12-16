@@ -292,6 +292,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RELEASE_ID: ${{ needs.resolve-target.outputs.release_id }}
+          TARGET_TAG: ${{ needs.resolve-target.outputs.tag_name }}
           TARGET_VERSION: ${{ needs.resolve-target.outputs.version }}
           TARGET_SHA: ${{ needs.resolve-target.outputs.commit_sha }}
         run: |
@@ -347,22 +348,34 @@ jobs:
           else:
               updated_body = metadata_block
 
+          target_tag = os.environ["TARGET_TAG"]
           patch_payload = json.dumps(
-              {"target_commitish": commit_sha, "body": updated_body}, ensure_ascii=False
+              {
+                  "tag_name": target_tag,
+                  "target_commitish": commit_sha,
+                  "body": updated_body,
+              },
+              ensure_ascii=False,
           )
-          subprocess.check_output(
-              [
-                  "gh",
-                  "api",
-                  "--method",
-                  "PATCH",
-                  f"/repos/{repo}/releases/{release_id}",
-                  "--input",
-                  "-",
-              ],
-              input=patch_payload,
-              text=True,
+          patched = json.loads(
+              subprocess.check_output(
+                  [
+                      "gh",
+                      "api",
+                      "--method",
+                      "PATCH",
+                      f"/repos/{repo}/releases/{release_id}",
+                      "--input",
+                      "-",
+                  ],
+                  input=patch_payload,
+                  text=True,
+              )
           )
+          if patched.get("tag_name") != target_tag:
+              sys.exit(
+                  f"错误：更新 Draft Release 后 tag_name 异常（期望 {target_tag}，实际 {patched.get('tag_name')}）。"
+              )
 
           # 删除草稿内同名旧资产，保证失败重跑时安全续传
           existing_assets = json.loads(

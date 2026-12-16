@@ -23,14 +23,14 @@ from weread_cli.ui.app import WereadApp
 from weread_cli.ui.catalogue import CatalogueScreen
 from weread_cli.ui.graphics_screen import GraphicsScreen
 from weread_cli.ui.help_screen import HelpScreen
-from weread_cli.ui.library import LibraryScreen
-from weread_cli.ui.navigation import (
+from weread_cli.ui.keybindings import (
     CATALOGUE_BINDINGS,
     GRAPHICS_BINDINGS,
     LIBRARY_BINDINGS,
-    VimScroll,
     build_help_sections,
 )
+from weread_cli.ui.library import LibraryScreen
+from weread_cli.ui.navigation import VimScroll
 from weread_cli.ui.reader import ReaderScreen
 from weread_cli.ui.search import SearchBar
 from weread_cli.weread.chapter_protocol import encode_id
@@ -144,14 +144,14 @@ def test_build_help_sections_groups_four_modules_and_pins_current_module() -> No
     graphics_entries = {
         (entry.key, entry.description) for entry in sections_by_id["graphics"].entries
     }
-    assert ("h/←/b/PgUp", "上一页") in graphics_entries
+    assert ("h/←/PgUp", "上一页") in graphics_entries
     assert ("l/→/Space/PgDn", "下一页") in graphics_entries
     assert ("Shift+→", "增大字间距") in graphics_entries
     assert ("Shift+←", "减小字间距") in graphics_entries
     assert ("v", "光标定位") in graphics_entries
     assert ("Ctrl+v", "可视选区") in graphics_entries
     graphics_keys = " ".join(entry.key for entry in sections_by_id["graphics"].entries)
-    for token in ("Tab", "yy", "yip", "yap", "o / y", "0 / $"):
+    for token in ("Tab", "yy", "yiw", "yaw", "yip", "yap", "yw/ye/yb", "o / y", "0 / $"):
         assert token in graphics_keys
 
 

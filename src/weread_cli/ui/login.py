@@ -7,7 +7,7 @@ import httpx
 import qrcode  # type: ignore[import-untyped]  # 上游尚未提供类型标记。
 from PIL import Image as PILImage
 from textual.app import ComposeResult
-from textual.binding import Binding, BindingType
+from textual.binding import BindingType
 from textual.containers import CenterMiddle, Vertical
 from textual.geometry import Size
 from textual.screen import ModalScreen
@@ -20,6 +20,7 @@ from weread_cli.account.auth import LoginAttempt, LoginError
 from weread_cli.account.browser_identity import detect_browser_identity
 from weread_cli.account.credentials import Credentials
 from weread_cli.terminal.terminal import has_graphics_protocol, terminal_capabilities
+from weread_cli.ui.keybindings import LOGIN_BINDINGS
 from weread_cli.ui.loading import LoadingState
 from weread_cli.ui.task_messages import MessageHost, report
 
@@ -74,7 +75,7 @@ def qr_box_size(screen_size: Size, cell_width: int, cell_height: int) -> tuple[i
 class LoginScreen(ModalScreen[Credentials | None]):
     """居中弹窗显示受限尺寸二维码并管理本次登录的轮询生命周期。"""
 
-    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "cancel", "取消", priority=True)]
+    BINDINGS: ClassVar[list[BindingType]] = [*LOGIN_BINDINGS]
     DEFAULT_CSS = """
     LoginScreen { align: center middle; }
     LoginScreen CenterMiddle { width: 100%; height: 100%; }
@@ -263,7 +264,7 @@ class LoginScreen(ModalScreen[Credentials | None]):
 class ApiKeyScreen(ModalScreen[str | None]):
     """以居中自适应弹窗隐藏输入官方 API Key。"""
 
-    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "cancel", "取消", priority=True)]
+    BINDINGS: ClassVar[list[BindingType]] = [*LOGIN_BINDINGS]
     DEFAULT_CSS = """
     ApiKeyScreen { align: center middle; }
     ApiKeyScreen CenterMiddle { width: 100%; height: 100%; }

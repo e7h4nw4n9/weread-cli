@@ -168,11 +168,14 @@ async def test_reading_keys_turn_pages_without_cursor(
     for forward, backward in [
         ("l", "h"),
         ("right", "left"),
-        ("space", "b"),
+        ("space", "h"),
         ("pagedown", "pageup"),
     ]:
         await pilot.press(forward)
         await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+        assert screen.current_page == 1
+        await pilot.press("b")
+        await pilot.pause()
         assert screen.current_page == 1
         await pilot.press(backward)
         await asyncio.wait_for(app.workers.wait_for_complete(), 15)

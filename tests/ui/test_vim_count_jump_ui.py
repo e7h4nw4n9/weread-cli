@@ -13,8 +13,9 @@ from weread_cli.account.credentials import Credentials, CredentialStore
 from weread_cli.core.models import Chapter
 from weread_cli.ui.app import WereadApp
 from weread_cli.ui.catalogue import CatalogueScreen
+from weread_cli.ui.keybindings import build_help_sections
 from weread_cli.ui.library import LibraryScreen
-from weread_cli.ui.navigation import NavigationList, build_help_sections
+from weread_cli.ui.navigation import NavigationList
 from weread_cli.ui.search import SearchBar
 
 

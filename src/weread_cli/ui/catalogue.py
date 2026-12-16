@@ -12,7 +12,8 @@ from textual.widgets import Label, ListItem, ListView, Static
 from weread_cli.core.models import Chapter
 from weread_cli.ui.command_hint import CommandHint
 from weread_cli.ui.help_screen import HelpScreen
-from weread_cli.ui.navigation import CATALOGUE_BINDINGS, NavigationList
+from weread_cli.ui.keybindings import CATALOGUE_BINDINGS
+from weread_cli.ui.navigation import NavigationList
 from weread_cli.ui.search import SearchBar, matches_query
 from weread_cli.ui.task_messages import MessageHost
 

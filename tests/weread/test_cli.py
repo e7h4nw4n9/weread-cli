@@ -242,7 +242,9 @@ def test_successful_startup_is_silent(
     assert "环境检查通过" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("arguments", [["--help"], ["doctor", "--help"], ["logout", "--help"]])
+@pytest.mark.parametrize(
+    "arguments", [["--help"], ["doctor", "--help"], ["logout", "--help"], ["upgrade", "--help"]]
+)
 def test_commands_expose_log_level_help(arguments: list[str]) -> None:
     """根命令及子命令帮助均展示 --log-level 选项。"""
     result = CliRunner().invoke(cli_app, arguments, env=_CLI_ENV)
@@ -451,3 +453,165 @@ def test_default_launch_respects_config_log_level(
     assert observed_levels == ["info"]
     content = (tmp_path / ".local/state/weread-cli/weread.log").read_text()
     assert '"stage": "app.start"' in content
+
+
+def _fake_release(version_str: str = "0.2.0") -> object:
+    """构造测试用 ReleaseInfo 对象。"""
+    from weread_cli.core.upgrade import ReleaseAsset, ReleaseInfo
+
+    archive_name = f"weread-cli-{version_str}-macos-arm64.tar.gz"
+    return ReleaseInfo(
+        version=version_str,
+        tag_name=f"v{version_str}",
+        html_url=f"https://github.com/e7h4nw4n9/weread-cli/releases/tag/v{version_str}",
+        archive=ReleaseAsset(
+            name=archive_name,
+            download_url=f"https://github.com/e7h4nw4n9/weread-cli/releases/download/v{version_str}/{archive_name}",
+        ),
+        checksum=ReleaseAsset(
+            name=f"{archive_name}.sha256",
+            download_url=f"https://github.com/e7h4nw4n9/weread-cli/releases/download/v{version_str}/{archive_name}.sha256",
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("source", "target_version", "expected_snippets"),
+    [
+        ("bundle", "0.2.0", ["0.1.0", "0.2.0", "weread upgrade"]),
+        ("bundle", "0.1.0", ["0.1.0", "已是"]),
+        ("homebrew", "0.2.0", ["0.1.0", "0.2.0", "brew upgrade weread-cli"]),
+        ("source", "0.2.0", ["0.1.0", "0.2.0", "git pull && uv sync"]),
+    ],
+)
+def test_upgrade_check_reports_status_and_guidance_for_all_sources(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    target_version: str,
+    expected_snippets: list[str],
+) -> None:
+    """weread upgrade --check 在所有安装来源下均可只读查询并退出 0。"""
+    from weread_cli.core import upgrade as upgrade_mod
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(upgrade_mod, "detect_install_source", lambda **_kwargs: source)
+    monkeypatch.setattr(upgrade_mod, "installed_version", lambda: "0.1.0")
+    monkeypatch.setattr(
+        upgrade_mod, "fetch_release", lambda _target=None, **_kwargs: _fake_release(target_version)
+    )
+
+    result = CliRunner().invoke(
+        cli_app, ["upgrade", "--check", "--log-level", "info"], env=_CLI_ENV
+    )
+    assert result.exit_code == 0, result.output
+    for snippet in expected_snippets:
+        assert snippet in result.output
+    content = (tmp_path / ".local/state/weread-cli/weread.log").read_text()
+    assert '"stage": "upgrade.check"' in content
+
+
+@pytest.mark.parametrize(
+    ("source", "expected_guidance"),
+    [
+        ("homebrew", "brew upgrade weread-cli"),
+        ("source", "git pull && uv sync"),
+    ],
+)
+def test_upgrade_refuses_non_bundle_sources(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    expected_guidance: str,
+) -> None:
+    """homebrew 与 source 来源执行 weread upgrade 必须被拦截提示并退出 1。"""
+    from weread_cli.core import upgrade as upgrade_mod
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(upgrade_mod, "detect_install_source", lambda **_kwargs: source)
+
+    def fail_if_called(_target: str | None = None, **_kwargs: object) -> object:
+        raise AssertionError("非 bundle 来源在非 --check 模式下不应发起 GitHub API 请求")
+
+    monkeypatch.setattr(upgrade_mod, "fetch_release", fail_if_called)
+
+    result = CliRunner().invoke(cli_app, ["upgrade", "-y"], env=_CLI_ENV)
+    assert result.exit_code == 1
+    assert expected_guidance in result.output
+
+
+def test_upgrade_rejects_downgrade_and_is_idempotent_on_same_version(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """bundle 来源下目标版本低于当前版本必须拒绝退出 1，同版本幂等退出 0。"""
+    from weread_cli.core import upgrade as upgrade_mod
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(upgrade_mod, "detect_install_source", lambda **_kwargs: "bundle")
+    monkeypatch.setattr(upgrade_mod, "installed_version", lambda: "0.2.0")
+    monkeypatch.setattr(
+        upgrade_mod,
+        "fetch_release",
+        lambda target=None, **_kwargs: _fake_release(target or "0.2.0"),
+    )
+
+    downgrade = CliRunner().invoke(cli_app, ["upgrade", "--version", "0.1.0", "-y"], env=_CLI_ENV)
+    assert downgrade.exit_code == 1
+    assert "降级" in downgrade.output
+
+    same = CliRunner().invoke(cli_app, ["upgrade", "--version", "0.2.0", "-y"], env=_CLI_ENV)
+    assert same.exit_code == 0, same.output
+    assert "已是" in same.output
+
+
+@pytest.mark.parametrize(
+    ("args", "user_input", "should_install"),
+    [
+        (["upgrade", "-y", "--log-level", "info"], None, True),
+        (["upgrade", "--log-level", "info"], "y\n", True),
+        (["upgrade", "--log-level", "info"], "n\n", False),
+    ],
+)
+def test_upgrade_bundle_flow_with_yes_and_interactive_confirmation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    args: list[str],
+    user_input: str | None,
+    should_install: bool,
+) -> None:
+    """bundle 来源支持 -y 跳过确认以及交互式确认（同意执行、取消安全退出 0）。"""
+    from weread_cli.core import upgrade as upgrade_mod
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(upgrade_mod, "detect_install_source", lambda **_kwargs: "bundle")
+    monkeypatch.setattr(upgrade_mod, "installed_version", lambda: "0.1.0")
+    monkeypatch.setattr(
+        upgrade_mod, "fetch_release", lambda _target=None, **_kwargs: _fake_release("0.2.0")
+    )
+
+    calls: list[str] = []
+
+    def fake_download(release: object, dest_dir: Path, **_kwargs: object) -> Path:
+        calls.append("download")
+        archive = dest_dir / "weread-cli-0.2.0-macos-arm64.tar.gz"
+        archive.write_bytes(b"ok")
+        return archive
+
+    def fake_install(archive_path: Path, version_str: str, **_kwargs: object) -> None:
+        calls.append(f"install:{version_str}:{archive_path.exists()}")
+
+    monkeypatch.setattr(upgrade_mod, "download_and_verify_bundle", fake_download)
+    monkeypatch.setattr(upgrade_mod, "extract_and_install", fake_install)
+
+    result = CliRunner().invoke(cli_app, args, input=user_input, env=_CLI_ENV)
+    assert result.exit_code == 0, result.output
+    if should_install:
+        assert calls == ["download", "install:0.2.0:True"]
+        assert "0.1.0 -> 0.2.0" in result.output
+        content = (tmp_path / ".local/state/weread-cli/weread.log").read_text()
+        assert '"stage": "upgrade.start"' in content
+        assert '"stage": "upgrade.complete"' in content
+    else:
+        assert calls == []
+        assert "取消" in result.output

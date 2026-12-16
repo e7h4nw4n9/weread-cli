@@ -81,7 +81,7 @@ tar -xzf "weread-cli-${VERSION}-macos-arm64.tar.gz"
 
 ## 5. 正式发布
 
-确认本机验收记录中的提交 SHA 与归档 SHA-256 与 GitHub Draft Release 完全一致后，在 GitHub Releases 页面点击 **Publish release** 正式发布 `vX.Y.Z`。
+确认本机验收记录中的提交 SHA 与归档 SHA-256 与 GitHub Draft Release 完全一致后，在 GitHub Releases 草稿编辑页先核对左上角 Tag 为预期的 `vX.Y.Z`，再点击 **Publish release** 正式发布（或直接使用 `gh release edit "v${VERSION}" --draft=false` 发布）。
 
 > 已公开的 Release 资产严禁覆盖；若发布后发现问题，请通过新的修复 PR 走下一版本号（如 `0.1.1`）。
 

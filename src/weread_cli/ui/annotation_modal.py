@@ -5,11 +5,12 @@ from typing import ClassVar
 
 from textual import events
 from textual.app import ComposeResult
-from textual.binding import Binding, BindingType
+from textual.binding import BindingType
 from textual.containers import CenterMiddle, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Static
 
+from weread_cli.ui.keybindings import ANNOTATION_MODAL_BINDINGS
 from weread_cli.ui.navigation import VimScroll
 from weread_cli.ui.task_messages import MessageHost
 
@@ -17,10 +18,7 @@ from weread_cli.ui.task_messages import MessageHost
 class AnnotationModal(ModalScreen[None]):
     """以居中模态框展示单条弹窗注释，关闭后无缝返回图形阅读页。"""
 
-    BINDINGS: ClassVar[list[BindingType]] = [
-        Binding("escape", "close_modal", "关闭注释", priority=True),
-        Binding("q,enter", "close_modal", "关闭注释"),
-    ]
+    BINDINGS: ClassVar[list[BindingType]] = [*ANNOTATION_MODAL_BINDINGS]
 
     DEFAULT_CSS = """
     AnnotationModal { align: center middle; }
