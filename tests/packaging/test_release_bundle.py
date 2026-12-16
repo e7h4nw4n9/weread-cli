@@ -374,3 +374,13 @@ def test_install_and_uninstall_scripts_end_to_end_offline(tmp_path: Path) -> Non
     assert not (fake_home / ".local" / "share" / "weread-cli").exists()
     assert not cache_dir.exists()
     assert weread_bin.exists()
+
+
+def test_release_workflow_patch_preserves_tag_name() -> None:
+    """upload-draft-assets 更新 Draft Release 时必须显式传入并校验 tag_name，防止重置为 untagged。"""
+    workflow_text = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "TARGET_TAG: ${{ needs.resolve-target.outputs.tag_name }}" in workflow_text
+    assert '"tag_name": target_tag' in workflow_text
+    assert 'patched.get("tag_name") != target_tag' in workflow_text
