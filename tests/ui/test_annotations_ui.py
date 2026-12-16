@@ -225,11 +225,11 @@ async def test_repeated_annotation_popups_do_not_leak_kitty_storage_or_evict_boo
 
     from weread_cli.ui import annotation_overlay as ao_mod
     from weread_cli.ui import continuous_pages as cp_mod
-    from weread_cli.ui import cursor_overlay as co_mod
+    from weread_cli.ui import selection_overlay as so_mod
 
     monkeypatch.setattr(cp_mod, "Image", TGPImage)
     monkeypatch.setattr(ao_mod, "Image", TGPImage)
-    monkeypatch.setattr(co_mod, "Image", TGPImage)
+    monkeypatch.setattr(so_mod, "Image", TGPImage)
 
     # 严格复现 Ghostty 解析逻辑：仅 d='I' 且携带小写 i=<image_id> 才释放图像存储；超限按 FIFO 淘汰最老图像。
     storage_limit = 6

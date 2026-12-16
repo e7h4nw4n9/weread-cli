@@ -395,6 +395,8 @@ GRAPHICS_BINDINGS = [
     Binding("R,shift+r", "reset_layout", "还原默认排版", key_display="R"),
     Binding("c", "select_annotation", "选取注释"),
     Binding("ctrl+o,backspace", "jump_back", "返回原位置", key_display="Ctrl+o/Backspace"),
+    Binding("v", "enter_cursor_mode", "光标定位"),
+    Binding("ctrl+v", "enter_visual_mode", "可视选区", key_display="Ctrl+v"),
 ]
 
 GLOBAL_HELP_ENTRIES: tuple[HelpEntry, ...] = (

@@ -164,7 +164,7 @@ async def test_reading_keys_turn_pages_without_cursor(
     saved = store.load("reader", "1")
     await pilot.press("j", "k", "up", "down", "H", "L")
     assert screen.current_page == 0 and store.load("reader", "1") == saved
-    assert not screen.pages.cursor.widget.display
+    assert not screen.pages.selection_overlay.active
     for forward, backward in [
         ("l", "h"),
         ("right", "left"),
@@ -177,7 +177,7 @@ async def test_reading_keys_turn_pages_without_cursor(
         await pilot.press(backward)
         await asyncio.wait_for(app.workers.wait_for_complete(), 15)
         assert screen.current_page == 0
-    assert not screen.pages.cursor.widget.display
+    assert not screen.pages.selection_overlay.active
 
 
 async def test_mouse_scroll_is_ignored_on_reading_pages(

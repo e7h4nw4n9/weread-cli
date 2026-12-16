@@ -1,0 +1,316 @@
+"""验证图形阅读页单页光标定位、流式可视选区、剪贴板复制与状态流转闭环。"""
+
+import asyncio
+import json
+from pathlib import Path
+
+import httpx
+from support.fake_render_worker import FakeRenderWorker
+from textual.app import App
+from textual.notifications import SeverityLevel
+from textual.pilot import Pilot
+from textual.widgets import Static
+
+from weread_cli.account.account import AccountService
+from weread_cli.account.credentials import Credentials, CredentialStore
+from weread_cli.core.models import Book, Chapter, ChapterDocument
+from weread_cli.terminal.clipboard import ClipboardResult
+from weread_cli.terminal.terminal import TerminalCapabilities
+from weread_cli.ui.graphics_screen import (
+    GraphicsCallbacks,
+    GraphicsRenderOptions,
+    GraphicsScreen,
+)
+from weread_cli.weread.provider import WereadProvider
+
+
+class _RecordingApp(App[None]):
+    """记录界面通知文案与级别，用于端到端断言提示信息而不依赖超时计时。"""
+
+    def __init__(self) -> None:
+        """初始化空通知记录列表。"""
+        super().__init__()
+        self.notices: list[tuple[str, SeverityLevel]] = []
+
+    def notify(
+        self,
+        message: str,
+        *,
+        title: str = "",
+        severity: SeverityLevel = "information",
+        timeout: float | None = None,
+        markup: bool = True,
+    ) -> None:
+        """记录通知文本并继续沿用默认派发。"""
+        self.notices.append((message, severity))
+        super().notify(message, title=title, severity=severity, timeout=timeout, markup=markup)
+
+
+def _make_provider(tmp_path: Path) -> WereadProvider:
+    """构建隔离的本地 WereadProvider，不发起真实网络请求。"""
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            state = {
+                "reader": {
+                    "psvts": "state",
+                    "bookInfo": {"bookId": "1"},
+                    "currentChapter": {"chapterUid": 2},
+                }
+            }
+            return httpx.Response(
+                200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
+            )
+        return httpx.Response(200, json={})
+
+    account = AccountService(CredentialStore(), transport=httpx.MockTransport(respond))
+    return WereadProvider(Credentials(vid="reader", skey="session"), account.transport, tmp_path)
+
+
+async def _wait_for_ready(screen: GraphicsScreen, pilot: Pilot[None]) -> None:
+    """等待图形阅读页完成排版并显示首帧。"""
+
+    async def ready() -> None:
+        while screen.rendering or screen.picture.image is None or screen.displayed_frame is None:
+            await pilot.pause(0.02)
+
+    await asyncio.wait_for(ready(), timeout=10)
+
+
+def _status_text(screen: GraphicsScreen) -> str:
+    """读取顶部状态栏纯文本内容。"""
+    return str(screen.query_one("#graphics-status", Static).render())
+
+
+async def test_single_page_normal_mode_guards_and_cursor_navigation(tmp_path: Path) -> None:
+    """验证普通态翻页不变、j/k 静默、未就绪/纯图提示、光标移动与 curswant、边界钳制及未绑定键拦截。"""
+    provider = _make_provider(tmp_path)
+    # 1. 纯图片页按 v / Ctrl+v 提示无正文并停留在普通阅读态。
+    img_doc = ChapterDocument(
+        Book("reader", "1", "图集"),
+        Chapter("1", "封面"),
+        '<p><img src="cover.jpg"/></p>',
+        "epub",
+    )
+    app = _RecordingApp()
+    async with app.run_test(size=(80, 26)) as pilot:
+        img_screen = GraphicsScreen(
+            provider, img_doc, TerminalCapabilities(8, 16, True, "#ffffff", "#1e1e2e")
+        )
+        await app.push_screen(img_screen)
+        await _wait_for_ready(img_screen, pilot)
+
+        await pilot.press("v")
+        await pilot.pause()
+        assert not img_screen.selection_active
+        assert not img_screen.pages.selection_overlay.active
+        assert any(msg == "当前页面没有可复制的正文。" for msg, _ in app.notices)
+
+        app.notices.clear()
+        await pilot.press("ctrl+v")
+        await pilot.pause()
+        assert not img_screen.selection_active
+        assert any(msg == "当前页面没有可复制的正文。" for msg, _ in app.notices)
+
+    # 2. 排版未就绪时按 v / Ctrl+v 提示「正在加载书页，请稍候。」。
+    gate = asyncio.Event()
+
+    async def hold_paginate(job: dict[str, object]) -> None:
+        if job.get("action") == "paginate":
+            await gate.wait()
+
+    text_source = "<p>一二三四五六<br/>甲乙<br/>子丑寅卯辰巳</p>" + "".join(
+        f"<p>后续段落{i}：测试多页内容填充。</p>" for i in range(40)
+    )
+    doc = ChapterDocument(
+        Book("reader", "1", "测试书"), Chapter("2", "第一章"), text_source, "epub"
+    )
+    worker = FakeRenderWorker(on_request=hold_paginate)
+    app2 = _RecordingApp()
+    async with app2.run_test(size=(80, 26)) as pilot:
+        screen = GraphicsScreen(
+            provider,
+            doc,
+            TerminalCapabilities(8, 16, True, "#ffffff", "#1e1e2e"),
+            render=GraphicsRenderOptions(worker=worker),
+        )
+        await app2.push_screen(screen)
+        await pilot.pause(0.05)
+        await pilot.press("v")
+        await pilot.pause()
+        assert not screen.selection_active
+        assert any(msg == "正在加载书页，请稍候。" for msg, _ in app2.notices)
+
+        gate.set()
+        await _wait_for_ready(screen, pilot)
+        assert screen.session.page_count >= 2
+
+        # 普通态无光标，j/k/↑/↓ 不进入光标态，l/h 仍正常翻页。
+        await pilot.press("j", "k", "up", "down")
+        await pilot.pause()
+        assert not screen.selection_active
+        assert not screen.pages.selection_overlay.active
+        assert screen.current_page == 0
+
+        await pilot.press("l")
+        await asyncio.wait_for(app2.workers.wait_for_complete(), 10)
+        assert screen.current_page == 1
+        await pilot.press("h")
+        await asyncio.wait_for(app2.workers.wait_for_complete(), 10)
+        assert screen.current_page == 0
+
+        paginate_count_before = sum(1 for job in worker.jobs if job.get("action") == "paginate")
+
+        # 按 v 进入光标定位态：落在首字「一」、状态栏出现光标提示、覆层激活。
+        await pilot.press("v")
+        await pilot.pause()
+        assert screen.selection_active
+        assert screen.selection.mode == "cursor"
+        assert screen.selection.cursor_glyph is not None
+        assert screen.selection.cursor_glyph.text == "一"
+        assert screen.pages.selection_overlay.active
+        assert "光标定位" in _status_text(screen)
+
+        # 页首向左/向上严格钳制且不翻页。
+        await pilot.press("h", "left", "k", "up")
+        await pilot.pause()
+        assert screen.selection.cursor_glyph.text == "一"
+        assert screen.current_page == 0
+
+        # 向右 4 格至「五」，向下过短行「乙」再向下恢复列感至「辰」。
+        await pilot.press("l", "right", "l", "right")
+        await pilot.pause()
+        assert screen.selection.cursor_glyph.text == "五"
+        await pilot.press("j")
+        await pilot.pause()
+        assert screen.selection.cursor_glyph.text == "乙"
+        await pilot.press("down")
+        await pilot.pause()
+        assert screen.selection.cursor_glyph.text == "辰"
+
+        # 激活态下未绑定按键被吞掉，不触发翻页、目录、切章、注释或帮助。
+        await pilot.press("space", "t", "[", "]", "c", "?", "r", "y")
+        await pilot.pause()
+        assert app2.screen is screen
+        assert screen.current_page == 0
+        assert not screen.hint_active
+        assert screen.selection_active
+
+        # 持续向下与向右抵达当前单页末尾后严格钳制，不触发自动翻到下一页。
+        assert screen.selection.snapshot is not None
+        last_index = len(screen.selection.snapshot.glyphs) - 1
+        for _ in range(len(screen.selection.snapshot.lines) + 2):
+            await pilot.press("j")
+        for _ in range(40):
+            await pilot.press("l")
+        await pilot.pause()
+        assert screen.current_page == 0
+        assert screen.selection.cursor_index == last_index
+        await pilot.press("l", "right", "j", "down")
+        await pilot.pause()
+        assert screen.current_page == 0
+        assert screen.selection.cursor_index == last_index
+
+        # 移动与选区绝不触发任何 PDF 重排。
+        paginate_count_after = sum(1 for job in worker.jobs if job.get("action") == "paginate")
+        assert paginate_count_after == paginate_count_before
+
+        # 按 Esc / v / q 均能从光标定位态退回普通阅读态并彻底释放覆层位图。
+        for exit_key in ("escape", "v", "q"):
+            if not screen.selection_active:
+                await pilot.press("v")
+                await pilot.pause()
+                assert screen.selection_active
+            await pilot.press(exit_key)
+            await pilot.pause()
+            assert app2.screen is screen
+            assert not screen.selection_active
+            assert not screen.pages.selection_overlay.active
+            assert all(bitmap is None for bitmap in screen.pages.selection_overlay.bitmaps)
+            assert "光标定位" not in _status_text(screen)
+
+
+async def test_visual_selection_copy_loop_and_clipboard_failure_handling(tmp_path: Path) -> None:
+    """验证普通态直按 Ctrl+v 起选、Esc/Ctrl+v 回退光标、y 复制还原纯文本、成功提示退回普通态与失败报错。"""
+    provider = _make_provider(tmp_path)
+    source = (
+        '<p>春眠不觉晓<img class="qqreader-footnote" alt="注释" src="n.png"/>处处闻啼鸟</p>'
+        "<p>第一行<br/>第二行</p>"
+    )
+    doc = ChapterDocument(Book("reader", "1", "诗集"), Chapter("2", "春晓"), source, "epub")
+
+    copied: list[str] = []
+    next_result = ClipboardResult(ok=True, method="pbcopy")
+
+    def fake_clipboard(text: str) -> ClipboardResult:
+        copied.append(text)
+        return next_result
+
+    app = _RecordingApp()
+    async with app.run_test(size=(60, 26)) as pilot:
+        screen = GraphicsScreen(
+            provider,
+            doc,
+            TerminalCapabilities(8, 16, True, "#ffffff", "#1e1e2e"),
+            callbacks=GraphicsCallbacks(write_clipboard=fake_clipboard),
+        )
+        await app.push_screen(screen)
+        await _wait_for_ready(screen, pilot)
+
+        # 普通态直按 Ctrl+v 从首字一步进入可视选区。
+        await pilot.press("ctrl+v")
+        await pilot.pause()
+        assert screen.selection_active
+        assert str(screen.selection.mode) == "visual"
+        assert "可视选区" in _status_text(screen)
+        assert "已选 1 字" in _status_text(screen)
+
+        # 可视选区态下 q 与 v 被吞掉，不退出选区或屏幕。
+        await pilot.press("q", "v")
+        await pilot.pause()
+        assert app.screen is screen
+        assert str(screen.selection.mode) == "visual"
+
+        # 按 Ctrl+v 或 Esc 从可视选区退回光标定位态（保留光标，清除选区高亮）。
+        await pilot.press("ctrl+v")
+        await pilot.pause()
+        assert str(screen.selection.mode) == "cursor"
+        assert screen.selection.selection_range() is None
+
+        await pilot.press("ctrl+v")
+        await pilot.pause()
+        assert str(screen.selection.mode) == "visual"
+        await pilot.press("escape")
+        await pilot.pause()
+        assert str(screen.selection.mode) == "cursor"
+
+        # 再次按 Ctrl+v 起选并向下扩展至全页末尾，先模拟剪贴板失败确认报错且不伪报成功。
+        await pilot.press("ctrl+v")
+        for _ in range(25):
+            await pilot.press("l")
+        await pilot.pause()
+        expected_text = "春眠不觉晓处处闻啼鸟\n第一行\n第二行"
+        assert screen.selection.selected_text() == expected_text
+        assert f"已选 {len(expected_text)} 字" in _status_text(screen)
+
+        next_result = ClipboardResult(ok=False, method="none", error="模拟剪贴板失败")
+        app.notices.clear()
+        await pilot.press("y")
+        await pilot.pause()
+        assert copied == [expected_text]
+        assert str(screen.selection.mode) == "visual"
+        assert any(severity == "error" and "模拟剪贴板失败" in msg for msg, severity in app.notices)
+        assert not any("已复制" in msg for msg, _ in app.notices)
+
+        # 恢复剪贴板成功：按 y 复制并提示「已复制 N 字」、自动退回普通阅读态并彻底释放覆层位图。
+        copied.clear()
+        app.notices.clear()
+        next_result = ClipboardResult(ok=True, method="pbcopy")
+        await pilot.press("y")
+        await pilot.pause()
+        assert copied == [expected_text]
+        assert not screen.selection_active
+        assert not screen.pages.selection_overlay.active
+        assert all(bitmap is None for bitmap in screen.pages.selection_overlay.bitmaps)
+        assert any(msg == f"已复制 {len(expected_text)} 字" for msg, _ in app.notices)
+        assert "可视选区" not in _status_text(screen)

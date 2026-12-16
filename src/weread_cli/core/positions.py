@@ -24,10 +24,14 @@ class ContentAnchor:
 
 @dataclass(frozen=True)
 class SourceRun:
-    """text 与原始 source_spans 对应；图片使用一个对象占位字符。"""
+    """text 与原始 source_spans 对应；图片使用对象占位字符；其余字段仅用于选区文本还原，不影响正文版本。"""
 
     text: str
     source_spans: tuple[tuple[int, int], ...]
+    paragraph_id: int = 0
+    hard_breaks_before: int = 0
+    whitespace_before: bool = False
+    preserve_newlines: bool = False
 
 
 @dataclass(frozen=True)

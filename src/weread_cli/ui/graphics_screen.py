@@ -31,6 +31,11 @@ from weread_cli.reading.navigation import ChapterTarget, JumpOrigin
 from weread_cli.reading.reading_clock import ReadingClock
 from weread_cli.reading.reading_resume import ResumePoint
 from weread_cli.reading.source_positions import prepare_document
+from weread_cli.reading.text_selection import (
+    SelectionSnapshot,
+    TextSelectionSession,
+    build_selection_snapshot,
+)
 from weread_cli.rendering import graphics_render
 from weread_cli.rendering.graphics_render import (
     RenderError,
@@ -47,6 +52,7 @@ from weread_cli.rendering.page_layout import (
 from weread_cli.rendering.session_render_cache import SessionRenderWorkspace
 from weread_cli.storage.progress import ProgressStore
 from weread_cli.sync.position_sync import PositionSync
+from weread_cli.terminal.clipboard import ClipboardWriter, copy_to_clipboard
 from weread_cli.terminal.terminal import TerminalCapabilities, refresh_terminal_capabilities
 from weread_cli.ui.annotation_modal import AnnotationModal
 from weread_cli.ui.catalogue import CatalogueScreen
@@ -93,6 +99,7 @@ class GraphicsCallbacks:
     session_expired: Callable[[], None] | None = None
     catalogue_closed: Callable[[], None] | None = None
     reading_ready: Callable[[], None] | None = None
+    write_clipboard: ClipboardWriter | None = None
 
 
 @dataclass(frozen=True)
@@ -207,8 +214,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         self.visible_characters = 0
         self.has_displayed_content = False
         self.pending_scroll_anchor: ContentAnchor | None = None
-        self.cursor_anchor: ContentAnchor | None = None
-        self.pending_cursor_anchor: ContentAnchor | None = None
+        self.write_clipboard: ClipboardWriter = callback_opts.write_clipboard or copy_to_clipboard
+        self.selection = TextSelectionSession()
         self.target_page = 0
         self.current_page = 0
         self.reading_anchor: ContentAnchor | None = None
@@ -269,6 +276,11 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         self.annotations = AnnotationNavigator()
         self._pending_jump_display = False
         self._pending_return_anchor: ContentAnchor | None = None
+
+    @property
+    def selection_active(self) -> bool:
+        """当前是否处于光标定位态或可视选区态。"""
+        return self.selection.active
 
     @property
     def hint_active(self) -> bool:
@@ -440,6 +452,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         if not self._can_render():
             return
         self._cancel_background_prerender()
+        self.exit_selection_mode(refresh_status=False)
         self.exit_hint_mode()
         if self.pages.user_scroll_pending and self.pending_scroll_anchor is None:
             lines = self.pages.lines_at(self.pages.target_row)
@@ -765,7 +778,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             text = f"{self.document.chapter.title} · {page_label}"
         else:
             text = self.document.chapter.title
-        text += self.annotations.status_suffix()
+        selection_suffix = self.selection.status_suffix()
+        text += selection_suffix if selection_suffix else self.annotations.status_suffix()
         status.update(text)
         show_debug = (
             bool(getattr(self.app, "debug_mode", False)) and self.reading_time_status is not None
@@ -1012,21 +1026,18 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 image = message.readable_images[0]
                 anchor = ContentAnchor(image.run_id, image.start, self.session.page_map.revision)
             if message.remember:
-                # 滚轮与键盘滚动均接管尚未完成的字符定位，并退出注释选取模式。
-                self.pending_cursor_anchor = None
+                # 滚轮与键盘滚动均退出选区及注释选取模式。
                 self._pending_jump_display = False
                 self._pending_return_anchor = None
+                if self.selection_active:
+                    self.exit_selection_mode(refresh_status=False)
                 if self.hint_active:
                     self.exit_hint_mode(refresh_status=False)
             if message.rolled_back:
                 self.pending_scroll_anchor = None
-                self.pending_cursor_anchor = None
                 self._pending_jump_display = False
                 self._pending_return_anchor = None
                 self.reading_anchor = self.saved_progress.anchor if self.saved_progress else anchor
-            elif self.pending_cursor_anchor is not None:
-                # 等待目标字素真正显示，不让同时到达的滚动帧覆盖光标目标。
-                pass
             elif message.remember and not self.rendering and anchor is not None:
                 self.reading_anchor = anchor
                 self.position_notice = ""
@@ -1062,14 +1073,6 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                     self.save_position()
                 self.pages.user_scroll_pending = False
                 self.pending_scroll_anchor = None
-            self.pages.cursor.clear()
-            if (
-                self.pending_cursor_anchor is not None
-                and self.cursor_anchor == self.pending_cursor_anchor
-                and self.pages.cursor.widget.display
-            ):
-                self.save_position()
-                self.pending_cursor_anchor = None
             if not self.has_displayed_content and (message.lines or message.readable_images):
                 self.has_displayed_content = True
                 self._record_last_opened()
@@ -1097,53 +1100,6 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         except sqlite3.Error as error:
             failure("progress.last_opened", error, book_id=self.document.book.book_id)
 
-    def refresh_cursor(self) -> None:
-        """按当前源锚点更新覆盖层；非文字页不伪造字符停靠点。"""
-        mapping = self.session.page_map
-        if mapping is None:
-            return
-        cell = mapping.character_for(self.reading_anchor) if self.reading_anchor else None
-        if self.pending_cursor_anchor is not None and (
-            cell is None or not self.pages.character_visible(cell)
-        ):
-            self.pages.paint_cursor(None, self.capabilities.foreground)
-            return
-        if cell is None or not self.pages.character_visible(cell):
-            cell = next(
-                (
-                    character
-                    for character in mapping.characters
-                    if self.pages.character_visible(character)
-                ),
-                None,
-            )
-        shown = self.pages.paint_cursor(cell, self.capabilities.foreground)
-        self.cursor_anchor = cell.anchor if cell is not None and shown else None
-
-    def action_cursor(self, offset: int) -> None:
-        """按 offset 移动一个原生字素，越过布局页时自动显示端点，不触发重排。"""
-        mapping = self.session.page_map
-        if self.rendering or mapping is None:
-            self.notify("正在排版，请稍候。")
-            return
-        if self.pages.user_scroll_pending:
-            lines = self.pages.lines_at(self.pages.target_row)
-            if lines:
-                cell = mapping.character_for(lines[0].anchor)
-                self.cursor_anchor = cell.anchor if cell else None
-        target = (
-            mapping.adjacent_character(self.cursor_anchor, offset) if self.cursor_anchor else None
-        )
-        if target is None:
-            self.notify("当前没有可继续移动的文字。")
-            return
-        self.pending_scroll_anchor = None
-        self._cancel_background_prerender()
-        self.cursor_anchor = self.reading_anchor = self.pending_cursor_anchor = target.anchor
-        if self.pages.cursor_to(target, self.capabilities.foreground):
-            self.save_position()
-            self.pending_cursor_anchor = None
-
     def move_page(self, offset: int) -> None:
         """按 offset 翻页（双页模式按整对开翻动）；只有边界画面已显示且没有待显示目标时才切章。"""
         if self.chapter_requested:
@@ -1156,7 +1112,6 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         total_spreads = self.pages.spread_count(self.session.page_count)
         target_spread = self.pages.target_row // self.pages.page_rows + offset
         if 0 <= target_spread < total_spreads:
-            self.pending_cursor_anchor = None
             self.target_page = min(target_spread * columns, self.session.page_count - 1)
             self.pages.move(target_spread * self.pages.page_rows - self.pages.target_row)
         else:
@@ -1190,7 +1145,6 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             if self.pages.page_columns == 2:
                 self.move_page(1)
                 return
-            self.pending_cursor_anchor = None
             self.pages.move(1)
 
     def action_line_up(self) -> None:
@@ -1199,7 +1153,6 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             if self.pages.page_columns == 2:
                 self.move_page(-1)
                 return
-            self.pending_cursor_anchor = None
             self.pages.move(-1)
 
     def action_catalogue(self) -> None:
@@ -1288,6 +1241,120 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             return ContentAnchor(images[0].run_id, images[0].start, self.session.page_map.revision)
         return self.reading_anchor
 
+    def _is_page_ready_for_overlay(self) -> bool:
+        """判断当前书页是否已完成排版与首帧绘制，可安全叠加交互覆层。"""
+        return not (
+            self.rendering
+            or self.session.page_map is None
+            or not self.pages.page_rows
+            or self.pages.displayed_row != self.pages.target_row
+            or self.displayed_frame is None
+        )
+
+    def _build_selection_snapshot(self) -> SelectionSnapshot | None:
+        """按当前可见屏切片构建不可变选区快照；单页模式下严格限定于当前 1 个布局页。"""
+        if self.session.page_map is None:
+            return None
+        slices = self.pages.viewport_slices(self.pages.displayed_row)
+        if self.pages.page_columns == 1:
+            slices = [item for item in slices if item[0] == self.current_page]
+        return build_selection_snapshot(self.prepared, self.session.page_map, slices)
+
+    def _paint_selection(self) -> None:
+        """按当前选区状态在统一覆层上绘制反色块状光标与连续流式选区高亮。"""
+        if not self.selection.active or self.selection.snapshot is None:
+            self.pages.selection_overlay.clear()
+            return
+        self.pages.show_selection(
+            pages=self.selection.snapshot.pages,
+            cursor=self.selection.cursor_glyph,
+            selected_glyphs=self.selection.selected_glyphs(),
+            foreground=self.capabilities.foreground,
+            background=self.capabilities.background,
+        )
+
+    def exit_selection_mode(self, *, refresh_status: bool = True) -> None:
+        """退出光标定位或可视选区模式并彻底释放覆层位图，refresh_status 控制是否立即更新顶部状态行。"""
+        was_active = self.selection.exit()
+        self.pages.selection_overlay.clear()
+        if was_active and refresh_status:
+            self.update_status()
+
+    def _enter_selection(self, *, visual: bool) -> None:
+        """进入光标定位态（visual=False）或从首字直接进入可视选区态（visual=True）。"""
+        if not self._is_page_ready_for_overlay():
+            self.notify("正在加载书页，请稍候。")
+            return
+        snapshot = self._build_selection_snapshot()
+        if snapshot is None or not snapshot.glyphs:
+            self.notify("当前页面没有可复制的正文。")
+            return
+        if self.hint_active:
+            self.exit_hint_mode(refresh_status=False)
+        entered = (
+            self.selection.enter_visual(snapshot)
+            if visual
+            else self.selection.enter_cursor(snapshot)
+        )
+        if not entered:
+            self.notify("当前页面没有可复制的正文。")
+            return
+        self._paint_selection()
+        if self.reading_clock is not None:
+            self.reading_clock.activity()
+        self.update_status()
+
+    def action_enter_cursor_mode(self) -> None:
+        """按 v 进入单页光标定位态，默认落于当前可见屏首字。"""
+        self._enter_selection(visual=False)
+
+    def action_enter_visual_mode(self) -> None:
+        """按 Ctrl+v 从当前可见屏首字直接进入可视选区态。"""
+        self._enter_selection(visual=True)
+
+    def _copy_current_selection(self) -> None:
+        """提取当前可视选区纯文本并写入系统剪贴板；成功后提示字数并退出回普通阅读态。"""
+        text = self.selection.selected_text()
+        result = self.write_clipboard(text)
+        if result.ok:
+            self.exit_selection_mode(refresh_status=True)
+            self.notify(f"已复制 {len(text)} 字")
+        else:
+            self.notify(result.error or "写入剪贴板失败。", severity="error")
+
+    def _handle_selection_key(self, key: str) -> None:
+        """处理光标定位态与可视选区态的按键，其余未绑定按键均静默吞掉以防误触。"""
+        if key in ("h", "left"):
+            changed = self.selection.move_horizontal(-1)
+        elif key in ("l", "right"):
+            changed = self.selection.move_horizontal(1)
+        elif key in ("j", "down"):
+            changed = self.selection.move_vertical(1)
+        elif key in ("k", "up"):
+            changed = self.selection.move_vertical(-1)
+        elif self.selection.mode == "cursor":
+            if key == "ctrl+v":
+                changed = self.selection.enter_visual()
+            elif key in ("escape", "v", "q"):
+                self.exit_selection_mode(refresh_status=True)
+                return
+            else:
+                return
+        else:
+            if key in ("escape", "ctrl+v"):
+                changed = self.selection.exit_to_cursor()
+            elif key == "y":
+                self._copy_current_selection()
+                return
+            else:
+                return
+
+        if self.reading_clock is not None:
+            self.reading_clock.activity()
+        if changed:
+            self._paint_selection()
+            self.update_status()
+
     def _paint_active_hints(self, targets: Sequence[tuple[str, Annotation]]) -> None:
         """进入选取模式时一次性在当前可见页按当前正文显示字号绘制全部注释角标。"""
         self.pages.show_hints(
@@ -1306,17 +1373,14 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
 
     def action_select_annotation(self) -> None:
         """按 c 进入注释选取模式，在当前视口内为有效可交互注释绘制角标。"""
-        if (
-            self.rendering
-            or self.session.page_map is None
-            or not self.pages.page_rows
-            or self.pages.displayed_row != self.pages.target_row
-            or self.displayed_frame is None
-        ):
+        if not self._is_page_ready_for_overlay():
             self.notify("正在加载书页，请稍候。")
             return
+        if self.selection_active:
+            self.exit_selection_mode(refresh_status=False)
         if self.hint_active:
             return
+        assert self.session.page_map is not None
         visible = self.pages.annotations_at(self.pages.displayed_row)
         visible_page_indices = set(
             self.pages.visible_pages(
@@ -1416,7 +1480,12 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         self._dispatch_jump(result.target_row, return_anchor=result.return_anchor)
 
     def on_key(self, event: events.Key) -> None:
-        """注释选取模式激活时拦截全部按键，避免字母输入误触发翻页、切章或退出。"""
+        """光标定位/可视选区态与注释选取模式激活时全权拦截按键，防止误触发翻页、切章或退出。"""
+        if self.selection_active:
+            event.stop()
+            event.prevent_default()
+            self._handle_selection_key(event.key)
+            return
         result = self.annotations.handle_key(event.key, event.character)
         if not result.handled:
             return
@@ -1438,6 +1507,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
     async def on_unmount(self) -> None:
         """清理终端图像、原生子进程及当前会话的临时文件。"""
         self._cancel_background_prerender()
+        self.exit_selection_mode(refresh_status=False)
         self.pages.hint_overlay.clear()
         self.annotations.reset()
         if self.reading_clock is not None:
