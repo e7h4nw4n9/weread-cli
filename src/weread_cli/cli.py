@@ -8,6 +8,7 @@ from weread_cli.terminal.startup import TerminalProbe
 
 if TYPE_CHECKING:
     from weread_cli.core.config import ConfigLoadResult, RenderProtocolMode
+    from weread_cli.core.upgrade import InstallSource
 
 app = typer.Typer(invoke_without_command=True, help="微信读书终端阅读器")
 
@@ -210,6 +211,104 @@ def logout(
         raise typer.Exit(1) from None
     info("account.logout", source="cli")
     typer.echo("已清除登录，下次启动请重新扫码。")
+
+
+def _upgrade_guidance(source: "InstallSource") -> str:
+    """按安装来源 source 返回对应的升级命令提示。"""
+    if source == "homebrew":
+        return "当前通过 Homebrew 安装，请运行：brew upgrade weread-cli"
+    if source == "source":
+        return "当前为源码运行模式，请运行：git pull && uv sync"
+    return "运行 weread upgrade 即可执行升级。"
+
+
+@app.command()
+def upgrade(
+    context: typer.Context,
+    check: bool = typer.Option(False, "--check", help="仅检查版本更新，不下载或安装"),
+    target_version: str | None = typer.Option(
+        None, "--version", help="指定目标已发布版本号（仅支持高于当前版本）"
+    ),
+    yes: bool = typer.Option(False, "--yes", "-y", help="跳过确认提示直接执行升级"),
+    log_level: str | None = typer.Option(
+        None, "--log-level", help="设置日志等级（error/warning/info/debug）"
+    ),
+) -> None:
+    """检查或升级到 GitHub Releases 已发布的更高正式版本（仅离线安装包支持原地自升级）。"""
+    import tempfile
+    from pathlib import Path
+
+    from weread_cli.core import upgrade as upgrade_mod
+    from weread_cli.core.diagnostics import failure, info
+
+    _subcommand_logging(context, log_level)
+
+    source = upgrade_mod.detect_install_source()
+    if not check and source != "bundle":
+        typer.echo(_upgrade_guidance(source), err=True)
+        raise typer.Exit(1)
+
+    try:
+        current = upgrade_mod.installed_version()
+        current_tuple = upgrade_mod.parse_semver(current)
+        release = upgrade_mod.fetch_release(target_version)
+        target_tuple = upgrade_mod.parse_semver(release.version)
+    except upgrade_mod.UpgradeError as error:
+        failure("upgrade", error)
+        typer.echo(str(error), err=True)
+        raise typer.Exit(1) from None
+
+    info(
+        "upgrade.check",
+        source=source,
+        current_version=current,
+        target_version=release.version,
+        check_only=check,
+    )
+
+    if check:
+        label = "目标正式版" if target_version is not None else "最新正式版"
+        typer.echo(f"当前版本：{current}")
+        typer.echo(f"{label}：{release.version}（{release.tag_name}）")
+        if target_tuple == current_tuple:
+            typer.echo(f"当前已是版本 {current}，无需升级。")
+        elif target_tuple < current_tuple:
+            typer.echo(f"目标版本 {release.version} 低于当前版本 {current}（不支持降级）。")
+        else:
+            typer.echo(f"发现可用更新：{current} -> {release.version}")
+        if target_tuple > current_tuple or source != "bundle":
+            typer.echo(_upgrade_guidance(source))
+        return
+
+    if target_tuple == current_tuple:
+        typer.echo(f"当前已是版本 {current}，无需升级。")
+        return
+
+    if target_tuple < current_tuple:
+        typer.echo(
+            f"不支持降级：当前版本 {current} 高于目标版本 {release.version}。",
+            err=True,
+        )
+        raise typer.Exit(1)
+
+    if not yes:
+        typer.echo(f"即将升级 weread-cli：{current} -> {release.version}")
+        if not typer.confirm("确认执行升级？", default=False):
+            typer.echo("已取消升级。")
+            return
+
+    info("upgrade.start", current_version=current, target_version=release.version)
+    try:
+        with tempfile.TemporaryDirectory(prefix="weread-upgrade-") as tmp_dir:
+            archive_path = upgrade_mod.download_and_verify_bundle(release, Path(tmp_dir))
+            upgrade_mod.extract_and_install(archive_path, release.version)
+    except upgrade_mod.UpgradeError as error:
+        failure("upgrade", error)
+        typer.echo(str(error), err=True)
+        raise typer.Exit(1) from None
+
+    info("upgrade.complete", previous_version=current, target_version=release.version)
+    typer.echo(f"升级完成：weread-cli {current} -> {release.version}")
 
 
 def main() -> None:

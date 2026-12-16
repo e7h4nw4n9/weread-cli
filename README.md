@@ -36,7 +36,7 @@ weread doctor
 weread
 ```
 
-- **升级**：下载新版本归档并重新运行 `./install.sh`，本地进度、缓存与凭据自动保留。
+- **升级**：运行 `weread upgrade`（支持 `--check` 仅检查更新、`--version X.Y.Z` 指定更高版本、`-y` 跳过确认），也可手动下载新版本归档并重新运行 `./install.sh`，本地进度、缓存与凭据自动保留。
 - **卸载**：运行 `~/.local/share/weread-cli/uninstall.sh`（如需一并清理本地数据，可先执行 `weread logout` 再加 `--purge-data` 参数）。
 
 ### 方式二：源码运行
@@ -49,7 +49,7 @@ uv run weread doctor
 uv run weread
 ```
 
-常用子命令：`weread --help`、`weread --version`、`weread doctor`、`weread logout`。
+常用子命令：`weread --help`、`weread --version`、`weread doctor`、`weread upgrade`、`weread upgrade --check`、`weread logout`。
 
 ## 本地配置
 
