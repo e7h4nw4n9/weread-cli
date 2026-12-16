@@ -6,10 +6,33 @@ from pathlib import Path
 import httpx
 import pytest
 from support.ui_harness import RecoveryServer, open_page, sync_app
+from textual.screen import Screen
 
+from weread_cli.ui.app import WereadApp
 from weread_cli.ui.graphics_screen import GraphicsScreen
 from weread_cli.ui.library import LibraryScreen
 from weread_cli.ui.login import LoginScreen
+
+
+def _repeat_recovery_settled(app: WereadApp) -> bool:
+    """判断扫码拿到新会话后，持续失效触发的二次恢复也已收口回默认登录入口。"""
+    return (
+        app.account.credentials.skey == "fresh-session"
+        and app.account.web_status == "已失效"
+        and len(app.screen_stack) == 1
+        and not app.recovery_loading
+    )
+
+
+def _trigger_session_expiry(server: RecoveryServer, screen: GraphicsScreen) -> None:
+    """令 server 会话失效并清空 screen 本地图片资源缓存，迫使重排触发真实请求失效。"""
+    server.expired = True
+    assert screen.resources is not None
+    for path in screen.resources.paths.values():
+        path.unlink()
+    screen.resources = None
+    screen.stylesheet = None
+    screen.start_render()
 
 
 @pytest.mark.parametrize("mode", ["same", "different", "cancel", "repeat"])
@@ -29,13 +52,7 @@ async def test_session_recovery_preserves_position_and_has_no_login_loop(
         assert screen.letter_spacing_scale == 1.2
         saved = store.load("reader", "1")
         assert saved is not None
-        server.expired = True
-        assert screen.resources is not None
-        for path in screen.resources.paths.values():
-            path.unlink()
-        screen.resources = None
-        screen.stylesheet = None
-        screen.start_render()
+        _trigger_session_expiry(server, screen)
         async with asyncio.timeout(20):
             while server.scans == 0:
                 await pilot.pause(0.02)
@@ -48,8 +65,10 @@ async def test_session_recovery_preserves_position_and_has_no_login_loop(
                 server.cancel = False
                 await pilot.click("#login")
             if mode == "repeat":
-                while len(app.screen_stack) > 1 or app.recovery_loading:
+                while not _repeat_recovery_settled(app):
                     await pilot.pause(0.02)
+                assert app.account.credentials.skey == "fresh-session"
+                assert app.account.web_status == "已失效"
                 assert app.recovery is not None and server.scans == 1
             elif mode == "different":
                 while not isinstance(app.screen, LibraryScreen) or app.recovery is not None:
@@ -160,19 +179,49 @@ async def test_repeat_session_expiry_not_dropped_before_refresh(
             return True
 
         monkeypatch.setattr(app, "call_after_refresh", defer_refresh)
-        server.expired = True
-        assert screen.resources is not None
-        for path in screen.resources.paths.values():
-            path.unlink()
-        screen.resources = None
-        screen.stylesheet = None
-        screen.start_render()
+        _trigger_session_expiry(server, screen)
         async with asyncio.timeout(5):
             while server.scans == 0:
                 await pilot.pause(0.02)
-            while len(app.screen_stack) > 1 or app.recovery_loading:
+            while not _repeat_recovery_settled(app):
                 await pilot.pause(0.02)
         assert len(app.screen_stack) == 1
         assert not app.recovery_loading
+        assert app.account.credentials.skey == "fresh-session"
+        assert app.account.web_status == "已失效"
         assert app.recovery is not None
         assert server.scans == 1
+
+
+async def test_app_shutdown_during_finish_login_does_not_fail_with_no_matches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """登录收尾恰逢应用开始关闭且默认屏幕节点已卸载时，不应抛出 NoMatches。"""
+    apikey_entered = asyncio.Event()
+    shutdown_started = asyncio.Event()
+    default_screen_holder: list[Screen[object]] = []
+
+    class ShutdownRaceServer(RecoveryServer):
+        """在扫码后 apikeyGet 边界等待应用进入关闭并卸载 #app-loading 后放行响应。"""
+
+        async def respond(self, request: httpx.Request) -> httpx.Response:
+            """复现 finish_login 在 _close_all 拆完默认屏幕节点后醒来的关闭期竞态。"""
+            if self.scans > 0 and request.url.path.endswith("apikeyGet"):
+                apikey_entered.set()
+                await shutdown_started.wait()
+                default_screen = default_screen_holder[0]
+                async with asyncio.timeout(5):
+                    while default_screen.is_attached and list(default_screen.query("#app-loading")):
+                        await asyncio.sleep(0)
+            return await super().respond(request)
+
+    server = ShutdownRaceServer("reader", repeat=True)
+    async with sync_app(tmp_path, monkeypatch, server) as (app, pilot, _store):
+        default_screen_holder.append(app.screen_stack[0])
+        screen = await open_page(app, pilot)
+        _trigger_session_expiry(server, screen)
+        async with asyncio.timeout(5):
+            await apikey_entered.wait()
+        shutdown_started.set()
+    # 确认 accept_login 已完整保存新会话并真正经过 finish_login 的关闭态守卫，而非中途被取消。
+    assert app.account.credentials.skey == "fresh-session"

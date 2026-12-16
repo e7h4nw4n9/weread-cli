@@ -232,6 +232,9 @@ class WereadApp(App[None]):
 
     def update_account(self) -> None:
         """居中显示必要操作指引，--debug 模式下将两项账号状态写入底部状态栏。"""
+        # Textual 关闭期先卸载默认屏幕节点再取消 worker，避免滞后回调查询已卸载控件抛出 NoMatches。
+        if not self.is_running:
+            return
         account = self.account
         if account.store.warning and account.store.warning != self.account_warning:
             self.account_warning = account.store.warning
@@ -266,11 +269,16 @@ class WereadApp(App[None]):
 
     def set_account_busy(self, busy: bool) -> None:
         """busy 为真时禁止再次扫码或补 Key，避免验证/保存期间发生并发账号修改。"""
+        if not self.is_running:
+            return
         self.query_one("#login", Button).disabled = busy
         self.query_one("#set-api-key", Button).disabled = busy
 
     def route_account(self, *, scan_if_missing: bool = False) -> None:
         """scan_if_missing 仅在首次恢复时自动扫码；后续失败保留操作入口，避免循环。"""
+        # 应用进入关闭态后不再更新默认屏或继续压入新页面/恢复任务。
+        if not self.is_running:
+            return
         self.update_account()
         web_missing = self.account.web_status in ("未提供", "已失效")
         if web_missing:
@@ -318,17 +326,21 @@ class WereadApp(App[None]):
 
     async def on_library_screen_key_required(self) -> None:
         """书架收到凭据失效信号（网页会话或 API Key 失效）时返回凭据修复流程，无需退出应用。"""
-        if self.recovery_loading:
+        if self.recovery_loading or not self.is_running:
             return
         if isinstance(self.screen, LibraryScreen):
             library = self.screen
             await self.exit_sync_queue.cancel_all()
-            await self.pop_screen()
+            if self.is_running and self.screen is library:
+                await self.pop_screen()
             await library.provider.aclose()
             self.route_account()
 
     def login_finished(self, credentials: Credentials | None) -> None:
         """新账号取消即退出；授权 credentials 在独立任务中验证并保存。"""
+        # 弹窗 dismiss 回调可能在应用关闭拆栈期间异步到达，关闭后不再启动登录收尾任务。
+        if not self.is_running:
+            return
         if credentials is None:
             if self.recovery is not None or self.stay_on_login_cancel:
                 self.update_account()
@@ -342,11 +354,16 @@ class WereadApp(App[None]):
     async def finish_login(self, credentials: Credentials) -> None:
         """保存 credentials 后直接进入书架或引导补充密钥，不重复扫码。"""
         await self.account.accept_login(credentials)
+        # accept_login 期间若应用已开始关闭，跳过界面提示与路由切换。
+        if not self.is_running:
+            return
         report(self, "account", 1, "登录完成", finished=True)
         self.route_account()
 
     def key_submitted(self, value: str | None) -> None:
         """取消 value 保留手动补充入口；已提交值只经后台验证，不回显。"""
+        if not self.is_running:
+            return
         if value is None:
             report(self, "account", self.account_notice_version, "", cancelled=True)
         else:
@@ -358,6 +375,8 @@ class WereadApp(App[None]):
         self.account_notice_version += 1
         report(self, "account", self.account_notice_version, "正在验证密钥…")
         await self.account.set_api_key(value)
+        if not self.is_running:
+            return
         status = self.account.key_status
         report(
             self,
@@ -404,14 +423,14 @@ class WereadApp(App[None]):
             closing_screens = list(self.screen_stack[1:])
             for screen in closing_screens:
                 self.workers.cancel_node(screen)
-            while len(self.screen_stack) > 1:
+            while self.is_running and len(self.screen_stack) > 1:
                 await self.pop_screen()
             await self._close_providers(closing_screens)
             self.update_account()
             self.notify("网页会话已失效，请重新扫码；原书位置已保留。", severity="error")
         finally:
             self.recovery_loading = False
-        if automatic:
+        if automatic and self.is_running:
             self.push_screen(LoginScreen(self.account), self.login_finished)
 
     async def resume_reading(self) -> None:
@@ -429,6 +448,8 @@ class WereadApp(App[None]):
         pushed = False
         try:
             chapters = await provider.get_chapters(old.book)
+            if not self.is_running:
+                return
             chapter = next((item for item in chapters if item.uid == old.chapter.uid), None)
             if chapter is None:
                 raise ContentError("原章节已不在目录中，旧位置已保留。")
