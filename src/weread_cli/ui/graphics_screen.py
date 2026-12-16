@@ -122,6 +122,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
     DEFAULT_CSS = """
     GraphicsScreen #graphics-status { height: auto; padding: 0 1; }
     GraphicsScreen #graphics-error { height: auto; }
+    GraphicsScreen #graphics-mode-status { height: 1; padding: 0 1; }
     GraphicsScreen #graphics-body {
         width: 100%; height: 1fr;
         /* Textual 的 Widget.layers 取最外层声明，需包含 #page-canvas 内部层且保持 loading 置顶。 */
@@ -309,7 +310,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         return self.annotations.jump_stack
 
     def compose(self) -> ComposeResult:
-        """生成顶部章节页码、书页/居中加载叠层及底部调试状态栏。"""
+        """生成顶部章节页码、书页/居中加载叠层、底部模式状态栏及调试状态栏。"""
         yield MessageHost()
         yield Static(self.document.chapter.title, id="graphics-status", markup=False)
         error = Static("", id="graphics-error", markup=False)
@@ -319,6 +320,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             # 保持 #graphics-page 参与布局以获取真实 content_size，由顶层 #graphics-loading 遮罩等待过程。
             yield self.pages
             yield LoadingState("正在加载书页…", id="graphics-loading")
+        yield Static("", id="graphics-mode-status", markup=False)
         debug_bar = Static("", id="debug-status", markup=False)
         debug_visible = (
             bool(getattr(self.app, "debug_mode", False)) and self.reading_time_status is not None
@@ -771,12 +773,13 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 failure("render.export_pdf", error)
 
     def update_status(self) -> None:
-        """顶部只显示当前章节、页码与轻量注释状态，--debug 模式下将阅读时长写入底部状态栏。"""
+        """顶部显示当前章节与页码，底部模式栏显示交互模式与导航提示，--debug 模式下将阅读时长写入调试底栏。"""
         if self.closing or not self.is_attached or not self.is_mounted:
             return
         status = next(iter(self.query("#graphics-status").results(Static)), None)
+        mode_bar = next(iter(self.query("#graphics-mode-status").results(Static)), None)
         debug_bar = next(iter(self.query("#debug-status").results(Static)), None)
-        if status is None or debug_bar is None:
+        if status is None or mode_bar is None or debug_bar is None:
             return
         count = self.session.page_count
         if count:
@@ -788,9 +791,9 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             text = f"{self.document.chapter.title} · {page_label}"
         else:
             text = self.document.chapter.title
-        selection_suffix = self.selection.status_suffix()
-        text += selection_suffix if selection_suffix else self.annotations.status_suffix()
         status.update(text)
+        mode_text = self.selection.status_text() or self.annotations.status_text()
+        mode_bar.update(mode_text)
         show_debug = (
             bool(getattr(self.app, "debug_mode", False)) and self.reading_time_status is not None
         )

@@ -617,10 +617,10 @@ class TextSelectionSession:
         """返回当前可视选区提取文本的实时字符数。"""
         return len(self.selected_text())
 
-    def status_suffix(self) -> str:
-        """返回顶部状态栏附加的光标定位或可视选区状态提示文案。"""
+    def status_text(self) -> str:
+        """返回阅读页底部模式栏展示的光标定位或可视选区状态提示文案。"""
         if not self.active:
             return ""
         if self.mode == "visual":
-            return f" · 可视选区 · 已选 {self.selected_char_count()} 字（y 复制，Esc 返回光标）"
-        return " · 光标定位（h/j/k/l 移动，Ctrl+v 选区，Esc 退出）"
+            return f"可视选区 · 已选 {self.selected_char_count()} 字（y 复制，Esc 返回光标）"
+        return "光标定位（h/j/k/l 移动，Ctrl+v 选区，Esc 退出）"

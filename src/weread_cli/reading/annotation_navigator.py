@@ -202,13 +202,13 @@ class AnnotationNavigator:
         self.exit_hint_mode()
         self._jump_stack.clear()
 
-    def status_suffix(self) -> str:
-        """返回顶部状态栏附加的轻量注释状态文案。"""
+    def status_text(self) -> str:
+        """返回阅读页底部模式栏展示的注释选取或返回提示文案。"""
         if self._hint_active:
             if self._hint_buffer:
-                return f" · 选取注释 [{self._hint_buffer}]（Esc 取消）"
-            return " · 选取注释（输入角标选中，Esc 取消）"
+                return f"选取注释 [{self._hint_buffer}]（Esc 取消）"
+            return "选取注释（输入角标选中，Esc 取消）"
         if self._jump_stack:
             depth = f"({len(self._jump_stack)})" if len(self._jump_stack) > 1 else ""
-            return f" · 可按 Ctrl+o 返回{depth}"
+            return f"可按 Ctrl+o 返回{depth}"
         return ""

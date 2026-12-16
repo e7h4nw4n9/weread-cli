@@ -85,11 +85,11 @@ def test_cursor_movement_curswant_clamping_and_visual_selection_lifecycle() -> N
     assert len(snapshot.lines) == 3
 
     session = TextSelectionSession()
-    assert session.status_suffix() == ""
+    assert session.status_text() == ""
     assert session.enter_cursor(snapshot)
     assert str(session.mode) == "cursor"
     assert session.cursor_glyph is not None and session.cursor_glyph.text == "一"
-    assert "光标定位" in session.status_suffix()
+    assert session.status_text().startswith("光标定位")
 
     # 页首向左、向上严格钳制。
     assert not session.move_horizontal(-1)
@@ -117,13 +117,13 @@ def test_cursor_movement_curswant_clamping_and_visual_selection_lifecycle() -> N
     assert session.enter_visual()
     assert str(session.mode) == "visual"
     assert session.selected_text() == "巳"
-    assert "已选 1 字" in session.status_suffix()
+    assert session.status_text().startswith("可视选区") and "已选 1 字" in session.status_text()
 
     assert session.move_horizontal(-1)
     assert session.move_horizontal(-1)
     assert session.selected_text() == "卯辰巳"
     assert session.selected_char_count() == 3
-    assert "已选 3 字" in session.status_suffix()
+    assert session.status_text().startswith("可视选区") and "已选 3 字" in session.status_text()
 
     # 跨行向上扩展选区覆盖第 1 行至第 2 行部分内容。
     assert session.move_vertical(-1)
@@ -135,7 +135,7 @@ def test_cursor_movement_curswant_clamping_and_visual_selection_lifecycle() -> N
     assert session.selection_range() is None
     assert session.exit()
     assert not session.active
-    assert session.status_suffix() == ""
+    assert session.status_text() == ""
 
 
 def test_extract_text_handles_soft_wrap_cjk_english_br_pre_txt_and_paragraphs() -> None:

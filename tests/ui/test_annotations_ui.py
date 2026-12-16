@@ -110,8 +110,10 @@ async def test_c_key_hint_mode_escape_cancels_and_opens_scrollable_popup_modal(
         hint_widget = screen.pages.hint_overlay.slots[0]
         top_widget, _ = screen.get_widget_at(page_widget.region.x + 2, page_widget.region.y + 2)
         assert top_widget is hint_widget
-        status_text = str(screen.query_one("#graphics-status", Static).render())
-        assert "选取注释" in status_text
+        mode_bar = screen.query_one("#graphics-mode-status", Static)
+        assert "选取注释" in str(mode_bar.render())
+        assert "选取注释" not in str(screen.query_one("#graphics-status", Static).render())
+        assert mode_bar.region.y >= screen.query_one("#graphics-body").region.bottom
 
         # 选取模式下按未分配字母 q 不应关闭阅读页，仍保持选取模式。
         await pilot.press("q")
@@ -202,7 +204,8 @@ async def test_jump_annotation_wiring_preserves_progress_and_returns_to_origin(
         await pilot.pause()
         await pilot.press("1")
         await _wait_for_page_index(screen, pilot, 2)
-        assert "可按 Ctrl+o 返回" in str(screen.query_one("#graphics-status", Static).render())
+        assert "可按 Ctrl+o 返回" in str(screen.query_one("#graphics-mode-status", Static).render())
+        assert "可按 Ctrl+o 返回" not in str(screen.query_one("#graphics-status", Static).render())
         assert store.load("reader", "1", "2") == initial_saved
         assert store.pending_position("reader", "1") == initial_pending
 
@@ -210,7 +213,9 @@ async def test_jump_annotation_wiring_preserves_progress_and_returns_to_origin(
         await pilot.press("ctrl+o")
         await _wait_for_page_index(screen, pilot, 0)
         assert screen.jump_stack == ()
-        assert "可按 Ctrl+o 返回" not in str(screen.query_one("#graphics-status", Static).render())
+        assert "可按 Ctrl+o 返回" not in str(
+            screen.query_one("#graphics-mode-status", Static).render()
+        )
         assert store.load("reader", "1", "2") == initial_saved
         assert store.pending_position("reader", "1") == initial_pending
 

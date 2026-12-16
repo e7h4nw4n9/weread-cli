@@ -214,9 +214,12 @@ async def test_graphics_loading_replaces_toasts_and_docks_debug_bar_at_bottom(
 
         top_status = str(screen.query_one("#graphics-status", Static).content)
         assert "正文测试章" in top_status and "第 " in top_status and "有效" not in top_status
+        mode_bar = screen.query_one("#graphics-mode-status", Static)
         debug_bar = screen.query_one("#debug-status", Static)
         assert debug_bar.display
         assert debug_bar.region.bottom == 40
+        assert mode_bar.region.bottom == debug_bar.region.y
+        assert str(mode_bar.content) == ""
         assert "有效 " in str(debug_bar.content)
 
         # 触发重排：立刻展示居中『正在重新排版…』且不弹右上角『正在排版…』

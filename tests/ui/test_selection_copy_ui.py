@@ -84,8 +84,8 @@ async def _wait_for_ready(screen: GraphicsScreen, pilot: Pilot[None]) -> None:
 
 
 def _status_text(screen: GraphicsScreen) -> str:
-    """读取顶部状态栏纯文本内容。"""
-    return str(screen.query_one("#graphics-status", Static).render())
+    """读取底部模式状态栏纯文本内容。"""
+    return str(screen.query_one("#graphics-mode-status", Static).render())
 
 
 async def test_single_page_normal_mode_guards_and_cursor_navigation(tmp_path: Path) -> None:
@@ -166,8 +166,9 @@ async def test_single_page_normal_mode_guards_and_cursor_navigation(tmp_path: Pa
         assert screen.current_page == 0
 
         paginate_count_before = sum(1 for job in worker.jobs if job.get("action") == "paginate")
+        body_height_before = screen.query_one("#graphics-body").region.height
 
-        # 按 v 进入光标定位态：落在首字「一」、状态栏出现光标提示、覆层激活。
+        # 按 v 进入光标定位态：落在首字「一」、底部模式栏出现光标提示、覆层激活且不改变阅读区高度。
         await pilot.press("v")
         await pilot.pause()
         assert screen.selection_active
@@ -176,6 +177,12 @@ async def test_single_page_normal_mode_guards_and_cursor_navigation(tmp_path: Pa
         assert screen.selection.cursor_glyph.text == "一"
         assert screen.pages.selection_overlay.active
         assert "光标定位" in _status_text(screen)
+        assert "光标定位" not in str(screen.query_one("#graphics-status", Static).render())
+        assert screen.query_one("#graphics-body").region.height == body_height_before
+        assert (
+            screen.query_one("#graphics-mode-status", Static).region.y
+            >= screen.query_one("#graphics-body").region.bottom
+        )
 
         # 页首向左/向上严格钳制且不翻页。
         await pilot.press("h", "left", "k", "up")
@@ -549,7 +556,7 @@ async def test_dual_page_spread_selection_tab_cross_page_copy_and_odd_last_page(
         return ClipboardResult(ok=True, method="pbcopy")
 
     app = _RecordingApp()
-    async with app.run_test(size=(160, 14)) as pilot:
+    async with app.run_test(size=(160, 15)) as pilot:
         screen = GraphicsScreen(
             provider,
             doc,

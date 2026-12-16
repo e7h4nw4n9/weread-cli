@@ -42,7 +42,7 @@ def test_enter_hint_mode_handles_empty_cross_chapter_and_normal_entries() -> Non
     assert empty_result.entered is False
     assert empty_result.notice == "当前页没有可查看或跳转的注释。"
     assert navigator.hint_active is False
-    assert navigator.status_suffix() == ""
+    assert navigator.status_text() == ""
 
     cross_result = navigator.enter_hint_mode([], has_cross_chapter=True)
     assert cross_result.entered is False
@@ -56,7 +56,7 @@ def test_enter_hint_mode_handles_empty_cross_chapter_and_normal_entries() -> Non
     assert entered.targets == (("1", first), ("2", second))
     assert navigator.hint_active is True
     assert list(navigator.hint_targets) == ["1", "2"]
-    assert navigator.status_suffix() == " · 选取注释（输入角标选中，Esc 取消）"
+    assert navigator.status_text() == "选取注释（输入角标选中，Esc 取消）"
 
     # 已处于选取模式时再次进入保持幂等，不重复分配或提示。
     again = navigator.enter_hint_mode([first], has_cross_chapter=False)
@@ -127,7 +127,7 @@ def test_double_char_prefix_backspace_invalid_second_key_and_c_as_hint_key() -> 
     assert prefix.exited is False
     assert prefix.buffer_changed is True
     assert navigator.hint_buffer == "a"
-    assert navigator.status_suffix() == " · 选取注释 [a]（Esc 取消）"
+    assert navigator.status_text() == "选取注释 [a]（Esc 取消）"
 
     # 输入无效第二字符 9 保持原缓冲不变。
     invalid = navigator.handle_key("9", "9")
@@ -141,7 +141,7 @@ def test_double_char_prefix_backspace_invalid_second_key_and_c_as_hint_key() -> 
     assert bs.handled is True
     assert bs.buffer_changed is True
     assert navigator.hint_buffer == ""
-    assert navigator.status_suffix() == " · 选取注释（输入角标选中，Esc 取消）"
+    assert navigator.status_text() == "选取注释（输入角标选中，Esc 取消）"
 
     # 输入 a + c 命中第 3 条注释（编码 ac）。
     assert navigator.handle_key("a", "a").buffer_changed is True
@@ -190,7 +190,7 @@ def test_jump_stack_validates_target_pushes_nested_origins_and_returns_same_gene
     assert first_jump.target_row == 42
     assert first_jump.notice is None
     assert len(navigator.jump_stack) == 1
-    assert navigator.status_suffix() == " · 可按 Ctrl+o 返回"
+    assert navigator.status_text() == "可按 Ctrl+o 返回"
 
     # 第 2 次嵌套跳转：page=3, target_top=16 -> 3*20 + 1 = 61。
     anchor_2 = ContentAnchor("r1", 2, "rev-1")
@@ -204,24 +204,24 @@ def test_jump_stack_validates_target_pushes_nested_origins_and_returns_same_gene
     )
     assert second_jump.target_row == 61
     assert len(navigator.jump_stack) == 2
-    assert navigator.status_suffix() == " · 可按 Ctrl+o 返回(2)"
+    assert navigator.status_text() == "可按 Ctrl+o 返回(2)"
 
     # 选取模式激活时状态栏优先显示选取提示。
     navigator.enter_hint_mode([_popup(1)])
-    assert navigator.status_suffix() == " · 选取注释（输入角标选中，Esc 取消）"
+    assert navigator.status_text() == "选取注释（输入角标选中，Esc 取消）"
     navigator.exit_hint_mode()
 
     # 同代次逐级返回直跳原行号并携带原锚点。
     back_1 = navigator.jump_back(current_generation=1, page_map=None, page_rows=20, cell_height=16)
     assert back_1.target_row == 42
     assert back_1.return_anchor == anchor_2
-    assert navigator.status_suffix() == " · 可按 Ctrl+o 返回"
+    assert navigator.status_text() == "可按 Ctrl+o 返回"
 
     back_2 = navigator.jump_back(current_generation=1, page_map=None, page_rows=20, cell_height=16)
     assert back_2.target_row == 3
     assert back_2.return_anchor == anchor_1
     assert navigator.jump_stack == ()
-    assert navigator.status_suffix() == ""
+    assert navigator.status_text() == ""
 
 
 def test_jump_back_across_reflow_locates_by_anchor_handles_fallback_errors_and_reset() -> None:
