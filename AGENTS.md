@@ -12,8 +12,10 @@
 ## 导航指针
 
 - **编码规范与硬边界**：仅在 `/code-review` 或改动涉及缓存生命周期、离线 `from_cache`、写回/切章顺序与日志脱敏硬边界时读 `CODING_STANDARDS.md`。
-- **只读委托**：代码审查、代码库广度调研与日志排查统一使用只读 `research` 子代理（保持 `<150k` 上下文且系统提示减半）。
+- **相位边界**：规划结束准备 `/implement` 时，若当前上下文已达 `100k+` tokens，先将方案落盘到 `.scratch/<feature>/spec.md`，再 `/clear` 或 `/compact` 后进入实现。
+- **只读委托**：代码审查、代码库广度调研与日志排查统一使用只读 `research` 子代理；跨 2 个及以上子系统调研时按子系统并行派发多个窄范围子代理，将单个子代理控制在 `<100k` 上下文。
 - **模块入口**：源码按职责分置 `src/weread_cli/`（`account`、`core`、`reading`、`rendering`、`storage`、`sync`、`terminal`、`ui`、`weread`），测试对应 `tests/`；启动与配置见 `README.md`。
+- **阅读渲染链路**：改动阅读排版、视口或覆层时按职责直达：`ui/graphics_screen.py`（会话与交互编排）、`ui/continuous_pages.py`（滚动视口与覆层坐标）、`rendering/page_layout.py`（单/双页槽位几何）、`rendering/native_render.py`（WeasyPrint 渲染与缓存指纹）。
 
 ## Agent skills
 

@@ -5,6 +5,7 @@ import json
 
 import httpx
 import pytest
+from support.fake_timer import patch_search_debounce
 from textual.widgets import Label, ListView, Static
 
 from weread_cli.account.account import AccountService
@@ -191,7 +192,7 @@ async def test_bookshelf_debounced_case_insensitive_search_and_key_isolation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """书架顶部防抖搜索忽略大小写、保持排序、屏蔽外层快捷键、支持空态提示与 Esc 恢复。"""
-    monkeypatch.setattr(SearchBar, "DEBOUNCE_SECONDS", 0.08)
+    timers = patch_search_debounce(monkeypatch)
     shelf_calls: list[int] = []
     books: list[dict[str, object]] = [
         {"bookId": "1", "title": "Rust 实战", "readUpdateTime": 500},
@@ -222,13 +223,15 @@ async def test_bookshelf_debounced_case_insensitive_search_and_key_isolation(
 
         # 输入混合大小写关键字：防抖触发前列表不变，防抖生效后按原排序过滤且不重拉书架
         await pilot.press(*"pYtHoN")
+        assert len(timers.pending) == 1
+        assert timers.pending[0].delay == SearchBar.DEBOUNCE_SECONDS
         assert [str(label.content) for label in shelf.query(".book-title").results(Label)] == [
             "置顶 Python",
             "Rust 实战",
             "Python 进阶",
             "python 入门",
         ]
-        await pilot.pause(SearchBar.DEBOUNCE_SECONDS + 0.03)
+        await timers.flush(pilot)
         assert [str(label.content) for label in shelf.query(".book-title").results(Label)] == [
             "置顶 Python",
             "Python 进阶",
@@ -238,9 +241,9 @@ async def test_bookshelf_debounced_case_insensitive_search_and_key_isolation(
 
         # 搜索框获焦时录入 q、r、g、/、? 不误触退出、刷新或帮助
         search.value = ""
-        await pilot.pause(SearchBar.DEBOUNCE_SECONDS + 0.03)
+        await timers.flush(pilot)
         await pilot.press("q", "r", "g", "/", "?")
-        await pilot.pause(SearchBar.DEBOUNCE_SECONDS + 0.03)
+        await timers.flush(pilot)
         assert app.is_running
         assert search.value == "qrg/?"
         assert len(shelf_calls) == 1

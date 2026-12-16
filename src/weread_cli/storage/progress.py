@@ -1,11 +1,12 @@
 """按账号隔离、按正文版本保留的 SQLite 阅读记录。"""
 
 import json
+import math
 import sqlite3
 import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -15,6 +16,24 @@ from weread_cli.storage import reading_time
 from weread_cli.storage.reading_time import TimeInterval
 from weread_cli.storage.sync_records import get_record, put_record
 from weread_cli.sync.models import PendingPosition, PositionFingerprint, ReadingProgress
+
+
+@dataclass(frozen=True)
+class LastOpenedBook:
+    """按账号记录的本机最近打开书籍标识与时间戳。"""
+
+    book_id: str
+    opened_at: float
+
+
+@dataclass(frozen=True)
+class BookLayoutPreference:
+    """按账号与书籍保存的单书排版覆写快照。"""
+
+    font_scale: float
+    line_height: float
+    letter_spacing_scale: float
+    updated_at: float = 0.0
 
 
 class ProgressStore:
@@ -42,6 +61,24 @@ class ProgressStore:
                 CREATE TABLE IF NOT EXISTS position_sync (
                     account_id TEXT NOT NULL, book_id TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL,
                     PRIMARY KEY (account_id, book_id, kind)
+                )
+            """)
+            database.execute("""
+                CREATE TABLE IF NOT EXISTS last_opened_book (
+                    account_id TEXT NOT NULL PRIMARY KEY,
+                    book_id TEXT NOT NULL,
+                    opened_at REAL NOT NULL
+                )
+            """)
+            database.execute("""
+                CREATE TABLE IF NOT EXISTS book_layout_preferences (
+                    account_id TEXT NOT NULL,
+                    book_id TEXT NOT NULL,
+                    font_scale REAL NOT NULL,
+                    line_height REAL NOT NULL,
+                    letter_spacing_scale REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (account_id, book_id)
                 )
             """)
 
@@ -138,6 +175,121 @@ class ProgressStore:
                 (account_id,),
             ).fetchall()
         return {str(book_id): float(timestamp) for book_id, timestamp in rows}
+
+    def record_last_opened(
+        self,
+        account_id: str,
+        book_id: str,
+        *,
+        opened_at: float | None = None,
+    ) -> LastOpenedBook:
+        """覆盖保存 account_id 的本机最近打开书籍与时间戳，不修改本地阅读记录或待同步位置。"""
+        timestamp = time.time() if opened_at is None else opened_at
+        with self._connect() as database:
+            database.execute(
+                """
+                INSERT INTO last_opened_book (account_id, book_id, opened_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT (account_id) DO UPDATE SET
+                    book_id=excluded.book_id,
+                    opened_at=excluded.opened_at
+                """,
+                (account_id, book_id, timestamp),
+            )
+        return LastOpenedBook(book_id, timestamp)
+
+    def last_opened_book(self, account_id: str) -> LastOpenedBook | None:
+        """查询 account_id 的本机最近打开记录，无记录时返回 None。"""
+        with self._connect() as database:
+            row = database.execute(
+                "SELECT book_id, opened_at FROM last_opened_book WHERE account_id=?",
+                (account_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return LastOpenedBook(str(row[0]), float(row[1]))
+
+    def book_layout(self, account_id: str, book_id: str) -> BookLayoutPreference | None:
+        """查询 account_id 下 book_id 的单书排版覆写，无记录或数据非法时返回 None。"""
+        with self._connect() as database:
+            row = database.execute(
+                """
+                SELECT font_scale, line_height, letter_spacing_scale, updated_at
+                FROM book_layout_preferences
+                WHERE account_id=? AND book_id=?
+                """,
+                (account_id, book_id),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            font_scale = float(row[0])
+            line_height = float(row[1])
+            letter_spacing_scale = float(row[2])
+            updated_at = float(row[3])
+        except (TypeError, ValueError):
+            return None
+        if (
+            not math.isfinite(font_scale)
+            or not math.isfinite(line_height)
+            or not math.isfinite(letter_spacing_scale)
+            or font_scale <= 0
+            or line_height <= 0
+            or letter_spacing_scale < 0
+        ):
+            return None
+        return BookLayoutPreference(font_scale, line_height, letter_spacing_scale, updated_at)
+
+    def save_book_layout(
+        self,
+        account_id: str,
+        book_id: str,
+        *,
+        font_scale: float,
+        line_height: float,
+        letter_spacing_scale: float,
+        updated_at: float | None = None,
+    ) -> BookLayoutPreference:
+        """覆写保存 account_id 下 book_id 的单书排版快照，不影响阅读记录与待同步位置。"""
+        timestamp = time.time() if updated_at is None else updated_at
+        preference = BookLayoutPreference(
+            float(font_scale),
+            float(line_height),
+            float(letter_spacing_scale),
+            timestamp,
+        )
+        with self._connect() as database:
+            database.execute(
+                """
+                INSERT INTO book_layout_preferences (
+                    account_id, book_id, font_scale, line_height, letter_spacing_scale, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT (account_id, book_id) DO UPDATE SET
+                    font_scale=excluded.font_scale,
+                    line_height=excluded.line_height,
+                    letter_spacing_scale=excluded.letter_spacing_scale,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    account_id,
+                    book_id,
+                    preference.font_scale,
+                    preference.line_height,
+                    preference.letter_spacing_scale,
+                    preference.updated_at,
+                ),
+            )
+        return preference
+
+    def delete_book_layout(self, account_id: str, book_id: str) -> bool:
+        """删除 account_id 下 book_id 的单书排版覆写，返回是否实际删除了记录。"""
+        with self._connect() as database:
+            cursor = database.execute(
+                "DELETE FROM book_layout_preferences WHERE account_id=? AND book_id=?",
+                (account_id, book_id),
+            )
+        return cursor.rowcount > 0
 
     def pending_position(
         self, account: str, book: str, *, attempt: bool = False

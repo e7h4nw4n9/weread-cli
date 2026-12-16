@@ -192,3 +192,98 @@ def test_finish_attempt_with_receipt_and_adopt_cloud_clear_stale_blocked_record(
         is True
     )
     assert store.sync_blocked(no_pending_event) is False
+
+
+def test_last_opened_book_persists_overwrites_isolates_accounts_and_preserves_reading_invariants(
+    tmp_path: Path,
+) -> None:
+    """本机最近打开记录支持覆写、重启持久化与账号隔离，且绝不改写本地阅读记录或待同步位置。"""
+    path = tmp_path / "last_opened.sqlite3"
+    store = ProgressStore(path)
+    assert store.last_opened_book("alice") is None
+
+    book_a = Book("alice", "book-a", "甲书")
+    doc_a = ChapterDocument(book_a, Chapter("ch-1", "一章"), "正文甲", "txt")
+    anchor_a = ContentAnchor("t0", 1, doc_a.revision)
+    store.save(doc_a, anchor_a, updated_at=100.0)
+
+    first = store.record_last_opened("alice", "book-a", opened_at=200.0)
+    assert first.book_id == "book-a"
+    assert first.opened_at == 200.0
+    assert store.last_opened_book("alice") == first
+    assert store.last_opened_book("bob") is None
+
+    # 覆盖同账号的最近打开记录，同时写入另一账号的独立记录。
+    second = store.record_last_opened("alice", "book-b", opened_at=350.0)
+    bob_record = store.record_last_opened("bob", "book-c", opened_at=500.0)
+
+    reopened = ProgressStore(path)
+    assert reopened.last_opened_book("alice") == second
+    assert reopened.last_opened_book("bob") == bob_record
+
+    # 不变量：绝不修改 reading_progress 的阅读更新时间，也绝不制造待同步位置。
+    saved = reopened.load("alice", "book-a")
+    assert saved is not None
+    assert saved.updated_at == 100.0
+    assert reopened.reading_times("alice") == {"book-a": 100.0}
+    assert reopened.pending_books("alice") == []
+    assert reopened.pending_position("alice", "book-a") is None
+    assert reopened.pending_position("alice", "book-b") is None
+
+
+def test_book_layout_preferences_persist_isolate_and_delete(tmp_path: Path) -> None:
+    """单书排版覆写按账号与书籍持久化、支持覆写与删除，且容忍非法历史脏数据。"""
+    from weread_cli.storage.progress import BookLayoutPreference
+
+    path = tmp_path / "layout.sqlite3"
+    store = ProgressStore(path)
+    assert store.book_layout("alice", "book-a") is None
+    assert store.delete_book_layout("alice", "book-a") is False
+
+    saved = store.save_book_layout(
+        "alice",
+        "book-a",
+        font_scale=1.2,
+        line_height=1.8,
+        letter_spacing_scale=0.6,
+        updated_at=100.0,
+    )
+    assert saved == BookLayoutPreference(1.2, 1.8, 0.6, 100.0)
+    assert store.book_layout("alice", "book-a") == saved
+    assert store.book_layout("alice", "book-b") is None
+    assert store.book_layout("bob", "book-a") is None
+
+    updated = store.save_book_layout(
+        "alice",
+        "book-a",
+        font_scale=1.3,
+        line_height=2.0,
+        letter_spacing_scale=0.0,
+        updated_at=200.0,
+    )
+    store.save_book_layout(
+        "bob",
+        "book-a",
+        font_scale=0.9,
+        line_height=1.4,
+        letter_spacing_scale=1.2,
+        updated_at=250.0,
+    )
+
+    reopened = ProgressStore(path)
+    assert reopened.book_layout("alice", "book-a") == updated
+    assert reopened.book_layout("bob", "book-a") == BookLayoutPreference(0.9, 1.4, 1.2, 250.0)
+
+    assert reopened.delete_book_layout("alice", "book-a") is True
+    assert reopened.delete_book_layout("alice", "book-a") is False
+    assert reopened.book_layout("alice", "book-a") is None
+    assert reopened.book_layout("bob", "book-a") is not None
+
+    # 历史数据库若被手工改写为非法非正值，读取应安全忽略而非崩溃。
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE book_layout_preferences SET font_scale=-1.0 WHERE account_id=? AND book_id=?",
+            ("bob", "book-a"),
+        )
+        conn.commit()
+    assert reopened.book_layout("bob", "book-a") is None

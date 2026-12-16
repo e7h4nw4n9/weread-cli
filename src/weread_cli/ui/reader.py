@@ -1,5 +1,6 @@
 """图形阅读的加载与续读控制；同步与有效阅读时长状态机委托 ReadingSessionCoordinator。"""
 
+import sqlite3
 from collections.abc import Callable, Coroutine
 from dataclasses import replace
 from functools import partial
@@ -14,6 +15,7 @@ from textual.timer import Timer
 from textual.widgets import Static
 
 from weread_cli.account.account import AccountService
+from weread_cli.core.config import ReaderConfig
 from weread_cli.core.diagnostics import failure, info, warning
 from weread_cli.core.models import Book, Chapter, ChapterDocument
 from weread_cli.core.positions import ContentAnchor, PositionError
@@ -28,7 +30,6 @@ from weread_cli.reading.session_coordinator import (
 )
 from weread_cli.reading.source_positions import prepare_document
 from weread_cli.rendering.graphics_render import RenderWorkerFactory
-from weread_cli.rendering.letter_spacing import DEFAULT_LETTER_SPACING_SCALE
 from weread_cli.rendering.session_render_cache import SessionRenderWorkspace
 from weread_cli.storage.progress import ProgressStore
 from weread_cli.sync.exit_queue import BookExitSyncQueue
@@ -83,20 +84,22 @@ class ReaderScreen(Screen[None]):
         prefetch_delay: float | None = None,
         tick_interval: float = TICK_INTERVAL_SECONDS,
         clock: Callable[[], float] | None = None,
+        reader_config: ReaderConfig | None = None,
     ) -> None:
-        """初始化阅读加载宿主与无界面会话协调器；可选参数支持渲染、防抖与时钟接缝注入。"""
+        """初始化阅读加载宿主与无界面会话协调器；可选参数支持渲染、防抖、时钟与本地整体排版配置注入。"""
         super().__init__()
         self.provider, self.account, self.book = provider, account, book
         self._render_worker_factory = render_worker_factory
         self._prefetch_delay = prefetch_delay
         self._tick_interval = tick_interval
+        self.reader_config = reader_config if reader_config is not None else ReaderConfig()
         self.chapter_target = ChapterTarget(chapter)
         self.chapter = chapter
         self.chapters = chapters if chapters is not None else [chapter]
         self.progress = progress
         self.resume_plan = resume_plan
         self.recovery_point: ResumePoint | None = None
-        self.recovery_settings = (1.0, 1.6, DEFAULT_LETTER_SPACING_SCALE)
+        self.recovery_settings, self.has_book_layout_override = self._resolve_initial_layout()
         self.load_notice = load_notice
         self.load_version = 0
         self.prefetch_timer: Timer | None = None
@@ -124,6 +127,31 @@ class ReaderScreen(Screen[None]):
                 schedule_task=self._schedule_sync_worker,
             ),
         )
+
+    def _resolve_initial_layout(self) -> tuple[tuple[float, float, float], bool]:
+        """按 单书排版覆写 > 本地整体配置 解析本书初始排版三元组及是否存在单书覆写。"""
+        if self.progress is not None and self.book.account_id:
+            try:
+                saved = self.progress.book_layout(self.book.account_id, self.book.book_id)
+            except sqlite3.Error as error:
+                failure("progress.book_layout.load", error, book_id=self.book.book_id)
+                saved = None
+            if saved is not None:
+                return (saved.font_scale, saved.line_height, saved.letter_spacing_scale), True
+        return (
+            self.reader_config.font_scale,
+            self.reader_config.line_height,
+            self.reader_config.letter_spacing_scale,
+        ), False
+
+    def _snapshot_graphic_layout(self, graphic: GraphicsScreen) -> None:
+        """从活跃图形书页同步当前排版三元组与单书覆写状态，供切章与重载复用。"""
+        self.recovery_settings = (
+            graphic.font_scale,
+            graphic.line_height,
+            graphic.letter_spacing_scale,
+        )
+        self.has_book_layout_override = graphic.has_book_layout_override
 
     @property
     def document(self) -> ChapterDocument | None:
@@ -395,7 +423,15 @@ class ReaderScreen(Screen[None]):
             or not graphic.is_idle_for_prerender()
         ):
             return
-        width, height, font_size, line_height, letter_spacing_scale, foreground = viewport
+        (
+            width,
+            height,
+            font_size,
+            line_height,
+            letter_spacing_scale,
+            foreground,
+            background,
+        ) = viewport
         await self._render_workspace.prerender_chapter(
             prepared,
             book_id=self.book.book_id,
@@ -408,6 +444,10 @@ class ReaderScreen(Screen[None]):
             line_height=line_height,
             letter_spacing_scale=letter_spacing_scale,
             foreground=foreground,
+            background=background,
+            margin_y=self.reader_config.margin_y,
+            margin_x=self.reader_config.margin_x,
+            font_family=self.reader_config.font_family,
         )
 
     def start_load(
@@ -505,6 +545,8 @@ class ReaderScreen(Screen[None]):
                     reading_clock=self.coordinator.reading_clock,
                     load_notice=self.load_notice,
                     prefer_cache=prefer_cache,
+                    reader_config=self.reader_config,
+                    has_book_layout_override=self.has_book_layout_override,
                 ),
                 callbacks=GraphicsCallbacks(
                     reading_changed=self.coordinator.reading_changed,
@@ -521,6 +563,7 @@ class ReaderScreen(Screen[None]):
                 self.graphic_screen.line_height,
                 self.graphic_screen.letter_spacing_scale,
             ) = self.recovery_settings
+            self.graphic_screen.rendered_settings = self.recovery_settings
             self.record_start = False
             self.recovery_point = None
             self.app.push_screen(
@@ -553,31 +596,19 @@ class ReaderScreen(Screen[None]):
         self.reading_clock.pause("加载")
         if isinstance(reason, ChapterTarget):
             if self.graphic_screen is not None:
-                self.recovery_settings = (
-                    self.graphic_screen.font_scale,
-                    self.graphic_screen.line_height,
-                    self.graphic_screen.letter_spacing_scale,
-                )
+                self._snapshot_graphic_layout(self.graphic_screen)
             self.chapter_selected(reason.chapter, target=reason)
             return
         if isinstance(reason, Chapter):
             if self.graphic_screen is not None:
-                self.recovery_settings = (
-                    self.graphic_screen.font_scale,
-                    self.graphic_screen.line_height,
-                    self.graphic_screen.letter_spacing_scale,
-                )
+                self._snapshot_graphic_layout(self.graphic_screen)
             self.chapter_selected(reason)
             return
         if reason == "force-refresh":
             self.cancel_prefetch()
             graphic = self.graphic_screen
             if graphic is not None:
-                self.recovery_settings = (
-                    graphic.font_scale,
-                    graphic.line_height,
-                    graphic.letter_spacing_scale,
-                )
+                self._snapshot_graphic_layout(graphic)
                 anchor = graphic.recovery_anchor()
                 if anchor is not None:
                     stamp = graphic.saved_progress.updated_at if graphic.saved_progress else None
@@ -695,11 +726,7 @@ class ReaderScreen(Screen[None]):
             return
         self.resume_plan = self.coordinator.consume_cloud_resume()
         self.recovery_point = None
-        self.recovery_settings = (
-            graphic.font_scale,
-            graphic.line_height,
-            graphic.letter_spacing_scale,
-        )
+        self._snapshot_graphic_layout(graphic)
         graphic.dismiss("sync-cloud")
 
     async def close_reader(self, *, local_only: bool = False, close_workspace: bool = True) -> None:

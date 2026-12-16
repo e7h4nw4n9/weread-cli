@@ -4,22 +4,34 @@ import json
 import sys
 from contextlib import redirect_stdout
 
+from weread_cli.core.config import DEFAULT_FONT_FAMILY
+
 
 class MissingChineseFont(ValueError):
     """实际排版产生未知字形，不能以成功生成 PDF 冒充中文可用。"""
 
 
-def verify_native_page() -> None:
-    """实际排版中文小页，检查 Pango 未知字形，再完成 PDF 与图像解码。"""
+def _parse_font_family_arg(argv: list[str]) -> str:
+    """从子进程命令行参数解析 --font-family，未传入时回退默认正文字体。"""
+    for index, token in enumerate(argv):
+        if token == "--font-family" and index + 1 < len(argv):
+            value = argv[index + 1].strip()
+            if value:
+                return value
+    return DEFAULT_FONT_FAMILY
+
+
+def verify_native_page(font_family: str = DEFAULT_FONT_FAMILY) -> None:
+    """使用指定正文字体实际排版中文小页，检查 Pango 未知字形，再完成 PDF 与图像解码。"""
     import pypdfium2 as pdfium  # type: ignore[import-untyped]
     from weasyprint import HTML  # type: ignore[import-untyped]
     from weasyprint.formatting_structure.boxes import TextBox  # type: ignore[import-untyped]
     from weasyprint.text.ffi import ffi  # type: ignore[import-untyped]
 
     document = HTML(
-        string="""<html lang="zh-CN"><style>
-      @page { size: 320px 200px; margin: 20px; }
-      body { font: 20px 'Songti SC', serif; color: black; background: white; }
+        string=f"""<html lang="zh-CN"><style>
+      @page {{ size: 320px 200px; margin: 20px; }}
+      body {{ font: 20px {font_family}; color: black; background: white; }}
       </style><p>微信读书，中文排版测试。</p></html>"""
     ).render()
     found = False
@@ -59,9 +71,10 @@ def verify_native_page() -> None:
 
 def main() -> None:
     """只返回固定类别，不向终端透传原生错误、环境变量或文件路径。"""
+    font_family = _parse_font_family_arg(sys.argv[1:])
     try:
         with redirect_stdout(sys.stderr):
-            verify_native_page()
+            verify_native_page(font_family=font_family)
         result: dict[str, bool | str] = {"ok": True}
     except MissingChineseFont:
         result = {"ok": False, "kind": "font"}

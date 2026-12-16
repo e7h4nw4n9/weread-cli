@@ -6,6 +6,11 @@ import pypdfium2 as pdfium  # type: ignore[import-untyped]
 import pytest
 
 from weread_cli.reading.source_positions import prepare_document
+from weread_cli.reading.text_selection import (
+    TextSelectionSession,
+    build_selection_snapshot,
+    extract_text,
+)
 from weread_cli.rendering.graphics_render import RenderSession, RenderWorkerProcess
 
 pytestmark = [pytest.mark.macos_native, pytest.mark.asyncio(loop_scope="module")]
@@ -272,5 +277,57 @@ async def test_nonempty_source_producing_zero_spans_fails_explicitly(
             await session.paginate(
                 prepared, stylesheet="body { display: none; }", images={}, width=320, height=400
             )
+    finally:
+        await session.close()
+
+
+async def test_native_glyph_boxes_restore_mixed_cjk_english_br_and_footnote_selection(
+    tmp_path: Path,
+    native_render_worker: RenderWorkerProcess,
+) -> None:
+    """真实 WeasyPrint/Pango 契约：多段中英混排、软折行、<br> 硬换行与图片型脚注的字素盒及选区文本完全还原。"""
+    source = (
+        "<html><body>"
+        "<p>中文长句在窄版心内自动软折行拼接，"
+        "English words wrap smoothly across lines"
+        '<img alt="行内脚注说明" class="qqreader-footnote" src="../Images/note.png"/>'
+        "尾句收束。</p>"
+        "<p>春眠不觉晓<br/>处处闻啼鸟</p>"
+        '<p><img src="missing.png" alt="配图"/></p>'
+        "</body></html>"
+    )
+    prepared = prepare_document(source, "epub")
+    session = RenderSession(tmp_path, worker=native_render_worker)
+    try:
+        count = await session.paginate(
+            prepared,
+            stylesheet="",
+            images={},
+            width=260,
+            height=520,
+            font_size=18,
+            line_height=1.5,
+        )
+        assert count == 1
+        assert session.page_map is not None
+
+        snapshot = build_selection_snapshot(prepared, session.page_map, [(0, 0.0, 520.0)])
+        assert snapshot.pages == (0,)
+        assert len(snapshot.lines) >= 4
+        assert all(glyph.width > 0 and glyph.height > 0 for glyph in snapshot.glyphs)
+
+        expected_p1 = (
+            "中文长句在窄版心内自动软折行拼接，English words wrap smoothly across lines尾句收束。"
+        )
+        expected_p2 = "春眠不觉晓\n处处闻啼鸟"
+        assert (
+            extract_text(snapshot, 0, len(snapshot.glyphs) - 1) == f"{expected_p1}\n{expected_p2}"
+        )
+
+        selection = TextSelectionSession()
+        assert selection.enter_cursor(snapshot)
+        assert selection.yank_paragraph_text() == expected_p1
+        assert selection.move_paragraph_forward() is True
+        assert selection.yank_paragraph_text() == expected_p2
     finally:
         await session.close()

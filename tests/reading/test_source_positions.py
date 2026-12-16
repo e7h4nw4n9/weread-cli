@@ -370,3 +370,78 @@ async def test_load_resume_normalizes_legacy_local_anchor_and_preserves_changed_
     )
     _, stale_point, _ = await load_resume(cast(Any, StubProvider()), book, [chapter], stale_plan)
     assert stale_point.anchor == stale
+
+
+def test_prepare_document_records_paragraph_break_whitespace_and_pre_metadata_without_changing_revision_or_html() -> (
+    None
+):
+    """源文档解析记录段落、显式硬换行、行内折叠空白与保留换行上下文，且不改变正文版本、HTML 输出与渲染缓存指纹。"""
+    from hashlib import sha256
+
+    from weread_cli.rendering.session_render_cache import build_render_fingerprint
+
+    source = (
+        "<p><span>hello</span> <span>world</span><br/>第二行"
+        '<img class="qqreader-footnote" alt="注" src="n.png"/>续</p>'
+        "<pre>a\nb</pre>"
+    )
+    prepared = prepare_document(source, "epub")
+
+    # 严格锁死既有正文版本与 HTML 排版输出零变更。
+    assert prepared.revision == "9b0b6d41ca877a3a1acdcd9e109763ded0a20a09244e7722ca182b31d34d2aee"
+    assert prepared.html == (
+        '<p><span><weread-text data-weread-run="t0">hello</weread-text></span> '
+        '<span><weread-text data-weread-run="t1">world</weread-text></span>'
+        '<br/><weread-text data-weread-run="t2">第二行</weread-text>'
+        '<img class="qqreader-footnote" alt="注" src="n.png" data-weread-run="i3"/>'
+        '<weread-text data-weread-run="t4">续</weread-text></p>'
+        '<pre><weread-text data-weread-run="t5">a\nb</weread-text></pre>'
+    )
+    fingerprint = build_render_fingerprint(
+        revision=prepared.revision,
+        stylesheet="",
+        images={},
+        width=800,
+        height=600,
+        font_size=20.0,
+        line_height=1.6,
+        foreground="#ffffff",
+        background="#000000",
+    )
+    assert fingerprint.revision == prepared.revision
+
+    t0, t1, t2, t4, t5 = (
+        prepared.runs["t0"],
+        prepared.runs["t1"],
+        prepared.runs["t2"],
+        prepared.runs["t4"],
+        prepared.runs["t5"],
+    )
+    assert t0.paragraph_id == t1.paragraph_id == t2.paragraph_id == t4.paragraph_id
+    assert t5.paragraph_id > t4.paragraph_id
+    assert t0.whitespace_before is False
+    assert t1.whitespace_before is True
+    assert t2.hard_breaks_before == 1 and t2.whitespace_before is False
+    assert t4.hard_breaks_before == 0 and t4.whitespace_before is False
+    assert t0.preserve_newlines is False and t5.preserve_newlines is True
+
+    # 连续 <br><br>、嵌套块级元素与 <pre> 跨标签换行均准确记录。
+    rich = (
+        "<div><p>段一<br><br>段一末</p><p>段二</p></div>"
+        "<pre><span>line1</span>\n<span>line2</span></pre>"
+    )
+    rich_doc = prepare_document(rich, "epub")
+    assert rich_doc.runs["t0"].paragraph_id == rich_doc.runs["t1"].paragraph_id
+    assert rich_doc.runs["t1"].hard_breaks_before == 2
+    assert rich_doc.runs["t2"].paragraph_id > rich_doc.runs["t1"].paragraph_id
+    assert rich_doc.runs["t2"].hard_breaks_before == 0
+    assert rich_doc.runs["t3"].preserve_newlines is True
+    assert rich_doc.runs["t4"].preserve_newlines is True
+    assert rich_doc.runs["t4"].hard_breaks_before == 1
+
+    # TXT 格式标记保留字面换行且正文版本不变。
+    txt_source = "第一行\n第二行"
+    txt_doc = prepare_document(txt_source, "txt")
+    assert txt_doc.revision == sha256(txt_source.encode()).hexdigest()
+    assert txt_doc.runs["t0"].preserve_newlines is True
+    assert txt_doc.runs["t0"].paragraph_id == 0

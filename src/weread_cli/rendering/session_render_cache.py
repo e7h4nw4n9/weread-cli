@@ -12,6 +12,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
+from weread_cli.core.config import (
+    DEFAULT_FONT_FAMILY,
+    DEFAULT_MARGIN_X,
+    DEFAULT_MARGIN_Y,
+    has_sufficient_viewport,
+)
 from weread_cli.core.diagnostics import debug, warning
 from weread_cli.core.positions import PageMap, PreparedDocument
 from weread_cli.rendering import graphics_render
@@ -117,9 +123,13 @@ class RenderFingerprint:
     font_size: float
     line_height: float
     foreground: str
+    background: str = ""
     book_id: str = ""
     chapter_uid: str = ""
     letter_spacing_scale: float = DEFAULT_LETTER_SPACING_SCALE
+    margin_y: int = DEFAULT_MARGIN_Y
+    margin_x: int = DEFAULT_MARGIN_X
+    font_family: str = DEFAULT_FONT_FAMILY
 
 
 def build_render_fingerprint(
@@ -132,11 +142,15 @@ def build_render_fingerprint(
     font_size: float,
     line_height: float,
     foreground: str,
+    background: str = "",
     book_id: str = "",
     chapter_uid: str = "",
     letter_spacing_scale: float = DEFAULT_LETTER_SPACING_SCALE,
+    margin_y: int = DEFAULT_MARGIN_Y,
+    margin_x: int = DEFAULT_MARGIN_X,
+    font_family: str = DEFAULT_FONT_FAMILY,
 ) -> RenderFingerprint:
-    """根据正文版本 revision、样式、插图、视口、字号、行距、阅读字间距倍率与前景色构造严格排版指纹。"""
+    """根据正文版本、样式、插图、视口、字号、行距、阅读字间距倍率、页边距、正文字体、前景色与背景色构造严格排版指纹。"""
     return RenderFingerprint(
         revision=revision,
         stylesheet_digest=sha256(stylesheet.encode("utf-8")).hexdigest(),
@@ -146,9 +160,13 @@ def build_render_fingerprint(
         font_size=round(float(font_size), 4),
         line_height=round(float(line_height), 4),
         foreground=foreground,
+        background=background,
         book_id=book_id,
         chapter_uid=chapter_uid,
         letter_spacing_scale=round(float(letter_spacing_scale), 4),
+        margin_y=int(margin_y),
+        margin_x=int(margin_x),
+        font_family=font_family,
     )
 
 
@@ -372,10 +390,18 @@ class SessionRenderWorkspace:
         line_height: float = 1.6,
         letter_spacing_scale: float = DEFAULT_LETTER_SPACING_SCALE,
         foreground: str = "#000000",
+        background: str | None = None,
+        margin_y: int = DEFAULT_MARGIN_Y,
+        margin_x: int = DEFAULT_MARGIN_X,
+        font_family: str = DEFAULT_FONT_FAMILY,
         initial_pages: Sequence[int] = PRERENDER_INITIAL_PAGES,
     ) -> bool:
-        """低优先级将 prepared（book_id/chapter_uid/stylesheet/images）按视口（width/height/font_size/line_height/letter_spacing_scale/foreground）与 initial_pages 预渲染写入会话缓存，遇前台占用或失败静默让路。"""
-        if self._closed or self.foreground_busy or width < 160 or height < 160:
+        """低优先级将 prepared 按视口与排版参数（含页边距、正文字体与终端背景色）预渲染写入会话缓存，遇前台占用或失败静默让路。"""
+        if (
+            self._closed
+            or self.foreground_busy
+            or not has_sufficient_viewport(width, height, margin_x=margin_x, margin_y=margin_y)
+        ):
             return False
         fingerprint = build_render_fingerprint(
             revision=prepared.revision,
@@ -387,8 +413,12 @@ class SessionRenderWorkspace:
             line_height=line_height,
             letter_spacing_scale=letter_spacing_scale,
             foreground=foreground,
+            background=background or "",
             book_id=book_id,
             chapter_uid=chapter_uid,
+            margin_y=margin_y,
+            margin_x=margin_x,
+            font_family=font_family,
         )
         if self.has_entry(fingerprint):
             return True
@@ -426,6 +456,10 @@ class SessionRenderWorkspace:
                     line_height=line_height,
                     letter_spacing_scale=letter_spacing_scale,
                     foreground=foreground,
+                    background=background,
+                    margin_y=margin_y,
+                    margin_x=margin_x,
+                    font_family=font_family,
                     landing="start",
                     initial_pages=initial_pages,
                     write_pdf=True,

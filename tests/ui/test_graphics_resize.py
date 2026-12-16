@@ -68,7 +68,8 @@ async def test_resize_updates_real_page_and_keeps_character(
     assert isinstance(path, Path)
     area = screen.query_one("#graphics-page").content_size
     with Image.open(path) as image:
-        assert image.size == (area.width * 8, area.height * 16)
+        assert image.size == (672, area.height * 16)
+    assert screen.pages.page_cols == 84
     assert screen.session.page_map is not None
     assert screen.session.page_map.locate(anchor) == screen.current_page
     assert not previous.exists()
@@ -86,7 +87,8 @@ async def test_pixel_density_change_with_same_grid_updates_page_and_image_cache(
     assert isinstance(path, Path)
     area = screen.query_one("#graphics-page").content_size
     with Image.open(path) as image:
-        assert image.size == (1600, area.height * 40)
+        assert image.size == (1580, area.height * 40)
+    assert screen.pages.page_cols == 79
     caps = terminal.terminal_capabilities()
     assert (caps.cell_width, caps.cell_height) == (20, 40)
 

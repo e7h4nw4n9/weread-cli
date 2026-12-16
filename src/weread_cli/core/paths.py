@@ -14,6 +14,11 @@ def _xdg_base(env_name: str, fallback: str) -> Path:
     return Path.home() / fallback
 
 
+def config_path() -> Path:
+    """返回用户只读 TOML 配置文件默认路径。"""
+    return _xdg_base("XDG_CONFIG_HOME", ".config") / APP_NAME / "config.toml"
+
+
 def progress_db_path() -> Path:
     """返回本地阅读记录与同步状态数据库默认路径。"""
     return _xdg_base("XDG_DATA_HOME", ".local/share") / APP_NAME / "progress.sqlite3"

@@ -1,6 +1,6 @@
 """注释选取模式角标覆盖层：仅复制当前可见页位图并绘制反色角标，不修改原图或重排 PDF。"""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from PIL import Image as PillowImage
@@ -9,24 +9,32 @@ from textual_image.widget import AutoImage, Image, SixelImage
 
 from weread_cli.core.annotations import Annotation
 from weread_cli.rendering.terminal_image import composite_sixel_edges
+from weread_cli.ui.overlay_lifecycle import (
+    DeferredSlotCleaner,
+    StaleSlotResources,
+    detach_slot_renderable,
+    update_slot_image,
+)
 
-MAX_VISIBLE_HINT_PAGES = 2
+MAX_VISIBLE_HINT_PAGES = 4
+MIN_HINT_FONT_SIZE = 12
 
 
 def _draw_badges(
     bitmap: PillowImage.Image,
     items: Sequence[tuple[str, Annotation]],
     *,
-    cell_height: int,
+    font_size: int,
     foreground: str,
     background: str,
 ) -> None:
-    """在 bitmap 上按 cell_height、foreground/background 绘制 items 终端反色角标。"""
+    """在 bitmap 上按目标角标字号 font_size 与 foreground/background 绘制 items 终端反色角标。"""
     draw = ImageDraw.Draw(bitmap)
-    font_size = max(12, min(20, round(cell_height * 0.9)))
-    font = ImageFont.load_default(size=font_size)
-    pad_x = max(3, font_size // 4)
-    pad_y = max(2, font_size // 6)
+    badge_font_size = max(MIN_HINT_FONT_SIZE, font_size)
+    font = ImageFont.load_default(size=badge_font_size)
+    pad_x = max(3, badge_font_size // 4)
+    pad_y = max(2, badge_font_size // 6)
+    radius = max(3, badge_font_size // 5)
     page_width, page_height = bitmap.size
     for label, annotation in items:
         left_box, top_box, right_box, bottom_box = font.getbbox(label)
@@ -39,7 +47,7 @@ def _draw_badges(
         y = max(0, min(round(annotation.top) - 2, max(0, page_height - badge_height - 1)))
         draw.rounded_rectangle(
             (x, y, x + badge_width, y + badge_height),
-            radius=3,
+            radius=radius,
             fill=foreground,
             outline=background,
             width=1,
@@ -61,6 +69,7 @@ class AnnotationOverlay:
         for widget in self.slots:
             widget.display = False
         self.bitmaps: list[PillowImage.Image] = []
+        self._cleaner = DeferredSlotCleaner()
 
     @property
     def active(self) -> bool:
@@ -73,15 +82,21 @@ class AnnotationOverlay:
         page_paths: dict[int, Path],
         *,
         page_rows: int,
-        cell_height: int,
+        font_size: int,
         foreground: str,
         background: str,
+        page_width_cols: int,
+        page_offsets: Mapping[int, tuple[int, int]],
     ) -> None:
-        """按 hints_by_page 与 page_paths，在 page_rows/cell_height 及 foreground/background 下绘制角标。"""
-        self.clear()
-        for slot, (page_index, items) in zip(
-            self.slots, sorted(hints_by_page.items()), strict=False
-        ):
+        """按 hints_by_page 与 page_paths，在 page_rows/font_size 及 foreground/background 下绘制角标；page_width_cols 与 page_offsets 对齐单/双页槽位。"""
+        stale_batch = StaleSlotResources(renderables=[], bitmaps=list(self.bitmaps))
+        self.bitmaps.clear()
+        is_sixel = Image is SixelImage
+        used_slots = 0
+
+        for page_index, items in sorted(hints_by_page.items()):
+            if used_slots >= MAX_VISIBLE_HINT_PAGES:
+                break
             path = page_paths.get(page_index)
             if not items or path is None or not path.is_file():
                 continue
@@ -90,25 +105,40 @@ class AnnotationOverlay:
             _draw_badges(
                 bitmap,
                 items,
-                cell_height=cell_height,
+                font_size=font_size,
                 foreground=foreground,
                 background=background,
             )
-            if Image is SixelImage:
+            if is_sixel:
                 composed = composite_sixel_edges(bitmap, background)
                 bitmap.close()
                 bitmap = composed
-            slot.styles.height = page_rows
-            slot.styles.offset = (0, page_index * page_rows)
-            slot.image = bitmap
-            slot.display = True
+            slot = self.slots[used_slots]
+            old_renderable = detach_slot_renderable(slot)
+            if old_renderable is not None:
+                stale_batch.renderables.append(old_renderable)
+            update_slot_image(
+                slot,
+                bitmap,
+                width_cols=page_width_cols,
+                height_rows=page_rows,
+                offset=page_offsets[page_index],
+                is_sixel=is_sixel,
+            )
             self.bitmaps.append(bitmap)
+            used_slots += 1
 
-    def clear(self) -> None:
-        """先释放协议图像并隐藏槽位，再关闭由本组件持有的全部位图。"""
-        for widget in self.slots:
-            widget.image = None
-            widget.display = False
-        for bitmap in self.bitmaps:
-            bitmap.close()
+        for unused_index in range(used_slots, MAX_VISIBLE_HINT_PAGES):
+            self._cleaner.clear_slot(self.slots[unused_index], None, stale_batch)
+
+        self._cleaner.defer_or_release(self.slots, stale_batch, immediate=False)
+
+    def clear(self, *, immediate: bool = False) -> None:
+        """脱离协议图像并隐藏全部角标槽位；immediate=True 时同步释放所有旧图与旧位图。"""
+        stale_batch = StaleSlotResources(renderables=[], bitmaps=list(self.bitmaps))
         self.bitmaps.clear()
+        for widget in self.slots:
+            self._cleaner.clear_slot(widget, None, stale_batch)
+        if immediate:
+            self._cleaner.release_all()
+        self._cleaner.defer_or_release(self.slots, stale_batch, immediate=immediate)

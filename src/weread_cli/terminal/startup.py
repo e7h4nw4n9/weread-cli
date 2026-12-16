@@ -6,9 +6,15 @@ import re
 import select
 import subprocess
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from time import monotonic
 from typing import Literal
+
+from weread_cli.core.config import (
+    DEFAULT_FONT_FAMILY,
+    DEFAULT_RENDER_PROTOCOL,
+    RenderProtocolMode,
+)
 
 
 @dataclass(frozen=True)
@@ -22,8 +28,11 @@ class TerminalProbe:
     background: str = ""
 
 
-def probe_terminal(timeout: float = 1.0) -> TerminalProbe:
-    """在标准输入输出终端查询能力，timeout 是所有回复共享的总秒数上限。"""
+def probe_terminal(timeout: float = 1.0, *, require_protocol: bool = True) -> TerminalProbe:
+    """在标准输入输出终端查询能力，timeout 是所有回复共享的总秒数上限。
+
+    require_protocol 为 False 时（强制图形协议模式）不等待协议回复即可提前返回。
+    """
     import termios
     import tty
 
@@ -48,7 +57,7 @@ def probe_terminal(timeout: float = 1.0) -> TerminalProbe:
                 response += part
                 result = _terminal_reply(response)
                 if (
-                    result.protocol
+                    (not require_protocol or result.protocol)
                     and result.cell_width
                     and result.cell_height
                     and result.foreground
@@ -95,11 +104,18 @@ class StartupReport:
     terminal: TerminalProbe = field(default_factory=TerminalProbe)
     issues: list[str] = field(default_factory=list)
     native_ready: bool = False
+    configured_protocol: RenderProtocolMode = DEFAULT_RENDER_PROTOCOL
+    detected_protocol: str = ""
 
 
-def check_environment() -> StartupReport:
-    """集中检查本地必要能力；不读取账号，不安装软件或修改配置。"""
-    report = StartupReport()
+def check_environment(
+    *,
+    protocol: RenderProtocolMode = DEFAULT_RENDER_PROTOCOL,
+    font_family: str = DEFAULT_FONT_FAMILY,
+) -> StartupReport:
+    """集中检查本地必要能力；支持按配置强制图形协议并按生效正文字体做原生字形自检。"""
+    report = StartupReport(configured_protocol=protocol)
+    forced_protocol = protocol if protocol != "auto" else ""
     if sys.platform != "darwin":
         report.issues.append("当前系统不是 macOS；请在 macOS 的原生 Ghostty 中运行。")
     if not sys.stdin.isatty() or not sys.stdout.isatty():
@@ -108,11 +124,14 @@ def check_environment() -> StartupReport:
         )
     elif os.name == "posix":
         try:
-            report.terminal = probe_terminal()
+            probed = probe_terminal(require_protocol=not forced_protocol)
         except (OSError, ValueError):
             report.issues.append("终端查询失败；请在原生 Ghostty 新窗口中重试。")
+            probed = TerminalProbe()
+        report.detected_protocol = probed.protocol
+        report.terminal = replace(probed, protocol=forced_protocol) if forced_protocol else probed
         terminal = report.terminal
-        if not terminal.protocol:
+        if not forced_protocol and not terminal.protocol:
             report.issues.append(
                 "图像协议查询无有效回复或已超时；请使用支持 Kitty Graphics 或 Sixel 的原生 Ghostty，退出终端复用器后重试。"
             )
@@ -129,7 +148,13 @@ def check_environment() -> StartupReport:
 
         try:
             result = subprocess.run(
-                [sys.executable, "-m", "weread_cli.rendering.native_check"],
+                [
+                    sys.executable,
+                    "-m",
+                    "weread_cli.rendering.native_check",
+                    "--font-family",
+                    font_family,
+                ],
                 capture_output=True,
                 text=True,
                 env=render_environment(),
@@ -141,9 +166,15 @@ def check_environment() -> StartupReport:
             else:
                 kind = data.get("kind", "render")
                 if kind == "font":
-                    report.issues.append(
-                        "排版引擎缺少测试中文字符的字形；请用 macOS 字体册启用或下载宋体 Songti SC 后重试。"
-                    )
+                    if font_family == DEFAULT_FONT_FAMILY:
+                        report.issues.append(
+                            "排版引擎缺少测试中文字符的字形；请用 macOS 字体册启用或下载宋体 Songti SC 后重试。"
+                        )
+                    else:
+                        report.issues.append(
+                            f"排版引擎缺少测试中文字符的字形（当前配置字体 {font_family}）；"
+                            "请确认该字体已安装或调整 config.toml 中的 reader.font_family。"
+                        )
                 else:
                     report.issues.append(_native_dependency_guidance("render"))
         except subprocess.TimeoutExpired:
@@ -187,11 +218,11 @@ def initialize_graphics(terminal: TerminalProbe) -> None:
     )
 
     from weread_cli.terminal.terminal import (
-        patch_tgp_cleanup,
+        patch_graphics_runtime,
         set_terminal_cell_size,
         set_terminal_colors,
     )
 
     set_terminal_cell_size(terminal.cell_width, terminal.cell_height)
-    patch_tgp_cleanup()
+    patch_graphics_runtime()
     set_terminal_colors(terminal.foreground, terminal.background)

@@ -10,6 +10,12 @@ from PIL import Image
 from weasyprint import CSS, HTML  # type: ignore[import-untyped]
 from weasyprint.urls import URLFetcher, URLFetcherResponse  # type: ignore[import-untyped]
 
+from weread_cli.core.config import (
+    DEFAULT_FONT_FAMILY,
+    DEFAULT_MARGIN_X,
+    DEFAULT_MARGIN_Y,
+    has_sufficient_viewport,
+)
 from weread_cli.core.diagnostics import debug
 from weread_cli.reading.document import is_footnote_marker, lazy_image_source
 from weread_cli.rendering.book_style import normalize_inline_style, normalize_stylesheet
@@ -21,6 +27,7 @@ from weread_cli.rendering.letter_spacing import (
     apply_letter_spacing_spans,
     effective_letter_spacing,
 )
+from weread_cli.rendering.page_layout import spread_pages_for_index
 from weread_cli.rendering.render_worker import rasterize_pdf_pages
 
 BASE_URL = "https://weread.invalid/"
@@ -156,23 +163,23 @@ def _prepare_annotations(root: Any) -> tuple[dict[str, dict[str, str]], dict[str
     return candidates, stats
 
 
-def _normalize_document_styles(element: Any) -> None:
-    """递归规范化排版输入节点 element 内的 <style> 与内联 style，跳过 SVG 子树且不改动原文。"""
+def _normalize_document_styles(element: Any, *, background: str | None = None) -> None:
+    """递归规范化排版输入节点 element 内的 <style> 与内联 style，按 background 自适应批注色并跳过 SVG 子树。"""
     # XML 注释等非元素节点的 tag 不是字符串；XHTML 节点可能携带 {namespace} 前缀。
     tag = element.tag.rsplit("}", 1)[-1].lower() if isinstance(element.tag, str) else ""
     if tag == "svg":
         return
     if tag == "style" and element.text:
-        element.text = normalize_stylesheet(element.text)
+        element.text = normalize_stylesheet(element.text, background=background)
     raw_style = element.get("style")
     if raw_style is not None:
-        normalized = normalize_inline_style(raw_style)
+        normalized = normalize_inline_style(raw_style, background=background)
         if normalized:
             element.set("style", normalized)
         else:
             element.attrib.pop("style", None)
     for child in element:
-        _normalize_document_styles(child)
+        _normalize_document_styles(child, background=background)
 
 
 def _select_target_pages(
@@ -189,7 +196,9 @@ def _select_target_pages(
         if selected:
             return selected
 
-    fallback = [page_count - 1] if job.get("landing") == "end" else [0]
+    columns = 2 if job.get("columns") == 2 else 1
+    fallback_page = page_count - 1 if job.get("landing") == "end" else 0
+    fallback = spread_pages_for_index(fallback_page, page_count, columns)
     raw_anchor = job.get("target_anchor")
     if not isinstance(raw_anchor, dict):
         return fallback
@@ -210,6 +219,8 @@ def _select_target_pages(
         return fallback
 
     page = int(matched["page"])
+    if columns == 2:
+        return spread_pages_for_index(page, page_count, columns)
     line_id = int(matched.get("line", -1))
     if line_id >= 0:
         line_top = min(
@@ -272,7 +283,11 @@ def paginate(job: dict[str, Any], *, write_full_pdf: bool = False) -> dict[str, 
     global _cached_document
 
     width, height = int(job["width"]), int(job["height"])
-    if width < 160 or height < 160:
+    margin_y = int(job.get("margin_y", DEFAULT_MARGIN_Y))
+    margin_x = int(job.get("margin_x", DEFAULT_MARGIN_X))
+    font_family = str(job.get("font_family", DEFAULT_FONT_FAMILY))
+    content_height = height - 2 * margin_y
+    if not has_sufficient_viewport(width, height, margin_x=margin_x, margin_y=margin_y):
         raise ValueError("阅读区域太小，请扩大终端窗口后重试。")
     fetcher = CachedResources(job["images"])
     font_size = job.get("font_size", 20)
@@ -281,12 +296,13 @@ def paginate(job: dict[str, Any], *, write_full_pdf: bool = False) -> dict[str, 
     cjk_em, latin_em = effective_letter_spacing(letter_spacing_scale)
     foreground = job["foreground"]
     css = f"""
-    @page {{ size: {width}px {height}px !important; margin: 24px 32px !important;
+    @page {{ size: {width}px {height}px !important; margin: {margin_y}px {margin_x}px !important;
              background: transparent !important; }}
-    html, body {{ font-family: 'Songti SC', serif !important; font-size: {font_size}px !important;
+    html, body {{ font-family: {font_family} !important; font-size: {font_size}px !important;
             line-height: {line_height} !important; letter-spacing: {latin_em:g}em !important; }}
-    html, body, *, *::before, *::after {{ color: {foreground} !important; background: transparent !important; }}
-    img {{ max-width: 100%; max-height: {height - 48}px; height: auto; }}
+    html, body {{ color: {foreground} !important; }}
+    html, body, *, *::before, *::after {{ background: transparent !important; }}
+    img {{ max-width: 100%; max-height: {content_height}px; height: auto; }}
     .{CJK_SPACING_CLASS} {{ letter-spacing: {cjk_em:g}em !important; }}
     .{PUNCT_SPACING_CLASS} {{ letter-spacing: 0 !important; }}
     weread-ls {{ display: inline !important; }}
@@ -304,14 +320,23 @@ def paginate(job: dict[str, Any], *, write_full_pdf: bool = False) -> dict[str, 
         }
         """
     html = HTML(string=job["source"], base_url=BASE_URL, url_fetcher=fetcher)
+    raw_background = job.get("background")
+    background = (
+        raw_background.strip()
+        if isinstance(raw_background, str) and raw_background.strip()
+        else None
+    )
     # 只改变排版输入，不改原文、对象身份或源偏移；脚注标记原地改为紧凑角标，普通缺图保留固定占位。
     candidates, stats = _prepare_annotations(html.etree_element)
-    _normalize_document_styles(html.etree_element)
+    _normalize_document_styles(html.etree_element, background=background)
     if cjk_em > 0 or latin_em > 0:
         apply_letter_spacing_spans(html.etree_element)
-    book_stylesheet = normalize_stylesheet(job["stylesheet"])
+    book_stylesheet = normalize_stylesheet(job["stylesheet"], background=background)
+    # 在原书样式之前重置 WeasyPrint UA 对链接与 mark 的默认蓝/黑色，避免未声明颜色的正文在深色终端失真。
+    ua_color_reset = CSS(string=":link, mark { color: inherit; }")
     document = html.render(
         stylesheets=[
+            ua_color_reset,
             CSS(string=book_stylesheet, base_url=BASE_URL, url_fetcher=fetcher),
             CSS(string=css),
         ],

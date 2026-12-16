@@ -235,7 +235,7 @@ def test_successful_startup_is_silent(
     report = startup.StartupReport(
         terminal=startup.TerminalProbe("kitty", 10, 20, "#000000", "#ffffff")
     )
-    monkeypatch.setattr(startup, "check_environment", lambda: report)
+    monkeypatch.setattr(startup, "check_environment", lambda **_kwargs: report)
     assert check_startup() == report.terminal
     assert capsys.readouterr().out == ""
     check_startup(verbose=True)
@@ -304,7 +304,7 @@ def test_doctor_supports_parent_and_subcommand_log_level(
     report = startup.StartupReport(
         terminal=startup.TerminalProbe("kitty", 10, 20, "#000000", "#ffffff")
     )
-    monkeypatch.setattr(startup, "check_environment", lambda: report)
+    monkeypatch.setattr(startup, "check_environment", lambda **_kwargs: report)
 
     result = CliRunner().invoke(cli_app, arguments, env=_CLI_ENV)
     assert result.exit_code == 0, result.output
@@ -329,3 +329,125 @@ def test_logout_logs_info_when_log_level_info(
     assert diagnostics.current_level_name() == "info"
     content = (tmp_path / ".local/state/weread-cli/weread.log").read_text()
     assert '"stage": "account.logout"' in content
+
+
+@pytest.mark.parametrize(
+    ("arguments", "config_level", "expected_level"),
+    [
+        (["doctor"], "info", "info"),
+        (["--debug", "doctor"], "error", "debug"),
+        (["--debug", "--log-level", "error", "doctor"], "info", "error"),
+        (["doctor", "--log-level", "debug"], "error", "debug"),
+    ],
+)
+def test_logging_level_precedence_with_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    arguments: list[str],
+    config_level: str,
+    expected_level: str,
+) -> None:
+    """日志等级严格遵循 CLI --log-level > CLI --debug > config.toml > warning。"""
+    from weread_cli.core import diagnostics
+    from weread_cli.terminal import startup
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    cfg = tmp_path / "config" / "weread-cli" / "config.toml"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text(f'[logging]\nlevel = "{config_level}"\n', encoding="utf-8")
+
+    report = startup.StartupReport(
+        terminal=startup.TerminalProbe("kitty", 10, 20, "#000000", "#ffffff"),
+        detected_protocol="kitty",
+    )
+    monkeypatch.setattr(startup, "check_environment", lambda **_kwargs: report)
+
+    result = CliRunner().invoke(cli_app, arguments, env=_CLI_ENV)
+    assert result.exit_code == 0, result.output
+    assert diagnostics.current_level_name() == expected_level
+
+
+def test_logout_respects_config_log_level(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """logout 子命令未传 --log-level 时应遵循 config.toml 中的 [logging].level。"""
+    from weread_cli.account.credentials import CredentialStore
+    from weread_cli.core import diagnostics
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    cfg = tmp_path / "config" / "weread-cli" / "config.toml"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text('[logging]\nlevel = "info"\n', encoding="utf-8")
+
+    store = CredentialStore()
+    monkeypatch.setattr(CredentialStore, "system", classmethod(lambda cls: store))
+
+    result = CliRunner().invoke(cli_app, ["logout"], env=_CLI_ENV)
+    assert result.exit_code == 0, result.output
+    assert diagnostics.current_level_name() == "info"
+    content = (tmp_path / ".local/state/weread-cli/weread.log").read_text()
+    assert '"stage": "account.logout"' in content
+
+
+def test_doctor_passes_protocol_and_font_and_shows_config_warnings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """doctor 透传配置协议与正文字体，打印配置告警并清晰展示配置强制协议与探测结果。"""
+    from weread_cli.terminal import startup
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    cfg = tmp_path / "config" / "weread-cli" / "config.toml"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text(
+        '[rendering]\nprotocol = "sixel"\n[reader]\nfont_family = "PingFang SC"\nfont_scale = 99\n',
+        encoding="utf-8",
+    )
+
+    received: list[dict[str, object]] = []
+
+    def fake_check_environment(
+        *, protocol: str = "auto", font_family: str = "'Songti SC', serif"
+    ) -> startup.StartupReport:
+        received.append({"protocol": protocol, "font_family": font_family})
+        return startup.StartupReport(
+            terminal=startup.TerminalProbe("sixel", 10, 20, "#000000", "#ffffff"),
+            configured_protocol="sixel",
+            detected_protocol="kitty",
+        )
+
+    monkeypatch.setattr(startup, "check_environment", fake_check_environment)
+
+    result = CliRunner().invoke(cli_app, ["doctor"], env=_CLI_ENV)
+    assert result.exit_code == 0, result.output
+    assert received == [{"protocol": "sixel", "font_family": "PingFang SC"}]
+    assert "reader.font_scale" in result.output
+    assert "sixel" in result.output and "配置强制" in result.output and "kitty" in result.output
+    assert "PingFang SC" in result.output
+
+
+def test_default_launch_respects_config_log_level(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """默认 weread 入口未传 CLI 日志参数时应遵循 config.toml 的 [logging].level。"""
+    from weread_cli import cli
+    from weread_cli.core import diagnostics
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    cfg = tmp_path / "config" / "weread-cli" / "config.toml"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text('[logging]\nlevel = "info"\n', encoding="utf-8")
+
+    observed_levels: list[str] = []
+
+    def fake_run_reader(_debug: bool, _loaded_config: object) -> None:
+        observed_levels.append(diagnostics.current_level_name())
+
+    monkeypatch.setattr(cli, "_run_reader", fake_run_reader)
+
+    result = CliRunner().invoke(cli_app, [], env=_CLI_ENV)
+    assert result.exit_code == 0, result.output
+    assert observed_levels == ["info"]
+    content = (tmp_path / ".local/state/weread-cli/weread.log").read_text()
+    assert '"stage": "app.start"' in content

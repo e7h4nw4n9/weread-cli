@@ -674,3 +674,234 @@ async def test_prerender_chapter_distinguishes_letter_spacing_scale(
         await matched.close()
         await mismatched.close()
         await workspace.close()
+
+
+async def test_static_layout_config_affects_fingerprint_jobs_and_net_viewport(
+    tmp_path: Path,
+) -> None:
+    """页边距与正文字体进入渲染指纹与 paginate 载荷，并在净内容区不足 96px 时拒绝渲染。"""
+    worker = FakeRenderWorker()
+    prepared = prepare_document("<html><body><p>静态排版参数测试正文。</p></body></html>")
+    workspace = SessionRenderWorkspace(tmp_path / "render", worker=worker)
+    first = RenderSession(tmp_path / "render", workspace=workspace)
+    second = RenderSession(tmp_path / "render", workspace=workspace)
+    third = RenderSession(tmp_path / "render", workspace=workspace)
+    try:
+        fp_base = build_render_fingerprint(
+            revision=prepared.revision,
+            stylesheet="",
+            images={},
+            width=400,
+            height=400,
+            font_size=20.0,
+            line_height=1.6,
+            foreground="#000000",
+            margin_y=24,
+            margin_x=32,
+            font_family="'Songti SC', serif",
+        )
+        fp_margin = build_render_fingerprint(
+            revision=prepared.revision,
+            stylesheet="",
+            images={},
+            width=400,
+            height=400,
+            font_size=20.0,
+            line_height=1.6,
+            foreground="#000000",
+            margin_y=40,
+            margin_x=32,
+            font_family="'Songti SC', serif",
+        )
+        fp_font = build_render_fingerprint(
+            revision=prepared.revision,
+            stylesheet="",
+            images={},
+            width=400,
+            height=400,
+            font_size=20.0,
+            line_height=1.6,
+            foreground="#000000",
+            margin_y=24,
+            margin_x=32,
+            font_family="'PingFang SC', sans-serif",
+        )
+        assert len({fp_base, fp_margin, fp_font}) == 3
+
+        ok = await workspace.prerender_chapter(
+            prepared,
+            book_id="b1",
+            chapter_uid="c6",
+            stylesheet="",
+            images={},
+            width=400,
+            height=400,
+            margin_y=40,
+            margin_x=48,
+            font_family="'PingFang SC', sans-serif",
+        )
+        assert ok is True
+        paginate_job = next(job for job in worker.jobs if job["action"] == "paginate")
+        assert paginate_job["margin_y"] == 40
+        assert paginate_job["margin_x"] == 48
+        assert paginate_job["font_family"] == "'PingFang SC', sans-serif"
+
+        await first.paginate(
+            prepared,
+            stylesheet="",
+            images={},
+            width=400,
+            height=400,
+            margin_y=40,
+            margin_x=48,
+            font_family="'PingFang SC', sans-serif",
+            book_id="b1",
+            chapter_uid="c6",
+        )
+        assert first.cache_hit is True
+
+        await second.paginate(
+            prepared,
+            stylesheet="",
+            images={},
+            width=400,
+            height=400,
+            margin_y=24,
+            margin_x=48,
+            font_family="'PingFang SC', sans-serif",
+            book_id="b1",
+            chapter_uid="c6",
+        )
+        assert second.cache_hit is False
+
+        # 窗口 240px 扣除左右边距 2*80=160px 后净宽仅 80px (<96px)，预渲染跳过且前台报错。
+        skipped = await workspace.prerender_chapter(
+            prepared,
+            book_id="b1",
+            chapter_uid="c7",
+            stylesheet="",
+            images={},
+            width=240,
+            height=400,
+            margin_x=80,
+        )
+        assert skipped is False
+        with pytest.raises(RenderError):
+            await third.paginate(
+                prepared,
+                stylesheet="",
+                images={},
+                width=240,
+                height=400,
+                margin_x=80,
+                book_id="b1",
+                chapter_uid="c7",
+            )
+    finally:
+        await first.close()
+        await second.close()
+        await third.close()
+        await workspace.close()
+
+
+async def test_workspace_fingerprint_and_jobs_propagate_and_isolate_background(
+    tmp_path: Path,
+) -> None:
+    """build_render_fingerprint 区分 background；不同背景不误命中旧缓存，paginate 与 prerender 均透传 background。"""
+    fp_dark = build_render_fingerprint(
+        revision="rev1",
+        stylesheet="",
+        images={},
+        width=320,
+        height=400,
+        font_size=20,
+        line_height=1.6,
+        foreground="#c0caf5",
+        background="#24283b",
+    )
+    fp_light = build_render_fingerprint(
+        revision="rev1",
+        stylesheet="",
+        images={},
+        width=320,
+        height=400,
+        font_size=20,
+        line_height=1.6,
+        foreground="#c0caf5",
+        background="#ffffff",
+    )
+    assert fp_dark != fp_light
+    assert fp_dark.background == "#24283b"
+
+    worker = FakeRenderWorker()
+    workspace = SessionRenderWorkspace(tmp_path / "render", worker=worker)
+    prepared = prepare_document("<html><body><p>背景隔离正文</p></body></html>")
+    first = RenderSession(tmp_path / "render", workspace=workspace)
+    second = RenderSession(tmp_path / "render", workspace=workspace)
+    third = RenderSession(tmp_path / "render", workspace=workspace)
+    try:
+        # 后台预渲染带深色背景，job 载荷携带 background，后续同背景前台渲染应命中缓存。
+        ok = await workspace.prerender_chapter(
+            prepared,
+            book_id="b1",
+            chapter_uid="c8",
+            stylesheet="",
+            images={},
+            width=320,
+            height=400,
+            foreground="#c0caf5",
+            background="#24283b",
+        )
+        assert ok is True
+        prerender_job = next(job for job in worker.jobs if job["action"] == "paginate")
+        assert prerender_job.get("background") == "#24283b"
+
+        await first.paginate(
+            prepared,
+            stylesheet="",
+            images={},
+            width=320,
+            height=400,
+            foreground="#c0caf5",
+            background="#24283b",
+            book_id="b1",
+            chapter_uid="c8",
+        )
+        assert first.cache_hit is True
+
+        # 仅切换 background 为浅色：不得误命中深色缓存，且新 paginate 载荷写入新 background。
+        await second.paginate(
+            prepared,
+            stylesheet="",
+            images={},
+            width=320,
+            height=400,
+            foreground="#c0caf5",
+            background="#ffffff",
+            book_id="b1",
+            chapter_uid="c8",
+        )
+        assert second.cache_hit is False
+        await second.export_pdf()
+        paginate_jobs = [job for job in worker.jobs if job["action"] == "paginate"]
+        assert len(paginate_jobs) == 2
+        assert paginate_jobs[-1].get("background") == "#ffffff"
+
+        # 再次使用相同浅色背景应命中新条目。
+        await third.paginate(
+            prepared,
+            stylesheet="",
+            images={},
+            width=320,
+            height=400,
+            foreground="#c0caf5",
+            background="#ffffff",
+            book_id="b1",
+            chapter_uid="c8",
+        )
+        assert third.cache_hit is True
+    finally:
+        await first.close()
+        await second.close()
+        await third.close()
+        await workspace.close()

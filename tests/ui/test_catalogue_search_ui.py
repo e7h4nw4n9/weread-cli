@@ -7,6 +7,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from support.fake_timer import patch_search_debounce
 from support.ui_harness import wait_for_page as _wait_for_page
 from textual.app import App
 from textual.pilot import Pilot
@@ -161,7 +162,7 @@ async def test_catalogue_debounced_case_insensitive_search_preserves_indentation
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """目录弹窗按 / 顶部展开防抖搜索，保留缩进、隔离 q/g//、展示空态并支持 Esc 恢复当前章。"""
-    monkeypatch.setattr(SearchBar, "DEBOUNCE_SECONDS", 0.08)
+    timers = patch_search_debounce(monkeypatch)
     chapters = [
         Chapter("c1", "第一部分 Python 基础", level=1),
         Chapter("c2", "python 语法详解", level=2),
@@ -193,13 +194,14 @@ async def test_catalogue_debounced_case_insensitive_search_preserves_indentation
 
         # 输入混合大小写关键字：防抖前列表不变，防抖后忽略大小写过滤并保留层级缩进
         await pilot.press(*"pYtHoN")
+        assert len(timers.pending) == 1
         assert [str(label.content) for label in toc.query(Label)] == [
             "第一部分 Python 基础",
             "  python 语法详解",
             "    进阶 Asyncio",
             "尾声",
         ]
-        await pilot.pause(SearchBar.DEBOUNCE_SECONDS + 0.03)
+        await timers.flush(pilot)
         assert [str(label.content) for label in toc.query(Label)] == [
             "第一部分 Python 基础",
             "  python 语法详解",
@@ -208,9 +210,9 @@ async def test_catalogue_debounced_case_insensitive_search_preserves_indentation
 
         # 搜索框获焦时录入 q、g、/ 不关闭弹窗，正常写入输入框
         search.value = ""
-        await pilot.pause(SearchBar.DEBOUNCE_SECONDS + 0.03)
+        await timers.flush(pilot)
         await pilot.press("q", "g", "/")
-        await pilot.pause(SearchBar.DEBOUNCE_SECONDS + 0.03)
+        await timers.flush(pilot)
         assert app.screen is modal
         assert not dismissed
         assert search.value == "qg/"
@@ -248,7 +250,7 @@ async def test_catalogue_search_enter_and_down_jump_to_filtered_chapter_and_esca
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """阅读中搜索目录：Esc 取消不改变阅读位置，↓/Enter 切回过滤列表后回车跳到目标章首。"""
-    monkeypatch.setattr(SearchBar, "DEBOUNCE_SECONDS", 0.08)
+    timers = patch_search_debounce(monkeypatch)
     async with _reading_app(tmp_path, monkeypatch) as (app, pilot, store):
         screen = await _wait_for_page(app, pilot)
         previous = store.load("reader", "1")
@@ -263,7 +265,7 @@ async def test_catalogue_search_enter_and_down_jump_to_filtered_chapter_and_esca
         toc = first_modal.query_one("#toc-chapters", ListView)
         await pilot.press("/")
         await pilot.press(*"aLpHa")
-        await pilot.pause(SearchBar.DEBOUNCE_SECONDS + 0.03)
+        await timers.flush(pilot)
         assert [str(label.content) for label in toc.query(Label)] == ["  Chapter Alpha"]
 
         await pilot.press("escape")

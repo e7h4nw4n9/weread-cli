@@ -8,6 +8,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from support.fake_timer import patch_search_debounce
 from support.ui_harness import wait_for_page as _wait_for_page
 from textual.app import App
 from textual.pilot import Pilot
@@ -135,11 +136,23 @@ def test_build_help_sections_groups_four_modules_and_pins_current_module() -> No
     for token in ("j/k", "Ctrl+f", "Ctrl+b", "Ctrl+d", "Ctrl+u", "gg", "G", "/", "?", "Esc", "q"):
         assert token in global_keys
 
+    library_entries = {
+        (entry.key, entry.description) for entry in sections_by_id["library"].entries
+    }
+    assert ("Enter / 双击", "打开选中书籍") in library_entries
+
     graphics_entries = {
         (entry.key, entry.description) for entry in sections_by_id["graphics"].entries
     }
+    assert ("h/←/b/PgUp", "上一页") in graphics_entries
+    assert ("l/→/Space/PgDn", "下一页") in graphics_entries
     assert ("Shift+→", "增大字间距") in graphics_entries
     assert ("Shift+←", "减小字间距") in graphics_entries
+    assert ("v", "光标定位") in graphics_entries
+    assert ("Ctrl+v", "可视选区") in graphics_entries
+    graphics_keys = " ".join(entry.key for entry in sections_by_id["graphics"].entries)
+    for token in ("Tab", "yy", "yip", "yap", "o / y", "0 / $"):
+        assert token in graphics_keys
 
 
 @pytest.mark.parametrize("size", [(120, 40), (50, 22)])
@@ -242,7 +255,7 @@ async def test_help_modal_debounced_search_focus_return_and_close_shortcuts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """验证 / 顶部防抖忽略大小写搜索（模块名/按键/说明）、输入 q/?、空态、Enter/↓ 回内容区与 Esc/q/? 关闭。"""
-    monkeypatch.setattr(SearchBar, "DEBOUNCE_SECONDS", 0.08)
+    timers = patch_search_debounce(monkeypatch)
     app = App[None]()
     async with app.run_test(size=(90, 26)) as pilot:
         modal = HelpScreen(current_module="library")
@@ -264,8 +277,9 @@ async def test_help_modal_debounced_search_focus_return_and_close_shortcuts(
 
         # 按模块名匹配：保留该模块全部条目（防抖前不变，防抖后生效）
         await pilot.press(*"图形阅读")
+        assert len(timers.pending) == 1
         assert len(modal.query(".help-section-title")) == 4
-        await pilot.pause(SearchBar.DEBOUNCE_SECONDS + 0.03)
+        await timers.flush(pilot)
         section_titles = [
             str(w.content) for w in modal.query(".help-section-title").results(Static)
         ]
@@ -275,7 +289,7 @@ async def test_help_modal_debounced_search_focus_return_and_close_shortcuts(
 
         # 按按键名忽略大小写匹配（如 cTrL+P）
         search.value = "cTrL+P"
-        await pilot.pause(SearchBar.DEBOUNCE_SECONDS + 0.03)
+        await timers.flush(pilot)
         assert [str(w.content) for w in modal.query(".help-section-title").results(Static)] == [
             "通用"
         ]
@@ -283,7 +297,7 @@ async def test_help_modal_debounced_search_focus_return_and_close_shortcuts(
 
         # 搜索「字间距」应命中图形阅读中的 Shift+→ 与 Shift+← 条目
         search.value = "字间距"
-        await pilot.pause(SearchBar.DEBOUNCE_SECONDS + 0.03)
+        await timers.flush(pilot)
         assert [str(w.content) for w in modal.query(".help-section-title").results(Static)] == [
             "图形阅读"
         ]
@@ -294,7 +308,7 @@ async def test_help_modal_debounced_search_focus_return_and_close_shortcuts(
 
         # 按功能说明匹配，并通过 ↓ / Enter 切回内容区滚动
         search.value = ""
-        await pilot.pause(SearchBar.DEBOUNCE_SECONDS + 0.03)
+        await timers.flush(pilot)
         await pilot.press(*"增大行距")
         await pilot.press("down")
         await pilot.pause()
@@ -315,24 +329,24 @@ async def test_help_modal_debounced_search_focus_return_and_close_shortcuts(
         await pilot.press("/")
         await pilot.pause()
         search.value = ""
-        await pilot.pause(SearchBar.DEBOUNCE_SECONDS + 0.03)
+        await timers.flush(pilot)
         await pilot.press("q")
-        await pilot.pause(SearchBar.DEBOUNCE_SECONDS + 0.03)
+        await timers.flush(pilot)
         assert app.screen is modal
         assert search.value == "q"
         assert len(modal.query(".help-entry")) > 0
 
         search.value = ""
-        await pilot.pause(SearchBar.DEBOUNCE_SECONDS + 0.03)
+        await timers.flush(pilot)
         await pilot.press("?")
-        await pilot.pause(SearchBar.DEBOUNCE_SECONDS + 0.03)
+        await timers.flush(pilot)
         assert app.screen is modal
         assert search.value == "?"
         assert len(modal.query(".help-entry")) > 0
 
         # 无匹配时显示空态提示
         search.value = "不存在的快捷键XYZ"
-        await pilot.pause(SearchBar.DEBOUNCE_SECONDS + 0.03)
+        await timers.flush(pilot)
         assert not body.display
         assert empty.display
         assert str(empty.content) == "未找到匹配的快捷键。"

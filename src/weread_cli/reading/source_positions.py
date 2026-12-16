@@ -29,6 +29,47 @@ HTML_VOID_ELEMENTS = frozenset(
     }
 )
 FOREIGN_ROOT_ELEMENTS = frozenset({"svg", "math"})
+_BLOCK_ELEMENTS = frozenset(
+    {
+        "address",
+        "article",
+        "aside",
+        "blockquote",
+        "caption",
+        "dd",
+        "details",
+        "div",
+        "dl",
+        "dt",
+        "figcaption",
+        "figure",
+        "footer",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "header",
+        "hr",
+        "li",
+        "main",
+        "nav",
+        "ol",
+        "p",
+        "pre",
+        "section",
+        "summary",
+        "table",
+        "tbody",
+        "td",
+        "tfoot",
+        "th",
+        "thead",
+        "tr",
+        "ul",
+    }
+)
 _HIDDEN_SKIP_TAGS = frozenset({"head", "script", "style"})
 # head/script/style 整体不计入正文版本；svg 根节点计为对象占位，其内部子树同样隐藏跳过。
 _HIDDEN_CONTAINER_TAGS = _HIDDEN_SKIP_TAGS | frozenset({"svg"})
@@ -87,7 +128,42 @@ class SourceParser(HTMLParser):
         self.spans: list[tuple[int, int]] = []
         self.hidden = 0
         self.foreign = 0
+        self._paragraph_id = 0
+        self._paragraph_has_text = False
+        self._pending_hard_breaks = 0
+        self._pending_whitespace = False
+        self._pre_depth = 0
         self._canonical = sha256(_CANONICAL_VERSION_PREFIX)
+
+    def _advance_paragraph(self) -> None:
+        """在块级边界且当前段已产出可见正文时推进段落编号并清空段内衔接标记。"""
+        if self._paragraph_has_text:
+            self._paragraph_id += 1
+            self._paragraph_has_text = False
+        self._pending_hard_breaks = 0
+        self._pending_whitespace = False
+
+    def _note_opening_boundary(self, tag: str, *, self_closing: bool = False) -> None:
+        """记录可见开始标签 tag 带来的显式硬换行、段落边界或保留换行上下文。"""
+        if self.hidden:
+            return
+        if tag == "br":
+            if self._paragraph_has_text:
+                self._pending_hard_breaks += 1
+                self._pending_whitespace = False
+        elif tag in _BLOCK_ELEMENTS:
+            self._advance_paragraph()
+        if tag == "pre" and not self_closing:
+            self._pre_depth += 1
+
+    def _note_closing_boundary(self, tag: str) -> None:
+        """记录可见结束标签 tag 带来的保留换行退出或段落边界。"""
+        if self.hidden:
+            return
+        if tag == "pre":
+            self._pre_depth = max(0, self._pre_depth - 1)
+        if tag in _BLOCK_ELEMENTS:
+            self._advance_paragraph()
 
     @property
     def canonical_revision(self) -> str:
@@ -104,11 +180,27 @@ class SourceParser(HTMLParser):
         run = normalize_characters(self.characters, self.spans)
         self.characters, self.spans = [], []
         if run.text and not run.text.strip(LAYOUT_WHITESPACE):
-            # 表格等结构标签之间的空白不能包入自定义元素。
+            # 表格等结构标签之间的空白不能包入自定义元素；仅在同段已有正文后记录衔接空白或 <pre> 硬换行。
+            if self._paragraph_has_text:
+                if self._pre_depth > 0 and "\n" in run.text:
+                    self._pending_hard_breaks += run.text.count("\n")
+                    self._pending_whitespace = False
+                elif self._pending_hard_breaks == 0:
+                    self._pending_whitespace = True
             self.output.append(escape(run.text, quote=False))
         elif run.text:
             run_id = f"t{len(self.runs)}"
-            self.runs[run_id] = run
+            self.runs[run_id] = SourceRun(
+                run.text,
+                run.source_spans,
+                paragraph_id=self._paragraph_id,
+                hard_breaks_before=self._pending_hard_breaks,
+                whitespace_before=self._pending_whitespace and self._pending_hard_breaks == 0,
+                preserve_newlines=self._pre_depth > 0,
+            )
+            self._paragraph_has_text = True
+            self._pending_hard_breaks = 0
+            self._pending_whitespace = False
             _update_canonical_token(self._canonical, _TOKEN_TEXT, run_id, run.text)
             self.output.append(
                 f'<weread-text data-weread-run="{run_id}">{escape(run.text, quote=False)}</weread-text>'
@@ -153,7 +245,9 @@ class SourceParser(HTMLParser):
         if not self.hidden and tag in ("img", "svg"):
             run_id = f"i{len(self.runs)}"
             start = self.current_source_offset()
-            self.runs[run_id] = SourceRun("\ufffc", ((start, start + len(raw)),))
+            self.runs[run_id] = SourceRun(
+                "\ufffc", ((start, start + len(raw)),), paragraph_id=self._paragraph_id
+            )
             end = raw.rfind("/>") if raw.endswith("/>") else len(raw) - 1
             raw = raw[:end] + f' data-weread-run="{run_id}"' + raw[end:]
         return raw, run_id
@@ -192,6 +286,7 @@ class SourceParser(HTMLParser):
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         """保留 tag/attrs，头部与脚本样式及 SVG 内部不改写文本。"""
         self.flush_text()
+        self._note_opening_boundary(tag)
         raw, run_id = self.marked_tag(tag)
         self.output.append(raw)
         # svg 根节点在进入 hidden 前记录对象骨架，其内部动态图片引用等子节点随后跳过；head/script/style 整体跳过。
@@ -205,6 +300,7 @@ class SourceParser(HTMLParser):
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         """HTML 非 void 自闭合标签在排版输入中展开，void 与 SVG/Math 外来元素保持原样。"""
         self.flush_text()
+        self._note_opening_boundary(tag, self_closing=True)
         raw, run_id = self.marked_tag(tag)
         if not self.hidden and tag not in _HIDDEN_SKIP_TAGS:
             self._record_tag(tag, attrs, run_id, self_closing=True)
@@ -222,6 +318,7 @@ class SourceParser(HTMLParser):
             self.hidden = max(0, self.hidden - 1)
         if tag in FOREIGN_ROOT_ELEMENTS:
             self.foreign = max(0, self.foreign - 1)
+        self._note_closing_boundary(tag)
         # 仅当退出最外层可见元素（包括 svg 根节点）时补记结束骨架，跳过 head/script/style 与 void 标签。
         if not self.hidden and tag not in _HIDDEN_SKIP_TAGS and tag not in HTML_VOID_ELEMENTS:
             _update_canonical_token(self._canonical, _TOKEN_END, tag)
@@ -251,8 +348,14 @@ def prepare_document(source: str, format_name: str = "epub") -> PreparedDocument
         _PREPARED_CACHE.move_to_end(key)
         return cached
     if format_name == "txt":
-        run = normalize_characters(
+        normalized = normalize_characters(
             list(source), [(index, index + 1) for index in range(len(source))]
+        )
+        run = SourceRun(
+            normalized.text,
+            normalized.source_spans,
+            paragraph_id=0,
+            preserve_newlines=True,
         )
         html = f'<html><body><div style="white-space:pre-wrap"><weread-text data-weread-run="t0">{escape(run.text)}</weread-text></div></body></html>'
         prepared = PreparedDocument(

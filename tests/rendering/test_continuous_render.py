@@ -6,16 +6,17 @@ import pytest
 from PIL import Image
 
 from weread_cli.reading.source_positions import prepare_document
+from weread_cli.rendering.color_contrast import TARGET_ANNOTATION_CONTRAST, contrast_ratio
 from weread_cli.rendering.graphics_render import RenderSession, RenderWorkerProcess
 
 pytestmark = [pytest.mark.macos_native, pytest.mark.asyncio(loop_scope="module")]
 
 
 @pytest.mark.parametrize(
-    "foreground,background,paper,ink",
+    "foreground,background,paper,ink,expected_preserved,expected_adapted_absent",
     [
-        ("#c0caf5", "#24283b", (36, 40, 59), (192, 202, 245)),
-        ("#203040", "#f0f4f8", (240, 244, 248), (32, 48, 64)),
+        ("#c0caf5", "#24283b", (36, 40, 59), (192, 202, 245), (240, 224, 64), (38, 142, 71)),
+        ("#203040", "#f0f4f8", (240, 244, 248), (32, 48, 64), (150, 57, 147), (240, 224, 64)),
     ],
 )
 async def test_page_uses_terminal_colors_and_keeps_images_unchanged(
@@ -25,28 +26,51 @@ async def test_page_uses_terminal_colors_and_keeps_images_unchanged(
     background: str,
     paper: tuple[int, int, int],
     ink: tuple[int, int, int],
+    expected_preserved: tuple[int, int, int],
+    expected_adapted_absent: tuple[int, int, int],
 ) -> None:
-    """tmp_path 隔离原图；foreground/background 为终端颜色，paper/ink 是独立预期像素。"""
+    """tmp_path 隔离原图；深浅终端下无彩色回落 ink，达标有彩色保原色、低对比有彩色自适应达标且背景全透明。"""
     picture = tmp_path / "red.png"
     Image.new("RGB", (32, 32), "red").save(picture)
     session = RenderSession(tmp_path / "render", worker=native_render_worker)
     try:
         await session.paginate(
             prepare_document(
-                '<p style="color:red;background:yellow">中文甲乙</p><img src="red.png">'
+                '<p style="color:#222222;background:yellow">中文甲乙</p>'
+                '<p style="color:#f5f5f5">浅灰正文<a href="#note">未着色链接</a><mark>标记</mark></p>'
+                '<p style="color:#268E47;background:yellow">绿批注'
+                '<span style="color:#963993">紫批注</span>'
+                '<span style="color:#f0e040">亮黄批注</span></p>'
+                '<img src="red.png">'
             ),
             stylesheet="",
             images={"red.png": picture},
             width=320,
             height=400,
             foreground=foreground,
+            background=background,
         )
         with Image.open(await session.page(0)) as page:
             assert page.getchannel("A").getextrema()[0] == 0
             data = page.convert("RGB").tobytes()
             colors = set(zip(data[0::3], data[1::3], data[2::3], strict=True))
-            assert ink in colors and (255, 0, 0) in colors
+            assert ink in colors
+            assert expected_preserved in colors
+            assert expected_adapted_absent not in colors
+            assert (255, 0, 0) in colors
+            assert (34, 34, 34) not in colors
+            assert (245, 245, 245) not in colors
             assert (255, 255, 0) not in colors
+            assert (0, 0, 255) not in colors
+            # 浅底下的 #f0e040 与深底下的 #268E47 均被调整到满足 >= 4.5:1 的高对比色。
+            bg_rgb = (paper[0] / 255.0, paper[1] / 255.0, paper[2] / 255.0)
+            assert any(
+                contrast_ratio((r / 255.0, g / 255.0, b / 255.0), bg_rgb)
+                >= TARGET_ANNOTATION_CONTRAST
+                and max(r, g, b) - min(r, g, b) > 30
+                and (r, g, b) not in (ink, (255, 0, 0), expected_preserved)
+                for r, g, b in colors
+            )
     finally:
         await session.close()
 
@@ -112,11 +136,16 @@ async def test_viewport_showing_only_inline_image_does_not_count_text_below_it(
         await session.close()
 
 
+@pytest.mark.parametrize(
+    ("foreground", "background"), [("#c0caf5", "#24283b"), ("#203040", "#f0f4f8")]
+)
 async def test_inline_svg_keeps_its_original_current_color(
     tmp_path: Path,
     native_render_worker: RenderWorkerProcess,
+    foreground: str,
+    background: str,
 ) -> None:
-    """SVG 插图的 currentColor 属于原图，不应被书页文字配色重写。"""
+    """深浅终端配色下，SVG 插图的 currentColor 属于原图，不应被书页文字配色或背景自适应重写。"""
     session = RenderSession(tmp_path, worker=native_render_worker)
     try:
         await session.paginate(
@@ -125,7 +154,8 @@ async def test_inline_svg_keeps_its_original_current_color(
             images={},
             width=320,
             height=400,
-            foreground="#c0caf5",
+            foreground=foreground,
+            background=background,
         )
         with Image.open(await session.page(0)) as page:
             assert page.convert("RGB").getpixel((50, 50)) == (255, 0, 0)

@@ -6,8 +6,9 @@ from pathlib import Path
 
 import httpx
 import pytest
+from textual import events
 from textual.app import App
-from textual.widgets import ListItem, Static
+from textual.widgets import ListItem, ListView, Static
 from textual_image.renderable.tgp import Image as TGPRenderable
 
 from weread_cli.account.account import AccountService
@@ -140,9 +141,9 @@ async def test_selecting_another_book_cancels_previous_catalogue() -> None:
         await app.push_screen(LibraryScreen(account))
         await pilot.pause()
         rows = list(app.screen.query("#books ListItem").results(ListItem))
-        await pilot.click(rows[0])
+        await pilot.click(rows[0], times=2)
         await asyncio.wait_for(first_pending.wait(), timeout=2)
-        await pilot.click(rows[1])
+        await pilot.click(rows[1], times=2)
         await asyncio.wait_for(first_cancelled.wait(), timeout=2)
         await pilot.pause()
         assert isinstance(app.screen, ReaderScreen)
@@ -433,3 +434,102 @@ async def test_selecting_book_runs_catalogue_and_resume_concurrently_and_refresh
         refreshed = await wait_for_page(app, pilot)
         assert chapterinfo_calls == 2
         assert [chapter.uid for chapter in refreshed.chapters] == ["c8", "c9"]
+
+
+def _make_library_click_app(book_count: int = 2) -> tuple[WereadApp, list[str]]:
+    """构造仅返回 book_count 本书的测试应用与目录请求记录，用于书架鼠标/焦点交互验证。"""
+    opened: list[str] = []
+    books = [{"bookId": f"b{i}", "title": f"第{i}本书"} for i in range(1, book_count + 1)]
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """响应书架同步并记录触发的章节目录请求。"""
+        if request.method == "GET":
+            return httpx.Response(200, json={})
+        data = json.loads(request.content)
+        if data["api_name"] == "/shelf/sync":
+            return httpx.Response(200, json={"books": books})
+        if data["api_name"] == "/book/chapterinfo":
+            opened.append(data["bookId"])
+            return httpx.Response(200, json={"chapters": []})
+        return httpx.Response(200, json={})
+
+    store = CredentialStore()
+    store.save(Credentials(vid="reader", skey="session", api_key="wrk-test"))
+    return WereadApp(AccountService(store, httpx.MockTransport(respond))), opened
+
+
+async def test_single_click_on_book_only_focuses_and_highlights_without_opening() -> None:
+    """不依赖终端焦点事件：单击书架项仅聚焦并高亮该行，双击才打开书籍（兼容 herdr 等复用器）。"""
+    app, opened = _make_library_click_app(book_count=2)
+
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        assert isinstance(app.screen, LibraryScreen)
+        shelf = app.screen.query_one("#books", ListView)
+        items = list(shelf.query(ListItem))
+        assert len(items) == 2
+
+        # 未收到 AppBlur/AppFocus（如 herdr 切换 pane 透传点击），单击首行与次行均仅高亮聚焦不打开。
+        await pilot.click(items[0])
+        await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        assert opened == []
+        assert app.focused is shelf
+        assert shelf.index == 0
+
+        await pilot.click(items[1])
+        await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        assert opened == []
+        assert app.focused is shelf
+        assert shelf.index == 1
+
+        # 左键双击第二本书，应正常打开该书。
+        await pilot.click(items[1], times=2)
+        await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        assert opened == ["b2"]
+
+
+async def test_single_click_then_enter_opens_highlighted_book() -> None:
+    """单击切换书架高亮行后按回车，应打开当前高亮书籍。"""
+    app, opened = _make_library_click_app(book_count=2)
+
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        shelf = app.screen.query_one("#books", ListView)
+        second_item = list(shelf.query(ListItem))[1]
+
+        await pilot.click(second_item)
+        await pilot.pause()
+        assert opened == []
+        assert shelf.index == 1
+
+        await pilot.press("enter")
+        await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        assert opened == ["b2"]
+
+
+@pytest.mark.parametrize("click_blank", [False, True])
+async def test_enter_after_app_blur_and_focus_still_opens_book(click_blank: bool) -> None:
+    """click_blank 控制失焦切回后是否先点击空白处；两种路径按回车均应正常打开书籍。"""
+    app, opened = _make_library_click_app(book_count=1)
+
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+
+        app.post_message(events.AppBlur())
+        await pilot.pause()
+        app.post_message(events.AppFocus())
+        if click_blank:
+            await pilot.click(offset=(50, 35))
+            await pilot.pause()
+
+        await pilot.press("enter")
+        await pilot.pause()
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        assert opened == ["b1"]

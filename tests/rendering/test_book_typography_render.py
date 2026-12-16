@@ -10,6 +10,7 @@ import pytest
 from PIL import Image
 
 from weread_cli.reading.source_positions import prepare_document
+from weread_cli.rendering.color_contrast import TARGET_ANNOTATION_CONTRAST, contrast_ratio
 from weread_cli.rendering.graphics_render import RenderSession, RenderWorkerProcess
 
 pytestmark = pytest.mark.macos_native
@@ -61,13 +62,13 @@ def _pdf_char_fonts(pdf_path: Path) -> dict[str, str]:
 
 
 @pytest.mark.asyncio(loop_scope="module")
-async def test_book_annotations_render_with_mapped_fonts_relative_sizes_and_terminal_color(
+async def test_book_annotations_render_with_mapped_fonts_relative_sizes_and_annotation_colors(
     tmp_path: Path,
     native_render_worker: RenderWorkerProcess,
 ) -> None:
-    """《资治通鉴》式批注应保留正文清晰黑体与宽大英文，胡注/章校中文为楷体且英文为 Verdana，同时保持终端前景色与锚点准确。"""
+    """《资治通鉴》式批注应保留正文清晰黑体、胡注/章校楷体与原书批注彩色，同时将写死的无彩色正文回落为终端前景色。"""
     stylesheet = """
-    .content { font-family: "汉仪旗黑50S", "HYQiHei-50s"; font-size: 1em; text-indent: 2em; }
+    .content { font-family: "汉仪旗黑50S", "HYQiHei-50s"; font-size: 1em; text-indent: 2em; color: #2b2c2e; }
     .color-1 { font-family: "汉仪楷体", "ETrump KaiTi", "方正仿宋", "FZFSJW--GB1-0"; font-size: 1em; color: #268E47; }
     .color-5 { font-family: "汉仪楷体", "ETrump KaiTi", "方正仿宋", "FZFSJW--GB1-0"; font-size: 0.8em; color: #963993; }
     """
@@ -94,6 +95,7 @@ async def test_book_annotations_render_with_mapped_fonts_relative_sizes_and_term
             font_size=20,
             line_height=1.6,
             foreground="#c0caf5",
+            background="#24283b",
         )
         assert count == 1
         mapping = session.page_map
@@ -135,8 +137,50 @@ async def test_book_annotations_render_with_mapped_fonts_relative_sizes_and_term
             data = page.convert("RGB").tobytes()
             colors = set(zip(data[0::3], data[1::3], data[2::3], strict=True))
             assert (192, 202, 245) in colors
-            assert (38, 142, 71) not in colors
-            assert (150, 57, 147) not in colors
+            # 在 Tokyo Night (#24283b) 深底上，胡注绿与章校紫自适应提亮至 >= 4.5:1 且保持绿/紫区分。
+            adapted_green = (62, 162, 89)
+            adapted_purple = (204, 107, 199)
+            assert adapted_green in colors
+            assert adapted_purple in colors
+            bg_rgb = (0x24 / 255.0, 0x28 / 255.0, 0x3B / 255.0)
+            assert (
+                contrast_ratio(
+                    (adapted_green[0] / 255.0, adapted_green[1] / 255.0, adapted_green[2] / 255.0),
+                    bg_rgb,
+                )
+                >= TARGET_ANNOTATION_CONTRAST
+            )
+            assert (
+                contrast_ratio(
+                    (
+                        adapted_purple[0] / 255.0,
+                        adapted_purple[1] / 255.0,
+                        adapted_purple[2] / 255.0,
+                    ),
+                    bg_rgb,
+                )
+                >= TARGET_ANNOTATION_CONTRAST
+            )
+            assert (43, 44, 46) not in colors
+
+        # 纯黑背景下 #268E47 原对比度已达标，应严格保留原始像素 (38, 142, 71)。
+        await session.paginate(
+            prepared,
+            stylesheet=stylesheet,
+            images={},
+            width=480,
+            height=400,
+            font_size=20,
+            line_height=1.6,
+            foreground="#c0caf5",
+            background="#000000",
+        )
+        with Image.open(await session.page(0)) as black_page:
+            black_data = black_page.convert("RGB").tobytes()
+            black_colors = set(
+                zip(black_data[0::3], black_data[1::3], black_data[2::3], strict=True)
+            )
+            assert (38, 142, 71) in black_colors
     finally:
         await session.close()
 
