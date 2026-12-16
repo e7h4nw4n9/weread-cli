@@ -5,10 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
 import tarfile
+import textwrap
 import zipfile
 from pathlib import Path
 
@@ -384,3 +386,204 @@ def test_release_workflow_patch_preserves_tag_name() -> None:
     assert "TARGET_TAG: ${{ needs.resolve-target.outputs.tag_name }}" in workflow_text
     assert '"tag_name": target_tag' in workflow_text
     assert 'patched.get("tag_name") != target_tag' in workflow_text
+
+
+def _extract_check_pr_script(workflow_text: str) -> str:
+    """从 release.yml 的 check_pr 步骤提取内嵌 Python 分支解析脚本。"""
+    step_match = re.search(
+        r"id:\s*check_pr\b(.*?)(?=\n\s*-\s+name:|\Z)",
+        workflow_text,
+        flags=re.DOTALL,
+    )
+    assert step_match is not None, "release.yml 缺少 id: check_pr 步骤"
+    script_match = re.search(
+        r"python3\s+-\s+<<'PY'\n(.*?)\n[ \t]*PY\b",
+        step_match.group(1),
+        flags=re.DOTALL,
+    )
+    assert script_match is not None, "check_pr 步骤缺少内嵌 python3 脚本"
+    return textwrap.dedent(script_match.group(1))
+
+
+def _run_check_pr_script(
+    tmp_path: Path,
+    *,
+    rp_pr: str = "",
+    rp_prs: str = "",
+    gh_stdout: str = "[]",
+) -> tuple[subprocess.CompletedProcess[str], dict[str, str], Path]:
+    """在隔离环境和伪造 gh CLI 下执行 release.yml 的 check_pr 解析脚本。"""
+    workflow_text = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(
+        encoding="utf-8"
+    )
+    script = _extract_check_pr_script(workflow_text)
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir(exist_ok=True)
+    gh_args_log = tmp_path / "gh_args.json"
+    gh_payload = tmp_path / "gh_stdout.json"
+    gh_payload.write_text(gh_stdout, encoding="utf-8")
+
+    # 构造伪造 gh 可执行脚本，记录调用参数并输出预设 JSON
+    fake_gh = fake_bin / "gh"
+    fake_gh.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        f"pathlib.Path({str(gh_args_log)!r}).write_text("
+        "json.dumps(sys.argv[1:]), encoding='utf-8')\n"
+        f"sys.stdout.write(pathlib.Path({str(gh_payload)!r}).read_text(encoding='utf-8'))\n",
+        encoding="utf-8",
+    )
+    fake_gh.chmod(fake_gh.stat().st_mode | stat.S_IXUSR)
+
+    output_file = tmp_path / "github_output.txt"
+    output_file.write_text("", encoding="utf-8")
+
+    env = os.environ.copy()
+    env.update(
+        {
+            "PATH": f"{fake_bin}{os.pathsep}{env.get('PATH', '')}",
+            "GITHUB_OUTPUT": str(output_file),
+            "REPO": "e7h4nw4n9/weread-cli",
+            "RP_PR": rp_pr,
+            "RP_PRS": rp_prs,
+        }
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    outputs: dict[str, str] = {}
+    for line in output_file.read_text(encoding="utf-8").splitlines():
+        if "=" in line:
+            key, value = line.split("=", maxsplit=1)
+            outputs[key] = value
+    return result, outputs, gh_args_log
+
+
+def test_release_workflow_check_pr_avoids_hardcoded_branch_and_shell_interpolation() -> None:
+    """check_pr 步骤不得硬编码单一分支名，且 release-please 输出必须经 env 安全传参。"""
+    workflow_text = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(
+        encoding="utf-8"
+    )
+    assert 'PR_BRANCH="release-please--branches--main"' not in workflow_text
+    assert "RP_PR: ${{ steps.release.outputs.pr }}" in workflow_text
+    assert "RP_PRS: ${{ steps.release.outputs.prs }}" in workflow_text
+    assert "uv lock --check" in workflow_text
+    check_pr_script = _extract_check_pr_script(workflow_text)
+    assert "${{ steps.release.outputs.pr" not in check_pr_script
+
+
+def test_release_workflow_check_pr_uses_component_branch_from_pr_output(tmp_path: Path) -> None:
+    """release-please 返回带组件后缀的 pr 输出时应直接提取分支且无需调用 gh 回退。"""
+    rp_pr = json.dumps(
+        {
+            "headBranchName": "release-please--branches--main--components--weread-cli",
+            "baseBranchName": "main",
+            "number": 42,
+        }
+    )
+    result, outputs, gh_args_log = _run_check_pr_script(tmp_path, rp_pr=rp_pr)
+    assert result.returncode == 0, result.stderr
+    assert outputs == {
+        "exists": "true",
+        "branch": "release-please--branches--main--components--weread-cli",
+    }
+    assert not gh_args_log.exists()
+
+
+def test_release_workflow_check_pr_extracts_branch_from_prs_array_and_ignores_non_main(
+    tmp_path: Path,
+) -> None:
+    """仅提供 prs 数组输出时应提取 baseBranchName 为 main 的分支并忽略其他基线分支。"""
+    rp_prs = json.dumps(
+        [
+            {
+                "headBranchName": "release-please--branches--dev--components--weread-cli",
+                "baseBranchName": "dev",
+            },
+            {
+                "headBranchName": "release-please--branches--main--components--weread-cli",
+                "baseBranchName": "main",
+            },
+        ]
+    )
+    result, outputs, gh_args_log = _run_check_pr_script(tmp_path, rp_prs=rp_prs)
+    assert result.returncode == 0, result.stderr
+    assert outputs == {
+        "exists": "true",
+        "branch": "release-please--branches--main--components--weread-cli",
+    }
+    assert not gh_args_log.exists()
+
+
+def test_release_workflow_check_pr_falls_back_to_gh_open_release_pr(tmp_path: Path) -> None:
+    """当本次提交未触发 release-please 更新 PR 时应通过 gh 查询开放的待合并 Release PR。"""
+    gh_stdout = json.dumps(
+        [
+            {
+                "number": 18,
+                "headRefName": "release-please--branches--main--components--weread-cli",
+            },
+            {
+                "number": 19,
+                "headRefName": "feat/unrelated-pr",
+            },
+        ]
+    )
+    result, outputs, gh_args_log = _run_check_pr_script(tmp_path, gh_stdout=gh_stdout)
+    assert result.returncode == 0, result.stderr
+    assert outputs == {
+        "exists": "true",
+        "branch": "release-please--branches--main--components--weread-cli",
+    }
+    gh_args = json.loads(gh_args_log.read_text(encoding="utf-8"))
+    assert "--label" in gh_args
+    assert "autorelease: pending" in gh_args
+
+
+def test_release_workflow_check_pr_reports_false_when_no_matching_pr(tmp_path: Path) -> None:
+    """无输出且开放 PR 中不存在匹配前缀分支时应输出 exists=false。"""
+    gh_stdout = json.dumps([{"number": 21, "headRefName": "feat/not-a-release-pr"}])
+    result, outputs, _ = _run_check_pr_script(tmp_path, gh_stdout=gh_stdout)
+    assert result.returncode == 0, result.stderr
+    assert outputs == {"exists": "false"}
+
+
+def test_release_workflow_check_pr_ignores_non_main_pr_output_and_falls_back(
+    tmp_path: Path,
+) -> None:
+    """baseBranchName 非 main 的 pr 输出应被忽略，并按预期回退查询 main 基线的开放 PR。"""
+    rp_pr = json.dumps(
+        {
+            "headBranchName": "release-please--branches--dev--components--weread-cli",
+            "baseBranchName": "dev",
+        }
+    )
+    result, outputs, gh_args_log = _run_check_pr_script(tmp_path, rp_pr=rp_pr, gh_stdout="[]")
+    assert result.returncode == 0, result.stderr
+    assert outputs == {"exists": "false"}
+    assert gh_args_log.exists()
+
+
+def test_release_workflow_check_pr_fails_loudly_on_multiple_candidate_branches(
+    tmp_path: Path,
+) -> None:
+    """命中多个候选 Release PR 分支时必须显式报错退出，防止误推送。"""
+    gh_stdout = json.dumps(
+        [
+            {"number": 10, "headRefName": "release-please--branches--main"},
+            {
+                "number": 11,
+                "headRefName": "release-please--branches--main--components--weread-cli",
+            },
+        ]
+    )
+    result, outputs, _ = _run_check_pr_script(tmp_path, gh_stdout=gh_stdout)
+    assert result.returncode != 0
+    assert "多个" in result.stderr
+    assert outputs == {}

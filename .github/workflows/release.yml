@@ -39,14 +39,96 @@ jobs:
         if: steps.release.outputs.release_created != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RP_PR: ${{ steps.release.outputs.pr }}
+          RP_PRS: ${{ steps.release.outputs.prs }}
         run: |
-          PR_BRANCH="release-please--branches--main"
-          if git ls-remote --exit-code --heads "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "${PR_BRANCH}" >/dev/null 2>&1; then
-            echo "exists=true" >> "${GITHUB_OUTPUT}"
-            echo "branch=${PR_BRANCH}" >> "${GITHUB_OUTPUT}"
-          else
-            echo "exists=false" >> "${GITHUB_OUTPUT}"
-          fi
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          BRANCH_PREFIX = "release-please--branches--main"
+
+          def extract_branches_from_outputs(raw_pr: str, raw_prs: str) -> list[str]:
+              """从 release-please 的 pr/prs 输出 JSON 中提取指向 main 的候选分支名。"""
+              candidates: list[dict[str, object]] = []
+              if raw_pr.strip():
+                  parsed = json.loads(raw_pr)
+                  if isinstance(parsed, dict):
+                      candidates.append(parsed)
+              if raw_prs.strip():
+                  parsed_list = json.loads(raw_prs)
+                  if isinstance(parsed_list, list):
+                      candidates.extend(
+                          item for item in parsed_list if isinstance(item, dict)
+                      )
+              branches: list[str] = []
+              for item in candidates:
+                  base = item.get("baseBranchName")
+                  if base not in (None, "", "main"):
+                      continue
+                  head = item.get("headBranchName")
+                  if isinstance(head, str):
+                      normalized = head.strip()
+                      if normalized and normalized not in branches:
+                          branches.append(normalized)
+              return branches
+
+          def query_open_release_pr_branches(repo: str) -> list[str]:
+              """回退查询仓库中待合并的 main 基线 Release PR 分支列表。"""
+              raw = subprocess.check_output(
+                  [
+                      "gh",
+                      "pr",
+                      "list",
+                      "--repo",
+                      repo,
+                      "--state",
+                      "open",
+                      "--base",
+                      "main",
+                      "--label",
+                      "autorelease: pending",
+                      "--json",
+                      "headRefName,number",
+                  ],
+                  text=True,
+              )
+              items = json.loads(raw)
+              branches: list[str] = []
+              for item in items:
+                  if not isinstance(item, dict):
+                      continue
+                  head = item.get("headRefName")
+                  if isinstance(head, str):
+                      normalized = head.strip()
+                      if normalized.startswith(BRANCH_PREFIX) and normalized not in branches:
+                          branches.append(normalized)
+              return branches
+
+          branches = extract_branches_from_outputs(
+              os.environ.get("RP_PR", ""),
+              os.environ.get("RP_PRS", ""),
+          )
+          if not branches:
+              branches = query_open_release_pr_branches(os.environ["REPO"])
+
+          if len(branches) > 1:
+              sys.exit(f"错误：检测到多个待同步的 Release PR 分支：{branches}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              if not branches:
+                  output.write("exists=false\n")
+              else:
+                  branch = branches[0]
+                  if "\n" in branch or "\r" in branch:
+                      sys.exit(f"错误：检测到非法 Release PR 分支名：{branch!r}")
+                  print(f"检测到待同步的 Release PR 分支：{branch}")
+                  output.write("exists=true\n")
+                  output.write(f"branch={branch}\n")
+          PY
 
       - name: 检出 Release PR 分支同步 uv.lock
         if: steps.check_pr.outputs.exists == 'true'
@@ -64,6 +146,7 @@ jobs:
         env:
           PR_BRANCH: ${{ steps.check_pr.outputs.branch }}
         run: |
+          set -euo pipefail
           uv lock
           if ! git diff --quiet uv.lock; then
             git config user.name "github-actions[bot]"

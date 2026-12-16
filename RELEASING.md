@@ -25,8 +25,8 @@
 工作流运行机制：
 
 1. 每当普通 PR 合入 `main`，`.github/workflows/release.yml` 的 `release-please` 作业自动创建或更新名为 `chore(main): release X.Y.Z` 的 Release PR，自动更新 `pyproject.toml` 与中文分组的 `CHANGELOG.md`。
-2. 同作业自动检出该 Release PR 分支运行 `uv lock` 同步 `uv.lock` 中的项目版本号，并校验 `uv lock --check`。
-3. 维护者在合并该 Release PR 前，可直接在 PR 中审阅或微调更新说明文案。
+2. 同作业动态解析 `release-please` 实际创建的 Release PR 分支（兼容含组件后缀的 `release-please--branches--main--components--weread-cli` 命名，并在本次推送未触发 PR 更新时回退查询待合并的 `autorelease: pending` PR），检出后运行 `uv lock` 同步 `uv.lock` 中的项目版本号并校验 `uv lock --check`。
+3. 维护者在合并该 Release PR 前，可直接在 PR 中审阅或微调更新说明文案；由于工作流全程仅使用内置 `GITHUB_TOKEN`，机器人推送 `uv.lock` 同步提交不会自动触发 `CI` 工作流，如需在合并前重跑 PR 的 `CI` 检查，可关闭并重新打开该 Release PR（或在 PR 上提交一次更新说明微调）。
 
 ## 3. 自动生成可验收的 Draft Release
 
