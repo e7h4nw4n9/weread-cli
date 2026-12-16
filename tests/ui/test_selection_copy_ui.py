@@ -827,3 +827,53 @@ async def test_selection_key_repeat_coalesces_paints_and_cancels_on_exit_or_copy
         assert not screen.selection_active
         assert not screen.pages.selection_overlay.active
         assert "可视选区" not in _status_text(screen)
+
+
+async def test_cursor_mode_motion_and_word_object_yank_e2e(tmp_path: Path) -> None:
+    """端到端验证图形阅读页光标定位态按 yw / yiw / y$ 写入剪贴板、弹出提示并退回普通阅读态。"""
+    provider = _make_provider(tmp_path)
+    doc = ChapterDocument(
+        Book("reader", "1", "示例书"),
+        Chapter("1", "第一章"),
+        "<p>你好，世界！hello world.</p><p>次段正文</p>",
+        "epub",
+    )
+    copied: list[str] = []
+
+    def fake_copy(text: str) -> ClipboardResult:
+        copied.append(text)
+        return ClipboardResult(ok=True, method="pbcopy")
+
+    app = _RecordingApp()
+    async with app.run_test(size=(80, 20)) as pilot:
+        screen = GraphicsScreen(
+            provider,
+            doc,
+            TerminalCapabilities(8, 16, True, "#f0f0f0", "#1e1e2e"),
+            callbacks=GraphicsCallbacks(write_clipboard=fake_copy),
+        )
+        await app.push_screen(screen)
+        await _wait_for_ready(screen, pilot)
+
+        # 1. yw 复制当前中文子句并退出普通态。
+        await pilot.press("v", "y", "w")
+        await pilot.pause()
+        assert copied[-1] == "你好"
+        assert not screen.selection_active
+        assert any(msg == "已复制至剪贴板" for msg, _ in app.notices)
+
+        # 2. 跳至 "hello" 后按 yiw 复制当前英文词。
+        app.notices.clear()
+        await pilot.press("v", "4", "w", "y", "i", "w")
+        await pilot.pause()
+        assert copied[-1] == "hello"
+        assert not screen.selection_active
+        assert any(msg == "已复制至剪贴板" for msg, _ in app.notices)
+
+        # 3. 跳至 "hello" 后按 y$ 复制至行尾。
+        app.notices.clear()
+        await pilot.press("v", "4", "w", "y", "$")
+        await pilot.pause()
+        assert copied[-1] == "hello world."
+        assert not screen.selection_active
+        assert any(msg == "已复制至剪贴板" for msg, _ in app.notices)

@@ -8,6 +8,9 @@ from typing import Literal, NamedTuple
 from weread_cli.core.positions import LAYOUT_WHITESPACE, PageMap, PreparedDocument
 
 SelectionMode = Literal["inactive", "cursor", "visual"]
+YankMotion = Literal[
+    "h", "l", "j", "k", "0", "$", "w", "b", "e", "{", "}", "gg", "G", "H", "M", "L"
+]
 
 
 def _is_east_asian_wide(character: str) -> bool:
@@ -292,6 +295,116 @@ def _paragraph_starts(snapshot: SelectionSnapshot) -> list[int]:
     return starts
 
 
+def _word_forward_target(
+    snapshot: SelectionSnapshot, start_idx: int, count: int
+) -> tuple[int, bool]:
+    """计算自 start_idx 向前跳 count 个词首的落点，返回 (target_idx, reached_end)。"""
+    glyphs = snapshot.glyphs
+    total = len(glyphs)
+    idx = start_idx
+    reached_end = False
+    for _ in range(count):
+        if idx >= total - 1:
+            reached_end = True
+            break
+        if _glyph_word_class(glyphs[idx].text) != "space":
+            while idx + 1 < total and _is_same_word_token(snapshot, idx, idx + 1):
+                idx += 1
+            idx += 1
+        while idx < total and _glyph_word_class(glyphs[idx].text) == "space":
+            idx += 1
+        if idx >= total:
+            idx = total - 1
+            reached_end = True
+            break
+    return idx, reached_end
+
+
+def _word_backward_target(snapshot: SelectionSnapshot, start_idx: int, count: int) -> int:
+    """计算自 start_idx 向后跳 count 个词首的落点索引。"""
+    glyphs = snapshot.glyphs
+    idx = start_idx
+    for _ in range(count):
+        if idx <= 0:
+            break
+        idx -= 1
+        while idx > 0 and _glyph_word_class(glyphs[idx].text) == "space":
+            idx -= 1
+        while idx > 0 and _is_same_word_token(snapshot, idx - 1, idx):
+            idx -= 1
+    return idx
+
+
+def _word_end_target(snapshot: SelectionSnapshot, start_idx: int, count: int) -> int:
+    """计算自 start_idx 向前跳 count 个词尾的落点索引。"""
+    glyphs = snapshot.glyphs
+    total = len(glyphs)
+    idx = start_idx
+    for _ in range(count):
+        if idx >= total - 1:
+            break
+        idx += 1
+        while idx < total - 1 and _glyph_word_class(glyphs[idx].text) == "space":
+            idx += 1
+        while idx + 1 < total and _is_same_word_token(snapshot, idx, idx + 1):
+            idx += 1
+    return idx
+
+
+def _paragraph_forward_target(
+    snapshot: SelectionSnapshot, start_idx: int, count: int
+) -> tuple[int, bool]:
+    """计算自 start_idx 向下跳 count 个段首的落点，返回 (target_idx, reached_end)。"""
+    starts = _paragraph_starts(snapshot)
+    last_index = len(snapshot.glyphs) - 1
+    idx = start_idx
+    reached_end = False
+    for _ in range(count):
+        next_start = next((pos for pos in starts if pos > idx), None)
+        if next_start is None:
+            idx = last_index
+            reached_end = True
+            break
+        idx = next_start
+    return idx, reached_end
+
+
+def _paragraph_backward_target(snapshot: SelectionSnapshot, start_idx: int, count: int) -> int:
+    """计算自 start_idx 向上跳 count 个段首的落点索引。"""
+    starts = _paragraph_starts(snapshot)
+    idx = start_idx
+    for _ in range(count):
+        prev_starts = [pos for pos in starts if pos < idx]
+        if not prev_starts:
+            idx = 0
+            break
+        idx = prev_starts[-1]
+    return idx
+
+
+def _word_token_bounds(snapshot: SelectionSnapshot, idx: int, *, around: bool) -> tuple[int, int]:
+    """计算字素 idx 所属词段的闭区间 (low, high)；around=True 时优先吸收右侧连续空白否则向左吸收。"""
+    glyphs = snapshot.glyphs
+    total = len(glyphs)
+    low = idx
+    while low > 0 and _is_same_word_token(snapshot, low - 1, low):
+        low -= 1
+    high = idx
+    while high + 1 < total and _is_same_word_token(snapshot, high, high + 1):
+        high += 1
+    if not around or _glyph_word_class(glyphs[idx].text) == "space":
+        return low, high
+    trailing = high
+    while trailing + 1 < total and _glyph_word_class(glyphs[trailing + 1].text) == "space":
+        trailing += 1
+    if trailing > high:
+        return low, trailing
+    leading = low
+    while leading > 0 and _glyph_word_class(glyphs[leading - 1].text) == "space":
+        leading -= 1
+    return leading, high
+
+
 def extract_text(snapshot: SelectionSnapshot, start_index: int, end_index: int) -> str:
     """从 snapshot 的闭区间 [start_index, end_index] 准确还原纯文本。"""
     if not snapshot.glyphs:
@@ -473,87 +586,36 @@ class TextSelectionSession:
         """按中英标点轻量分词向前跳至下 count 个词首（对应 w）。"""
         if not self.active or self.snapshot is None or count <= 0:
             return False
-        snapshot = self.snapshot
-        glyphs = snapshot.glyphs
-        total = len(glyphs)
-        idx = self.cursor_index
-        for _ in range(count):
-            if idx >= total - 1:
-                break
-            if _glyph_word_class(glyphs[idx].text) != "space":
-                while idx + 1 < total and _is_same_word_token(snapshot, idx, idx + 1):
-                    idx += 1
-                idx += 1
-            while idx < total and _glyph_word_class(glyphs[idx].text) == "space":
-                idx += 1
-            if idx >= total:
-                idx = total - 1
-                break
-        return self._move_cursor_to(idx)
+        target, _ = _word_forward_target(self.snapshot, self.cursor_index, count)
+        return self._move_cursor_to(target)
 
     def move_word_backward(self, count: int = 1) -> bool:
         """按中英标点轻量分词向后跳至前 count 个词首（对应 b）。"""
         if not self.active or self.snapshot is None or count <= 0:
             return False
-        snapshot = self.snapshot
-        glyphs = snapshot.glyphs
-        idx = self.cursor_index
-        for _ in range(count):
-            if idx <= 0:
-                break
-            idx -= 1
-            while idx > 0 and _glyph_word_class(glyphs[idx].text) == "space":
-                idx -= 1
-            while idx > 0 and _is_same_word_token(snapshot, idx - 1, idx):
-                idx -= 1
-        return self._move_cursor_to(idx)
+        target = _word_backward_target(self.snapshot, self.cursor_index, count)
+        return self._move_cursor_to(target)
 
     def move_word_end(self, count: int = 1) -> bool:
         """按中英标点轻量分词向前跳至第 count 个词尾（对应 e）。"""
         if not self.active or self.snapshot is None or count <= 0:
             return False
-        snapshot = self.snapshot
-        glyphs = snapshot.glyphs
-        total = len(glyphs)
-        idx = self.cursor_index
-        for _ in range(count):
-            if idx >= total - 1:
-                break
-            idx += 1
-            while idx < total - 1 and _glyph_word_class(glyphs[idx].text) == "space":
-                idx += 1
-            while idx + 1 < total and _is_same_word_token(snapshot, idx, idx + 1):
-                idx += 1
-        return self._move_cursor_to(idx)
+        target = _word_end_target(self.snapshot, self.cursor_index, count)
+        return self._move_cursor_to(target)
 
     def move_paragraph_forward(self, count: int = 1) -> bool:
         """在当前可见屏内向下跳转 count 个逻辑段首，末段之后钳制至可见屏末字（对应 }）。"""
         if not self.active or self.snapshot is None or count <= 0:
             return False
-        starts = _paragraph_starts(self.snapshot)
-        last_index = len(self.snapshot.glyphs) - 1
-        idx = self.cursor_index
-        for _ in range(count):
-            next_start = next((pos for pos in starts if pos > idx), None)
-            if next_start is None:
-                idx = last_index
-                break
-            idx = next_start
-        return self._move_cursor_to(idx)
+        target, _ = _paragraph_forward_target(self.snapshot, self.cursor_index, count)
+        return self._move_cursor_to(target)
 
     def move_paragraph_backward(self, count: int = 1) -> bool:
         """在当前可见屏内向上跳转 count 个逻辑段首，首段之前钳制至可见屏首字（对应 {）。"""
         if not self.active or self.snapshot is None or count <= 0:
             return False
-        starts = _paragraph_starts(self.snapshot)
-        idx = self.cursor_index
-        for _ in range(count):
-            prev_starts = [pos for pos in starts if pos < idx]
-            if not prev_starts:
-                idx = 0
-                break
-            idx = prev_starts[-1]
-        return self._move_cursor_to(idx)
+        target = _paragraph_backward_target(self.snapshot, self.cursor_index, count)
+        return self._move_cursor_to(target)
 
     def swap_selection_ends(self) -> bool:
         """可视选区态下交换选区起点与活动光标端点（对应 o），并同步期望水平位置。"""
@@ -589,6 +651,83 @@ class TextSelectionSession:
         while high + 1 < len(glyphs) and glyphs[high + 1].paragraph_id == target_paragraph:
             high += 1
         return extract_text(self.snapshot, low, high)
+
+    def yank_word_text(self, *, around: bool = False) -> str:
+        """提取当前光标所属词段的纯文本；around=True 对应 yaw（附带相邻空白），False 对应 yiw。"""
+        if not self.active or self.snapshot is None:
+            return ""
+        low, high = _word_token_bounds(self.snapshot, self.cursor_index, around=around)
+        return extract_text(self.snapshot, low, high)
+
+    def _yank_line_range(self, line_a: int, line_b: int) -> str:
+        """提取闭区间行号 [min(line_a, line_b), max(line_a, line_b)] 的完整整行纯文本。"""
+        assert self.snapshot is not None
+        lines = self.snapshot.lines
+        low_line = max(0, min(line_a, line_b))
+        high_line = min(len(lines) - 1, max(line_a, line_b))
+        return extract_text(
+            self.snapshot,
+            lines[low_line].start_glyph,
+            lines[high_line].end_glyph - 1,
+        )
+
+    def yank_motion_text(
+        self,
+        motion: YankMotion,
+        count: int = 1,
+        *,
+        explicit_count: bool = False,
+    ) -> str:
+        """按 Vim motion 提取当前光标出发的复制文本，不改变光标位置；explicit_count 决定 gg/G 是否按显式行号而非首/末行，边界空操作返回空串。"""
+        if not self.active or self.snapshot is None or not self.snapshot.lines:
+            return ""
+        snapshot = self.snapshot
+        cursor = self.cursor_index
+        total = len(snapshot.glyphs)
+        lines = snapshot.lines
+        cur_line = snapshot.glyphs[cursor].line_index
+        steps = max(1, count)
+
+        def _forward_exclusive(target: int, reached_end: bool) -> str:
+            end = target if reached_end else target - 1
+            return extract_text(snapshot, cursor, end) if end >= cursor else ""
+
+        def _backward_exclusive(target: int) -> str:
+            return extract_text(snapshot, target, cursor - 1) if target < cursor else ""
+
+        if motion == "w":
+            return _forward_exclusive(*_word_forward_target(snapshot, cursor, steps))
+        if motion == "e":
+            return extract_text(snapshot, cursor, _word_end_target(snapshot, cursor, steps))
+        if motion == "b":
+            return _backward_exclusive(_word_backward_target(snapshot, cursor, steps))
+        if motion == "l":
+            return extract_text(snapshot, cursor, min(total - 1, cursor + steps - 1))
+        if motion == "h":
+            return _backward_exclusive(max(0, cursor - steps))
+        if motion == "0":
+            return _backward_exclusive(lines[cur_line].start_glyph)
+        if motion == "$":
+            return extract_text(snapshot, cursor, lines[cur_line].end_glyph - 1)
+        if motion == "j":
+            return self._yank_line_range(cur_line, cur_line + steps)
+        if motion == "k":
+            return self._yank_line_range(cur_line - steps, cur_line)
+        if motion == "gg":
+            return self._yank_line_range(cur_line, steps - 1 if explicit_count else 0)
+        if motion == "G":
+            return self._yank_line_range(cur_line, steps - 1 if explicit_count else len(lines) - 1)
+        if motion == "H":
+            return self._yank_line_range(cur_line, steps - 1)
+        if motion == "M":
+            return self._yank_line_range(cur_line, (len(lines) - 1) // 2)
+        if motion == "L":
+            return self._yank_line_range(cur_line, len(lines) - steps)
+        if motion == "}":
+            return _forward_exclusive(*_paragraph_forward_target(snapshot, cursor, steps))
+        if motion == "{":
+            return _backward_exclusive(_paragraph_backward_target(snapshot, cursor, steps))
+        return ""
 
     def selection_range(self) -> tuple[int, int] | None:
         """可视选区态返回有序闭区间 (start, end)，其余状态返回 None。"""

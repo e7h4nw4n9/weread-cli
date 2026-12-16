@@ -23,7 +23,7 @@ from weread_cli.storage.progress import ProgressStore
 from weread_cli.terminal import terminal
 from weread_cli.ui.app import WereadApp
 from weread_cli.ui.graphics_screen import GraphicsScreen
-from weread_cli.ui.navigation import build_help_sections
+from weread_cli.ui.keybindings import build_help_sections
 from weread_cli.weread.chapter_protocol import encode_id
 
 

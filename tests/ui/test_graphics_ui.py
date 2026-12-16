@@ -253,10 +253,10 @@ async def test_font_and_spacing_keep_current_character(
         await pilot.press("escape")
 
 
-async def test_graphics_page_turn_keys_include_b_pageup_pagedown_and_shift_space(
+async def test_graphics_page_turn_keys_exclude_b_and_keep_h_pageup_pagedown_and_shift_space(
     tmp_path: Path,
 ) -> None:
-    """tmp_path 隔离缓存；验证 Space/PageDown 翻下一页后，b/PageUp 与 CSI u Shift+Space 均可翻回上一页。"""
+    """tmp_path 隔离缓存；验证 Space/PageDown 翻下一页后，普通态按 b 不再翻页，h/PageUp 与 CSI u Shift+Space 正常翻回上一页。"""
     transport = httpx.MockTransport(lambda request: httpx.Response(200, json={}))
     provider = WereadProvider(Credentials(vid="reader", skey="session"), transport, tmp_path)
     document = ChapterDocument(
@@ -274,11 +274,14 @@ async def test_graphics_page_turn_keys_include_b_pageup_pagedown_and_shift_space
         assert screen.session.page_count == 2
         assert screen.current_page == 0
 
-        # Space 翻下一页，b 翻回上一页。
+        # Space 翻下一页后，普通阅读态按 b 不再翻页，h 翻回上一页。
         await pilot.press("space")
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=10)
         assert screen.current_page == 1
         await pilot.press("b")
+        await pilot.pause()
+        assert screen.current_page == 1
+        await pilot.press("h")
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=10)
         assert screen.current_page == 0
 

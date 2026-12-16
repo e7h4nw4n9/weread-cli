@@ -4,13 +4,14 @@ from collections.abc import Callable, Sequence
 from typing import ClassVar
 
 from textual.app import ComposeResult
-from textual.binding import Binding, BindingType
+from textual.binding import BindingType
 from textual.containers import CenterMiddle, Horizontal, Vertical
 from textual.screen import ModalScreen
 from textual.widget import Widget
 from textual.widgets import Static
 
-from weread_cli.ui.navigation import HelpSection, VimScroll, build_help_sections
+from weread_cli.ui.keybindings import HELP_MODAL_BINDINGS, HelpSection, build_help_sections
+from weread_cli.ui.navigation import VimScroll
 from weread_cli.ui.search import SearchBar, matches_query
 from weread_cli.ui.task_messages import MessageHost
 
@@ -37,11 +38,7 @@ def filter_help_sections(sections: Sequence[HelpSection], query: str) -> list[He
 class HelpScreen(ModalScreen[None]):
     """按功能模块分组展示真实快捷键的居中模态弹窗。"""
 
-    BINDINGS: ClassVar[list[BindingType]] = [
-        Binding("escape", "cancel", "关闭帮助", priority=True),
-        Binding("q,question_mark", "close_help", "关闭帮助"),
-        Binding("slash", "search", "搜索快捷键", key_display="/"),
-    ]
+    BINDINGS: ClassVar[list[BindingType]] = [*HELP_MODAL_BINDINGS]
 
     DEFAULT_CSS = """
     HelpScreen { align: center middle; }

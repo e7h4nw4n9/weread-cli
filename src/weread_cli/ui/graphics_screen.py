@@ -59,8 +59,8 @@ from weread_cli.ui.catalogue import CatalogueScreen
 from weread_cli.ui.command_hint import CommandHint
 from weread_cli.ui.continuous_pages import ContinuousPages
 from weread_cli.ui.help_screen import HelpScreen
+from weread_cli.ui.keybindings import GRAPHICS_BINDINGS
 from weread_cli.ui.loading import LoadingState
-from weread_cli.ui.navigation import GRAPHICS_BINDINGS
 from weread_cli.ui.selection_input import SelectionInputController
 from weread_cli.ui.session_recovery import ReadingReady
 from weread_cli.ui.task_messages import MessageHost, report

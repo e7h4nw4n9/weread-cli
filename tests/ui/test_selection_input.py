@@ -178,3 +178,105 @@ def test_tab_switches_spread_page_and_resets_prefix() -> None:
     # 单页快照下 Tab 安全无操作。
     single_session = _make_session("<p>单页文本</p>")
     assert controller.handle_key(single_session, "tab", "\t").changed is False
+
+
+def test_yank_operator_motions_counts_word_objects_and_prefix_echo() -> None:
+    """验证 yw/2yw/y2w/2y2w/y10w、yiw/yaw、y0/y$/ygg/yG、方向键等价项、前缀回显与空复制抑制。"""
+    session = _make_session(
+        "<p>你好，世界！hello world.</p><p>第二行丙丁</p><p>第三行戊己</p>",
+        width=600,
+    )
+    timers = ManualTimerController()
+    controller = SelectionInputController(timers.schedule)
+
+    def _feed(keys: list[tuple[str, str | None]]) -> str | None:
+        outcome_text: str | None = None
+        for key, char in keys:
+            outcome = controller.handle_key(session, key, char)
+            outcome_text = outcome.copy_text
+        return outcome_text
+
+    # yw、2yw、y2w、2y2w（倍增为 4w）、y10w（0 拼入后置计数而非触发 y0）。
+    assert _feed([("y", "y"), ("w", "w")]) == "你好"
+    assert controller.prefix_text == ""
+    assert _feed([("2", "2"), ("y", "y"), ("w", "w")]) == "你好，"
+    assert _feed([("y", "y"), ("2", "2"), ("w", "w")]) == "你好，"
+
+    controller.handle_key(session, "2", "2")
+    controller.handle_key(session, "y", "y")
+    assert controller.prefix_text == "2y"
+    controller.handle_key(session, "2", "2")
+    assert controller.prefix_text == "2y2"
+    assert controller.handle_key(session, "w", "w").copy_text == "你好，世界！"
+    assert controller.prefix_text == ""
+
+    # y10w：已有后置数字 '1' 时，'0' 拼入为 '10' 而不触发 y0。
+    controller.handle_key(session, "y", "y")
+    controller.handle_key(session, "1", "1")
+    controller.handle_key(session, "0", "0")
+    assert controller.prefix_text == "y10"
+    assert controller.handle_key(session, "w", "w").copy_text == (
+        "你好，世界！hello world.\n第二行丙丁\n第三行戊己"
+    )
+
+    # 屏首按 y0 / yb / yh 产生空操作：不返回 copy_text，且复位挂起态。
+    assert _feed([("y", "y"), ("0", "0")]) is None
+    assert controller.prefix_text == ""
+    assert _feed([("y", "y"), ("b", "b")]) is None
+    assert _feed([("y", "y"), ("h", "h")]) is None
+
+    # 移至 "hello" 的 'h'：验证 yiw / yaw、y$ / y0 与方向键等价项。
+    assert controller.handle_key(session, "4", "4").changed is False
+    assert controller.handle_key(session, "w", "w").changed is True
+    assert session.cursor_glyph is not None and session.cursor_glyph.text == "h"
+    assert _feed([("y", "y"), ("i", "i"), ("w", "w")]) == "hello"
+    assert _feed([("y", "y"), ("a", "a"), ("w", "w")]) == "hello "
+    assert _feed([("y", "y"), ("dollar", "$")]) == "hello world."
+    assert _feed([("y", "y"), ("0", "0")]) == "你好，世界！"
+    assert _feed([("y", "y"), ("right", None)]) == "h"
+    assert _feed([("y", "y"), ("left", None)]) == "！"
+    assert _feed([("y", "y"), ("down", None)]) == "你好，世界！hello world.\n第二行丙丁"
+
+    # 移至第 2 行：验证 yg / y2g 前缀回显、ygg、3ygg、y2gg、yG、yg+非法键复位与 Esc/超时复位。
+    assert controller.handle_key(session, "2", "2").changed is False
+    assert controller.handle_key(session, "G", "G").changed is True
+    controller.handle_key(session, "y", "y")
+    controller.handle_key(session, "g", "g")
+    assert controller.prefix_text == "yg"
+    assert controller.handle_key(session, "g", "g").copy_text == (
+        "你好，世界！hello world.\n第二行丙丁"
+    )
+
+    controller.handle_key(session, "y", "y")
+    controller.handle_key(session, "2", "2")
+    controller.handle_key(session, "g", "g")
+    assert controller.prefix_text == "y2g"
+    assert controller.handle_key(session, "g", "g").copy_text == "第二行丙丁"
+
+    assert _feed([("3", "3"), ("y", "y"), ("g", "g"), ("g", "g")]) == "第二行丙丁\n第三行戊己"
+    assert _feed([("y", "y"), ("G", "G")]) == "第二行丙丁\n第三行戊己"
+
+    # yg 后按非法键复位；y2 挂起时按 Esc 或超时均正确复位。
+    controller.handle_key(session, "y", "y")
+    controller.handle_key(session, "g", "g")
+    assert controller.handle_key(session, "x", "x").copy_text is None
+    assert controller.prefix_text == ""
+
+    controller.handle_key(session, "y", "y")
+    controller.handle_key(session, "2", "2")
+    assert controller.prefix_text == "y2"
+    esc = controller.handle_key(session, "escape")
+    assert not esc.exited and controller.prefix_text == ""
+
+    for pending_keys, expected_prefix in (
+        ([("y", "y"), ("2", "2")], "y2"),
+        ([("y", "y"), ("g", "g")], "yg"),
+    ):
+        for key, char in pending_keys:
+            controller.handle_key(session, key, char)
+        assert controller.prefix_text == expected_prefix
+        for timer in timers.pending:
+            timer.fired = True
+            assert timer.callback is not None
+            timer.callback()
+        assert controller.prefix_text == ""

@@ -9,7 +9,7 @@ from uuid import uuid4
 from keyring.errors import KeyringError
 from textual import events
 from textual.app import App, ComposeResult, SystemCommand
-from textual.binding import Binding, BindingType
+from textual.binding import BindingType
 from textual.containers import CenterMiddle, Vertical
 from textual.notifications import SeverityLevel
 from textual.screen import Screen
@@ -27,6 +27,7 @@ from weread_cli.terminal.terminal import refresh_terminal_capabilities
 from weread_cli.ui.catalogue import CatalogueScreen
 from weread_cli.ui.graphics_screen import GraphicsScreen
 from weread_cli.ui.help_screen import HelpScreen
+from weread_cli.ui.keybindings import APP_BINDINGS
 from weread_cli.ui.library import LibraryScreen
 from weread_cli.ui.loading import LoadingState
 from weread_cli.ui.login import ApiKeyScreen, LoginScreen
@@ -43,7 +44,7 @@ class WereadApp(App[None]):
 
     TITLE = "微信读书终端阅读器"
     QUIT_SYNC_TIMEOUT_SECONDS = 5.0
-    BINDINGS: ClassVar[list[BindingType]] = [Binding("q", "quit", "退出")]
+    BINDINGS: ClassVar[list[BindingType]] = [*APP_BINDINGS]
     CSS = """
     #app-center { width: 100%; height: 1fr; display: none; }
     #app-prompt {

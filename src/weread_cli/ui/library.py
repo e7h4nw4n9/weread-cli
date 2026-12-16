@@ -24,8 +24,9 @@ from weread_cli.sync.exit_queue import BookExitSyncQueue
 from weread_cli.sync.position_sync import PositionSync
 from weread_cli.ui.command_hint import CommandHint
 from weread_cli.ui.help_screen import HelpScreen
+from weread_cli.ui.keybindings import LIBRARY_BINDINGS
 from weread_cli.ui.loading import LoadingState
-from weread_cli.ui.navigation import LIBRARY_BINDINGS, NavigationList
+from weread_cli.ui.navigation import NavigationList
 from weread_cli.ui.reader import ReaderScreen
 from weread_cli.ui.search import SearchBar, matches_query
 from weread_cli.ui.sync_notice import SyncNotice
