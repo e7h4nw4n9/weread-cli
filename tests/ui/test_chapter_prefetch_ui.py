@@ -305,7 +305,7 @@ async def test_leaving_book_and_quick_switch_cancel_pending_prefetch(
 
     # 4. 防抖窗口内按 ] / [ 快速切章：挂起预取定时器被取消且不为跳过的后续章浪费请求
     scenario4 = PrefetchScenario(tmp_path / "switch-debounce", ch3_mode="illustrated")
-    async with open_book(tmp_path / "switch-debounce", monkeypatch, scenario4, delay=0.18) as (
+    async with open_book(tmp_path / "switch-debounce", monkeypatch, scenario4, delay=1.0) as (
         app,
         pilot,
     ):
@@ -322,7 +322,7 @@ async def test_leaving_book_and_quick_switch_cancel_pending_prefetch(
         assert reader4.prefetch_timer is not None
         await pilot.press("[")
         await wait_for_page(app, pilot, chapter_uid="2", exclude=second4)
-        await pilot.pause(0.22)
+        await pilot.pause(1.1)
         assert [item for item in scenario4.requests if item[1] == "4"] == []
 
 

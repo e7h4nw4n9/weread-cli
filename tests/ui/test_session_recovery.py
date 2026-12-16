@@ -143,3 +143,36 @@ async def test_normal_sync_cookie_rotation_does_not_reopen_qr(
         assert screen.resources is not None and not screen.resources.missing
         saved = app.account.store.load().session.cookies
         assert any(cookie["name"] == "wr_skey" and cookie["value"] == "rotated" for cookie in saved)
+
+
+async def test_repeat_session_expiry_not_dropped_before_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """刷新回调滞后于快速扫码恢复时，二次失效不应被 recovery_loading 吞掉。"""
+    server = RecoveryServer("reader", repeat=True)
+    async with sync_app(tmp_path, monkeypatch, server) as (app, pilot, _store):
+        screen = await open_page(app, pilot)
+        deferred_callbacks: list[tuple[object, tuple[object, ...], dict[str, object]]] = []
+
+        # 拦截应用级刷新回调，模拟 CI 刷新调度滞后于快速扫码恢复。
+        def defer_refresh(callback: object, *args: object, **kwargs: object) -> bool:
+            deferred_callbacks.append((callback, args, kwargs))
+            return True
+
+        monkeypatch.setattr(app, "call_after_refresh", defer_refresh)
+        server.expired = True
+        assert screen.resources is not None
+        for path in screen.resources.paths.values():
+            path.unlink()
+        screen.resources = None
+        screen.stylesheet = None
+        screen.start_render()
+        async with asyncio.timeout(5):
+            while server.scans == 0:
+                await pilot.pause(0.02)
+            while len(app.screen_stack) > 1 or app.recovery_loading:
+                await pilot.pause(0.02)
+        assert len(app.screen_stack) == 1
+        assert not app.recovery_loading
+        assert app.recovery is not None
+        assert server.scans == 1

@@ -397,23 +397,21 @@ class WereadApp(App[None]):
         self.recovery = ReadingRecovery(reader, point, *settings)
         self.account.web_status = "已失效"
         self.recovery_loading = True
-        await reader.close_reader(local_only=True)
-        await self.exit_sync_queue.cancel_all()
-        closing_screens = list(self.screen_stack[1:])
-        for screen in closing_screens:
-            self.workers.cancel_node(screen)
-        while len(self.screen_stack) > 1:
-            await self.pop_screen()
-        await self._close_providers(closing_screens)
-        self.update_account()
-        self.notify("网页会话已失效，请重新扫码；原书位置已保留。", severity="error")
+        try:
+            await reader.close_reader(local_only=True)
+            await self.exit_sync_queue.cancel_all()
+            closing_screens = list(self.screen_stack[1:])
+            for screen in closing_screens:
+                self.workers.cancel_node(screen)
+            while len(self.screen_stack) > 1:
+                await self.pop_screen()
+            await self._close_providers(closing_screens)
+            self.update_account()
+            self.notify("网页会话已失效，请重新扫码；原书位置已保留。", severity="error")
+        finally:
+            self.recovery_loading = False
         if automatic:
             self.push_screen(LoginScreen(self.account), self.login_finished)
-        self.call_after_refresh(self.finish_recovery_transition)
-
-    def finish_recovery_transition(self) -> None:
-        """旧屏幕事件清理后恢复正常登录入口。"""
-        self.recovery_loading = False
 
     async def resume_reading(self) -> None:
         """同账号用新服务恢复原书，换账号只进入其书架。"""
@@ -501,31 +499,33 @@ class WereadApp(App[None]):
         self.recovery_loading = True
         self.recovery = None
         self.stay_on_login_cancel = True
-        closing_screens = list(self.screen_stack[1:])
-        for screen in closing_screens:
-            if isinstance(screen, ReaderScreen):
-                await screen.close_reader(local_only=True)
-            self.workers.cancel_node(screen)
-        await self.exit_sync_queue.cancel_all()
-        while len(self.screen_stack) > 1:
-            await self.pop_screen()
-        await self._close_providers(closing_screens)
+        cleared = False
         try:
-            await asyncio.to_thread(self.account.store.clear)
-        except KeyringError as error:
-            failure("logout.credentials", error)
-            self.notify("清除登录失败，请检查钥匙串权限后重试。", severity="error")
+            closing_screens = list(self.screen_stack[1:])
+            for screen in closing_screens:
+                if isinstance(screen, ReaderScreen):
+                    await screen.close_reader(local_only=True)
+                self.workers.cancel_node(screen)
+            await self.exit_sync_queue.cancel_all()
+            while len(self.screen_stack) > 1:
+                await self.pop_screen()
+            await self._close_providers(closing_screens)
+            try:
+                await asyncio.to_thread(self.account.store.clear)
+            except KeyringError as error:
+                failure("logout.credentials", error)
+                self.notify("清除登录失败，请检查钥匙串权限后重试。", severity="error")
+            else:
+                cleared = True
+                self.account.credentials = Credentials()
+                self.account.web_status = self.account.key_status = "未提供"
+                self.sync_failures.clear()
+                self.account_notice_version += 1
+                info("account.logout", source="ui")
+                self.notify("已退出登录，阅读记录和缓存已保留。")
+        finally:
             self.recovery_loading = False
-            self.route_account()
-            return
-        self.account.credentials = Credentials()
-        self.account.web_status = self.account.key_status = "未提供"
-        self.sync_failures.clear()
-        self.account_notice_version += 1
-        info("account.logout", source="ui")
-        self.notify("已退出登录，阅读记录和缓存已保留。")
-        self.route_account(scan_if_missing=True)
-        self.call_after_refresh(self.finish_recovery_transition)
+        self.route_account(scan_if_missing=cleared)
 
     def on_app_focus(self, event: events.AppFocus) -> None:
         """终端获得焦点时恢复资格，不将后台时间计入阅读。"""
