@@ -987,6 +987,56 @@ def _extract_embedded_python_script(step_run: str) -> str:
     return textwrap.dedent(match.group(1))
 
 
+def _install_fake_release_gh(
+    fake_bin: Path,
+    state_file: Path,
+    events_log: Path,
+) -> None:
+    """在 fake_bin 中安装伪造 gh 可执行脚本，记录 API 调用并按 state_file 构造响应。"""
+    fake_gh = fake_bin / "gh"
+    fake_gh.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        f"state = json.loads(pathlib.Path({str(state_file)!r}).read_text(encoding='utf-8'))\n"
+        f"log_path = pathlib.Path({str(events_log)!r})\n"
+        "args = sys.argv[1:]\n"
+        "method = 'GET'\n"
+        "if '--method' in args:\n"
+        "    method = args[args.index('--method') + 1]\n"
+        "endpoint = next((a for a in args if a.startswith('/repos/')), '')\n"
+        "stdin_body = sys.stdin.read() if '--input' in args else ''\n"
+        "payload = json.loads(stdin_body) if stdin_body.strip() else None\n"
+        "with log_path.open('a', encoding='utf-8') as f:\n"
+        "    f.write(json.dumps({'tool': 'gh', 'method': method, 'endpoint': endpoint, 'payload': payload}) + '\\n')\n"
+        "if method == 'GET' and endpoint.endswith('/assets?per_page=100'):\n"
+        "    print(json.dumps(state.get('assets', [])))\n"
+        "elif method == 'GET':\n"
+        "    print(json.dumps(state['release']))\n"
+        "elif method == 'DELETE':\n"
+        "    print('{}')\n"
+        "elif method == 'PATCH':\n"
+        "    resp = dict(payload or {})\n"
+        "    if state.get('patch_response_draft') is None:\n"
+        "        resp['draft'] = state['release'].get('draft', True)\n"
+        "    else:\n"
+        "        resp['draft'] = state['patch_response_draft']\n"
+        "    if state.get('patch_response_tag') is not None:\n"
+        "        resp['tag_name'] = state['patch_response_tag']\n"
+        "    print(json.dumps(resp))\n",
+        encoding="utf-8",
+    )
+    fake_gh.chmod(fake_gh.stat().st_mode | stat.S_IXUSR)
+
+
+def _read_jsonl_events(events_log: Path) -> list[dict[str, Any]]:
+    """读取伪造 CLI 写入的 JSONL 调用事件日志。"""
+    return [
+        json.loads(line)
+        for line in events_log.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
 def _run_upload_draft_assets_script(
     tmp_path: Path,
     *,
@@ -994,6 +1044,7 @@ def _run_upload_draft_assets_script(
     existing_assets: list[dict[str, Any]] | None = None,
     curl_exit_code: int = 0,
     patch_response_tag: str | None = None,
+    patch_response_draft: bool | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]]]:
     """在隔离环境和伪造 gh/curl 下执行 upload-draft-assets 的内嵌 Python 上传与写回脚本。"""
     workflow = _load_workflow("release.yml")
@@ -1024,41 +1075,14 @@ def _run_upload_draft_assets_script(
                 "release": release_payload,
                 "assets": existing_assets or [],
                 "patch_response_tag": patch_response_tag,
+                "patch_response_draft": patch_response_draft,
                 "curl_exit_code": curl_exit_code,
             }
         ),
         encoding="utf-8",
     )
 
-    fake_gh = fake_bin / "gh"
-    fake_gh.write_text(
-        f"#!{sys.executable}\n"
-        "import json, pathlib, sys\n"
-        f"state = json.loads(pathlib.Path({str(state_file)!r}).read_text(encoding='utf-8'))\n"
-        f"log_path = pathlib.Path({str(events_log)!r})\n"
-        "args = sys.argv[1:]\n"
-        "method = 'GET'\n"
-        "if '--method' in args:\n"
-        "    method = args[args.index('--method') + 1]\n"
-        "endpoint = next((a for a in args if a.startswith('/repos/')), '')\n"
-        "stdin_body = sys.stdin.read() if '--input' in args else ''\n"
-        "payload = json.loads(stdin_body) if stdin_body.strip() else None\n"
-        "with log_path.open('a', encoding='utf-8') as f:\n"
-        "    f.write(json.dumps({'tool': 'gh', 'method': method, 'endpoint': endpoint, 'payload': payload}) + '\\n')\n"
-        "if method == 'GET' and endpoint.endswith('/assets?per_page=100'):\n"
-        "    print(json.dumps(state['assets']))\n"
-        "elif method == 'GET':\n"
-        "    print(json.dumps(state['release']))\n"
-        "elif method == 'DELETE':\n"
-        "    print('{}')\n"
-        "elif method == 'PATCH':\n"
-        "    resp = dict(payload or {})\n"
-        "    if state['patch_response_tag'] is not None:\n"
-        "        resp['tag_name'] = state['patch_response_tag']\n"
-        "    print(json.dumps(resp))\n",
-        encoding="utf-8",
-    )
-    fake_gh.chmod(fake_gh.stat().st_mode | stat.S_IXUSR)
+    _install_fake_release_gh(fake_bin, state_file, events_log)
 
     fake_curl = fake_bin / "curl"
     fake_curl.write_text(
@@ -1098,12 +1122,7 @@ def _run_upload_draft_assets_script(
         text=True,
         check=False,
     )
-    events = [
-        json.loads(line)
-        for line in events_log.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    return result, events
+    return result, _read_jsonl_events(events_log)
 
 
 def test_release_upload_draft_assets_uploads_before_patch_and_heals_failed_markers(
@@ -1197,6 +1216,16 @@ def test_release_upload_draft_assets_uploads_before_patch_and_heals_failed_marke
     )
     assert drift_result.returncode != 0
 
+    # 5. PATCH 返回态非草稿双保险：若返回 draft!=True 必须明确报错
+    non_draft_patch_result, _ = _run_upload_draft_assets_script(
+        tmp_path / "patch_non_draft",
+        release_payload=draft_release,
+        existing_assets=existing_assets,
+        patch_response_draft=False,
+    )
+    assert non_draft_patch_result.returncode != 0
+    assert "非草稿态" in non_draft_patch_result.stderr
+
 
 def _run_mark_draft_failed_script(
     tmp_path: Path,
@@ -1204,6 +1233,7 @@ def _run_mark_draft_failed_script(
     release_payload: dict[str, Any],
     run_url: str = "https://github.com/e7h4nw4n9/weread-cli/actions/runs/12345",
     patch_response_tag: str | None = None,
+    patch_response_draft: bool | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]]]:
     """在隔离环境和伪造 gh 下执行 mark-draft-failed 的内嵌 Python 标记脚本。"""
     workflow = _load_workflow("release.yml")
@@ -1228,36 +1258,13 @@ def _run_mark_draft_failed_script(
             {
                 "release": release_payload,
                 "patch_response_tag": patch_response_tag,
+                "patch_response_draft": patch_response_draft,
             }
         ),
         encoding="utf-8",
     )
 
-    fake_gh = fake_bin / "gh"
-    fake_gh.write_text(
-        f"#!{sys.executable}\n"
-        "import json, pathlib, sys\n"
-        f"state = json.loads(pathlib.Path({str(state_file)!r}).read_text(encoding='utf-8'))\n"
-        f"log_path = pathlib.Path({str(events_log)!r})\n"
-        "args = sys.argv[1:]\n"
-        "method = 'GET'\n"
-        "if '--method' in args:\n"
-        "    method = args[args.index('--method') + 1]\n"
-        "endpoint = next((a for a in args if a.startswith('/repos/')), '')\n"
-        "stdin_body = sys.stdin.read() if '--input' in args else ''\n"
-        "payload = json.loads(stdin_body) if stdin_body.strip() else None\n"
-        "with log_path.open('a', encoding='utf-8') as f:\n"
-        "    f.write(json.dumps({'method': method, 'endpoint': endpoint, 'payload': payload}) + '\\n')\n"
-        "if method == 'GET':\n"
-        "    print(json.dumps(state['release']))\n"
-        "elif method == 'PATCH':\n"
-        "    resp = dict(payload or {})\n"
-        "    if state['patch_response_tag'] is not None:\n"
-        "        resp['tag_name'] = state['patch_response_tag']\n"
-        "    print(json.dumps(resp))\n",
-        encoding="utf-8",
-    )
-    fake_gh.chmod(fake_gh.stat().st_mode | stat.S_IXUSR)
+    _install_fake_release_gh(fake_bin, state_file, events_log)
 
     env = os.environ.copy()
     env.update(
@@ -1281,12 +1288,7 @@ def _run_mark_draft_failed_script(
         text=True,
         check=False,
     )
-    events = [
-        json.loads(line)
-        for line in events_log.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    return result, events
+    return result, _read_jsonl_events(events_log)
 
 
 def test_release_mark_draft_failed_job_contract_and_idempotent_behavior(tmp_path: Path) -> None:
@@ -1366,6 +1368,15 @@ def test_release_mark_draft_failed_job_contract_and_idempotent_behavior(tmp_path
         patch_response_tag="untagged-abc",
     )
     assert drift_result.returncode != 0
+
+    # 5. PATCH 返回态非草稿双保险：若返回 draft!=True 必须明确报错
+    non_draft_patch_result, _ = _run_mark_draft_failed_script(
+        tmp_path / "patch_non_draft",
+        release_payload=clean_draft,
+        patch_response_draft=False,
+    )
+    assert non_draft_patch_result.returncode != 0
+    assert "非草稿态" in non_draft_patch_result.stderr
 
 
 def test_release_workflow_embedded_python_scripts_have_valid_syntax() -> None:

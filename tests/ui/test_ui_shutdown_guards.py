@@ -12,6 +12,7 @@ import httpx
 import pytest
 from PIL import Image as PILImage
 from support.fake_render_worker import FakeRenderWorker
+from support.ui_harness import wait_until
 from textual import events
 from textual.app import App
 from textual.message import Message
@@ -22,7 +23,6 @@ from weread_cli.account.account import AccountService
 from weread_cli.account.browser_identity import BrowserIdentity
 from weread_cli.account.credentials import Credentials, CredentialStore
 from weread_cli.core.models import Book, Chapter, ChapterDocument
-from weread_cli.core.positions import ContentAnchor
 from weread_cli.storage.progress import ProgressStore
 from weread_cli.terminal import terminal
 from weread_cli.terminal.terminal import TerminalCapabilities
@@ -39,20 +39,22 @@ from weread_cli.weread.resources import ImageResources
 from weread_cli.weread.web_reader import WebSessionExpired
 
 
-def _track_login_worker(
+def _track_async_method(
     monkeypatch: pytest.MonkeyPatch,
-    screen: LoginScreen,
+    target: object,
+    method_name: str,
 ) -> tuple[asyncio.Event, list[BaseException], list[bool]]:
-    """包装 LoginScreen.login 以记录正常收口、取消状态与未捕获异常。"""
+    """包装 target 上的异步方法 method_name，记录正常收口事件与未捕获异常。"""
     done = asyncio.Event()
     errors: list[BaseException] = []
     completed: list[bool] = []
-    original_login = screen.login
+    original = getattr(target, method_name)
 
-    async def tracked_login() -> None:
+    async def tracked(*args: Any, **kwargs: Any) -> Any:
         try:
-            await original_login()
+            result = await original(*args, **kwargs)
             completed.append(True)
+            return result
         except asyncio.CancelledError:
             raise
         except BaseException as error:
@@ -61,33 +63,7 @@ def _track_login_worker(
         finally:
             done.set()
 
-    monkeypatch.setattr(screen, "login", tracked_login)
-    return done, errors, completed
-
-
-def _track_load_chapters(
-    monkeypatch: pytest.MonkeyPatch,
-    screen: LibraryScreen,
-) -> tuple[asyncio.Event, list[BaseException], list[bool]]:
-    """包装 LibraryScreen.load_chapters 以记录正常收口与未捕获异常。"""
-    done = asyncio.Event()
-    errors: list[BaseException] = []
-    completed: list[bool] = []
-    original_load_chapters = screen.load_chapters
-
-    async def tracked_load_chapters(book: Book) -> None:
-        try:
-            await original_load_chapters(book)
-            completed.append(True)
-        except asyncio.CancelledError:
-            raise
-        except BaseException as error:
-            errors.append(error)
-            raise
-        finally:
-            done.set()
-
-    monkeypatch.setattr(screen, "load_chapters", tracked_load_chapters)
+    monkeypatch.setattr(target, method_name, tracked)
     return done, errors, completed
 
 
@@ -132,7 +108,7 @@ async def test_login_screen_shutdown_during_browser_identity_thread_exits_quietl
     monkeypatch.setattr(login_module, "detect_browser_identity", slow_detect)
     account = AccountService(CredentialStore(), transport=httpx.MockTransport(respond))
     screen = LoginScreen(account)
-    done, errors, completed = _track_login_worker(monkeypatch, screen)
+    done, errors, completed = _track_async_method(monkeypatch, screen, "login")
     app = App[None]()
     async with app.run_test(size=(80, 40)):
         await app.push_screen(screen)
@@ -173,7 +149,7 @@ async def test_login_screen_shutdown_during_qr_image_thread_avoids_no_matches_an
     monkeypatch.setattr(login_module, "qr_image", slow_qr_image)
     account = AccountService(CredentialStore(), transport=httpx.MockTransport(respond))
     screen = LoginScreen(account)
-    done, errors, completed = _track_login_worker(monkeypatch, screen)
+    done, errors, completed = _track_async_method(monkeypatch, screen, "login")
     app = App[None]()
     async with app.run_test(size=(80, 40)):
         await app.push_screen(screen)
@@ -205,7 +181,7 @@ async def test_login_screen_dismiss_during_poll_error_exits_without_no_matches(
 
     account = AccountService(CredentialStore(), transport=httpx.MockTransport(respond))
     screen = LoginScreen(account)
-    done, errors, completed = _track_login_worker(monkeypatch, screen)
+    done, errors, completed = _track_async_method(monkeypatch, screen, "login")
     app = App[None]()
     async with app.run_test(size=(80, 40)) as pilot:
         await app.push_screen(screen)
@@ -240,7 +216,7 @@ async def test_login_screen_dismiss_during_poll_success_does_not_double_dismiss(
 
     account = AccountService(CredentialStore(), transport=httpx.MockTransport(respond))
     screen = LoginScreen(account)
-    done, errors, completed = _track_login_worker(monkeypatch, screen)
+    done, errors, completed = _track_async_method(monkeypatch, screen, "login")
     app = App[None]()
     async with app.run_test(size=(80, 40)) as pilot:
         await app.push_screen(screen, dismiss_results.append)
@@ -282,15 +258,17 @@ async def test_library_load_chapters_pop_during_fetch_skips_push_screen_and_hide
     account = AccountService(CredentialStore(), httpx.MockTransport(respond))
     account.credentials = Credentials(vid="reader", api_key="wrk-test")
     screen = LibraryScreen(account)
-    done, errors, completed = _track_load_chapters(monkeypatch, screen)
+    done, errors, completed = _track_async_method(monkeypatch, screen, "load_chapters")
     pushed: list[object] = []
 
     app = App[None]()
     async with app.run_test(size=(100, 40)) as pilot:
         await app.push_screen(screen)
-        async with asyncio.timeout(5):
-            while screen.loading_books or not screen.books:
-                await pilot.pause(0.01)
+        await wait_until(
+            pilot,
+            lambda: not screen.loading_books and bool(screen.books),
+            description="等待书架完成初始加载并显示测试书籍",
+        )
 
         original_push_screen = app.push_screen
 
@@ -337,14 +315,16 @@ async def test_library_load_chapters_error_during_shutdown_skips_key_required_an
     account.credentials = Credentials(vid="reader", api_key="wrk-test")
     account.key_status = "可用"
     screen = LibraryScreen(account, home=True)
-    done, errors, completed = _track_load_chapters(monkeypatch, screen)
+    done, errors, completed = _track_async_method(monkeypatch, screen, "load_chapters")
 
     app = App[None]()
     async with app.run_test(size=(100, 40)) as pilot:
         await app.push_screen(screen)
-        async with asyncio.timeout(5):
-            while screen.loading_books or not screen.books:
-                await pilot.pause(0.01)
+        await wait_until(
+            pilot,
+            lambda: not screen.loading_books and bool(screen.books),
+            description="等待书架完成初始加载并显示测试书籍",
+        )
         await pilot.press("enter")
         async with asyncio.timeout(5):
             await chapters_entered.wait()
@@ -383,15 +363,17 @@ async def test_library_load_chapters_with_progress_shutdown_during_gather_skips_
     account.credentials = Credentials(vid="reader", api_key="wrk-test")
     progress = ProgressStore(tmp_path / "progress.sqlite3")
     screen = LibraryScreen(account, progress)
-    done, errors, completed = _track_load_chapters(monkeypatch, screen)
+    done, errors, completed = _track_async_method(monkeypatch, screen, "load_chapters")
     pushed: list[object] = []
 
     app = App[None]()
     async with app.run_test(size=(100, 40)) as pilot:
         await app.push_screen(screen)
-        async with asyncio.timeout(5):
-            while screen.loading_books or not screen.books:
-                await pilot.pause(0.01)
+        await wait_until(
+            pilot,
+            lambda: not screen.loading_books and bool(screen.books),
+            description="等待书架完成初始加载并显示测试书籍",
+        )
 
         original_push_screen = app.push_screen
 
@@ -408,32 +390,6 @@ async def test_library_load_chapters_with_progress_shutdown_during_gather_skips_
     assert completed == [True]
     assert not errors
     assert pushed == []
-
-
-def _track_render_chapter(
-    monkeypatch: pytest.MonkeyPatch,
-    screen: GraphicsScreen,
-) -> tuple[asyncio.Event, list[BaseException], list[bool]]:
-    """包装 GraphicsScreen.render_chapter 以记录正常收口与未捕获异常。"""
-    done = asyncio.Event()
-    errors: list[BaseException] = []
-    completed: list[bool] = []
-    original_render_chapter = screen.render_chapter
-
-    async def tracked_render_chapter(anchor: ContentAnchor | None, version: int) -> None:
-        try:
-            await original_render_chapter(anchor, version)
-            completed.append(True)
-        except asyncio.CancelledError:
-            raise
-        except BaseException as error:
-            errors.append(error)
-            raise
-        finally:
-            done.set()
-
-    monkeypatch.setattr(screen, "render_chapter", tracked_render_chapter)
-    return done, errors, completed
 
 
 async def test_graphics_screen_prepare_assets_during_shutdown_skips_paginate_and_session_expired(
@@ -469,7 +425,7 @@ async def test_graphics_screen_prepare_assets_during_shutdown_skips_paginate_and
         callbacks=GraphicsCallbacks(session_expired=lambda: session_expired_calls.append(True)),
         render=GraphicsRenderOptions(worker=worker, reflow_debounce=0.01, size_poll_interval=0.5),
     )
-    done, errors, completed = _track_render_chapter(monkeypatch, screen)
+    done, errors, completed = _track_async_method(monkeypatch, screen, "render_chapter")
     pending_dir: Path | None = None
 
     app = App[None]()
@@ -521,7 +477,7 @@ async def test_graphics_screen_after_paginate_during_shutdown_skips_install_and_
         TerminalCapabilities(8, 16, True),
         render=GraphicsRenderOptions(worker=worker, reflow_debounce=0.01, size_poll_interval=0.5),
     )
-    done, errors, completed = _track_render_chapter(monkeypatch, screen)
+    done, errors, completed = _track_async_method(monkeypatch, screen, "render_chapter")
     original_load_visible = screen.pages.load_visible
 
     async def tracked_load_visible(*args: Any, **kwargs: Any) -> Any:

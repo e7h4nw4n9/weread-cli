@@ -575,6 +575,10 @@ jobs:
               sys.exit(
                   f"错误：更新 Draft Release 后 tag_name 异常（期望 {target_tag}，实际 {patched.get('tag_name')}）。"
               )
+          if patched.get("draft") is not True:
+              sys.exit(
+                  f"错误：更新 Draft Release 后状态非草稿态（draft={patched.get('draft')!r}）。"
+              )
           PY
 
   mark-draft-failed:
@@ -685,5 +689,9 @@ jobs:
           if patched.get("tag_name") != target_tag:
               sys.exit(
                   f"错误：标记失败 Draft Release 后 tag_name 异常（期望 {target_tag}，实际 {patched.get('tag_name')}）。"
+              )
+          if patched.get("draft") is not True:
+              sys.exit(
+                  f"错误：标记失败 Draft Release 后状态非草稿态（draft={patched.get('draft')!r}）。"
               )
           PY

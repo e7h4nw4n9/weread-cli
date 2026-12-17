@@ -3,7 +3,7 @@
 import asyncio
 
 import httpx
-from support.ui_harness import wait_until
+from support.ui_harness import is_api_key_input_ready, wait_until
 from textual.widgets import Button, Input, Static
 
 from weread_cli.account.account import AccountService
@@ -11,14 +11,6 @@ from weread_cli.account.credentials import Credentials, CredentialStore
 from weread_cli.ui.app import WereadApp
 from weread_cli.ui.library import LibraryScreen
 from weread_cli.ui.login import ApiKeyScreen
-
-
-def _api_key_input_ready(app: WereadApp) -> bool:
-    """判断补 Key 弹窗已挂载且 #api-key 输入框已完成布局可点击。"""
-    if not isinstance(app.screen, ApiKeyScreen):
-        return False
-    inputs = list(app.screen.query("#api-key").results(Input))
-    return bool(inputs) and inputs[0].region.width > 0 and inputs[0].region.height > 0
 
 
 async def test_cancel_stops_pending_login_request() -> None:
@@ -65,7 +57,9 @@ async def test_user_can_supply_api_key_without_exposing_it() -> None:
     app = WereadApp(account=account, debug_mode=True)
     async with app.run_test(size=(80, 40)) as pilot:
         await wait_until(
-            pilot, lambda: _api_key_input_ready(app), description="弹出补充 API Key 页面并完成布局"
+            pilot,
+            lambda: is_api_key_input_ready(app),
+            description="弹出补充 API Key 页面并完成布局",
         )
         field = app.screen.query_one("#api-key", Input)
         assert field.password

@@ -15,7 +15,7 @@ import httpx
 import pytest
 from PIL import Image
 from textual.pilot import Pilot
-from textual.widgets import ListView, Static
+from textual.widgets import Input, ListView, Static
 from textual_image.renderable.tgp import Image as TGPRenderable
 
 from support.fake_render_worker import FakeRenderWorker, RequestHook, track_fake_workers
@@ -28,6 +28,7 @@ from weread_cli.terminal import terminal
 from weread_cli.ui.app import WereadApp
 from weread_cli.ui.graphics_screen import GraphicsScreen
 from weread_cli.ui.library import LibraryScreen
+from weread_cli.ui.login import ApiKeyScreen
 from weread_cli.ui.reader import ReaderScreen
 from weread_cli.ui.task_messages import MessageHost
 from weread_cli.weread.chapter_protocol import encode_id
@@ -39,6 +40,8 @@ __all__ = [
     "RecoveryServer",
     "attach_clock",
     "encode_chapter_parts",
+    "is_api_key_input_ready",
+    "is_library_loaded",
     "make_render_worker_factory",
     "open_page",
     "reader_for",
@@ -413,13 +416,22 @@ async def wait_for_render_settled(
     )
 
 
-def _is_library_loaded(app: WereadApp) -> bool:
-    """判断应用已进入书架且初始书单加载（含空书架或离线错误态）已收口。"""
+def is_library_loaded(app: WereadApp, *, allow_empty: bool = True) -> bool:
+    """判断应用已进入书架且初始书单加载已收口；allow_empty 为假时要求书籍列表可见。"""
     if not isinstance(app.screen, LibraryScreen) or app.screen.loading_books:
         return False
     shelf = app.screen.query_one("#books", ListView)
-    state = app.screen.query_one("#library-state", Static)
-    return shelf.display or state.display
+    if allow_empty:
+        return shelf.display or app.screen.query_one("#library-state", Static).display
+    return shelf.display
+
+
+def is_api_key_input_ready(app: WereadApp) -> bool:
+    """判断补 Key 弹窗已挂载且 #api-key 输入框已完成布局可点击。"""
+    if not isinstance(app.screen, ApiKeyScreen):
+        return False
+    inputs = list(app.screen.query("#api-key").results(Input))
+    return bool(inputs) and inputs[0].region.width > 0 and inputs[0].region.height > 0
 
 
 async def wait_for_page(
@@ -468,7 +480,7 @@ async def wait_for_library(
     """等待 app/pilot 返回书架屏幕；wait_workers 为真时等待初始书单就绪并同步等待后台任务完成。"""
     await wait_until(
         pilot,
-        (lambda: _is_library_loaded(app))
+        (lambda: is_library_loaded(app))
         if wait_workers
         else (lambda: isinstance(app.screen, LibraryScreen)),
         timeout=timeout,
@@ -529,7 +541,7 @@ async def sync_app(
     async with app.run_test(size=(100, 40)) as pilot:
         await wait_until(
             pilot,
-            lambda: _is_library_loaded(app),
+            lambda: is_library_loaded(app),
             timeout=10.0,
             description="书架完成初始加载",
         )
@@ -629,7 +641,7 @@ async def reading_app(
     async with app.run_test(size=(100, 40)) as pilot:
         await wait_until(
             pilot,
-            lambda: _is_library_loaded(app),
+            lambda: is_library_loaded(app),
             timeout=10.0,
             description="书架完成初始加载",
         )
