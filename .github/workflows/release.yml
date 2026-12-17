@@ -161,7 +161,7 @@ jobs:
     name: 解析发布目标并校验草稿状态
     needs: release-please
     if: >-
-      always() && (
+      !cancelled() && (
         github.event_name == 'workflow_dispatch' ||
         (needs.release-please.result == 'success' && needs.release-please.outputs.release_created == 'true')
       )
@@ -295,6 +295,8 @@ jobs:
   build-and-verify:
     name: 构建并验证离线锁定归档 (macOS 15 ARM64)
     needs: resolve-target
+    # 上游 release-please 在 workflow_dispatch 下会被跳过，需显式使用 !cancelled() 避免默认 success() 传递跳过下游作业
+    if: "!cancelled() && needs.resolve-target.result == 'success'"
     runs-on: macos-15
     timeout-minutes: 30
     permissions:
@@ -360,6 +362,8 @@ jobs:
     needs:
       - resolve-target
       - build-and-verify
+    # 与 build-and-verify 保持一致，避免上游 release-please 被跳过导致默认 success() 跳过上传
+    if: "!cancelled() && needs.resolve-target.result == 'success' && needs.build-and-verify.result == 'success'"
     runs-on: ubuntu-latest
     permissions:
       contents: write
