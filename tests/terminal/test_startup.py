@@ -7,9 +7,57 @@ import select
 import subprocess
 import sys
 import termios
+from pathlib import Path
 from time import monotonic
 
 import pytest
+
+
+def _minimal_subprocess_env(**extra: str) -> dict[str, str]:
+    """构造仅保留解释器、路径与隔离 XDG 目录的最小子进程环境变量，阻断宿主机终端与配置泄漏。"""
+    allowed = (
+        "PATH",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "VIRTUAL_ENV",
+        "TMPDIR",
+        "HOME",
+        "LANG",
+        "LC_ALL",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+    )
+    env = {key: os.environ[key] for key in allowed if key in os.environ}
+    if "PYTHONPATH" not in env:
+        env["PYTHONPATH"] = str(Path(__file__).parents[2] / "src")
+    env.update(extra)
+    return env
+
+
+def _drain_pty(master_fd: int, *, timeout: float = 1.0) -> bytes:
+    """循环排空伪终端主端缓冲区直到收到完整 RESULT 行或管道静默，避免单次 os.read 截断。"""
+    chunks: list[bytes] = []
+    deadline = monotonic() + timeout
+    while monotonic() < deadline:
+        remaining = max(0.0, min(0.05, deadline - monotonic()))
+        if not select.select([master_fd], [], [], remaining)[0]:
+            if chunks:
+                break
+            continue
+        try:
+            part = os.read(master_fd, 4096)
+        except OSError:
+            break
+        if not part:
+            break
+        chunks.append(part)
+        joined = b"".join(chunks)
+        if b"RESULT" in joined and b"\n" in joined.split(b"RESULT", 1)[1]:
+            break
+    return b"".join(chunks)
 
 
 @pytest.mark.parametrize("protocol", ["kitty", "sixel"])
@@ -29,7 +77,7 @@ def test_terminal_replies_are_used_instead_of_terminal_name(
         stdin=slave,
         stdout=slave,
         stderr=slave,
-        env={**os.environ, "TERM_PROGRAM": "unsupported-name"},
+        env=_minimal_subprocess_env(TERM_PROGRAM="unsupported-name"),
     )
     data = b""
     sent = False
@@ -37,7 +85,13 @@ def test_terminal_replies_are_used_instead_of_terminal_name(
     try:
         while monotonic() < deadline:
             if select.select([master], [], [], 0.1)[0]:
-                data += os.read(master, 4096)
+                try:
+                    part = os.read(master, 4096)
+                except OSError:
+                    break
+                if not part:
+                    break
+                data += part
                 if b"\x1b[16t" in data and not sent:
                     os.write(master, b"\x1b]11;rgb:0000/1111/2222\x07\x1b[6;24;12t")
                     image_reply = b"\x1b_Gi=31;OK\x1b\\" if protocol == "kitty" else b"\x1b[?1;2;4c"
@@ -76,10 +130,11 @@ def test_silent_terminal_times_out_and_restores_input_mode() -> None:
             stdin=slave,
             stdout=slave,
             stderr=slave,
+            env=_minimal_subprocess_env(),
             timeout=3,
         )
         assert result.returncode == 0
-        data = os.read(master, 4096)
+        data = _drain_pty(master)
         probe = json.loads(data.split(b"RESULT", 1)[1].strip())
         assert probe == {
             "protocol": "",
@@ -107,6 +162,7 @@ def test_doctor_uses_real_terminal_replies_and_native_render(complete: bool) -> 
         stdin=slave,
         stdout=slave,
         stderr=slave,
+        env=_minimal_subprocess_env(),
     )
     data = b""
     sent = False
@@ -114,7 +170,13 @@ def test_doctor_uses_real_terminal_replies_and_native_render(complete: bool) -> 
     try:
         while monotonic() < deadline:
             if select.select([master], [], [], 0.1)[0]:
-                data += os.read(master, 4096)
+                try:
+                    part = os.read(master, 4096)
+                except OSError:
+                    break
+                if not part:
+                    break
+                data += part
                 if b"\x1b[16t" in data and not sent:
                     reply = b"\x1b_Gi=31;OK\x1b\\\x1b[6;24;12t\x1b]10;rgb:ffff/eeee/dddd\x07"
                     if complete:
@@ -150,7 +212,12 @@ except OSError:
     print('controlled terminal failure')
 """
     result = subprocess.run(
-        [sys.executable, "-c", code], input="", capture_output=True, text=True, timeout=3
+        [sys.executable, "-c", code],
+        input="",
+        capture_output=True,
+        text=True,
+        env=_minimal_subprocess_env(),
+        timeout=3,
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "controlled terminal failure"
@@ -161,13 +228,20 @@ def test_probe_terminal_exits_early_without_protocol_when_not_required() -> None
     """强制协议模式下无需等待图形协议回复，收到单元格尺寸与前背景色后即刻返回。"""
     master, slave = pty.openpty()
     code = (
+        "from time import monotonic; "
         "from weread_cli.terminal.startup import probe_terminal; "
         "from dataclasses import asdict; import json; "
-        "print('RESULT'+json.dumps(asdict(probe_terminal(timeout=1.5, require_protocol=False))))"
+        "started = monotonic(); "
+        "probe = probe_terminal(timeout=1.5, require_protocol=False); "
+        "elapsed = monotonic() - started; "
+        "print('RESULT' + json.dumps({'probe': asdict(probe), 'elapsed': elapsed}))"
     )
-    started = monotonic()
     process = subprocess.Popen(
-        [sys.executable, "-c", code], stdin=slave, stdout=slave, stderr=slave
+        [sys.executable, "-c", code],
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        env=_minimal_subprocess_env(),
     )
     data = b""
     sent = False
@@ -175,7 +249,13 @@ def test_probe_terminal_exits_early_without_protocol_when_not_required() -> None
     try:
         while monotonic() < deadline:
             if select.select([master], [], [], 0.05)[0]:
-                data += os.read(master, 4096)
+                try:
+                    part = os.read(master, 4096)
+                except OSError:
+                    break
+                if not part:
+                    break
+                data += part
                 if b"\x1b[16t" in data and not sent:
                     os.write(
                         master,
@@ -185,10 +265,11 @@ def test_probe_terminal_exits_early_without_protocol_when_not_required() -> None
                 if b"RESULT" in data and b"\n" in data.split(b"RESULT", 1)[1]:
                     break
         process.wait(timeout=2)
-        elapsed = monotonic() - started
         assert process.returncode == 0, data.decode(errors="replace")
+        payload = json.loads(data.split(b"RESULT", 1)[1].strip())
+        elapsed = float(payload["elapsed"])
         assert elapsed < 1.0, f"应提前结束而不等待满 1.5s 超时，实际耗时 {elapsed:.2f}s"
-        result = json.loads(data.split(b"RESULT", 1)[1].strip())
+        result = payload["probe"]
         assert result == {
             "protocol": "",
             "cell_width": 12,

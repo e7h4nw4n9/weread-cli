@@ -4,11 +4,12 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
 from PIL import Image
+from support.ui_harness import wait_for_workers, wait_until
 from textual import events
 from textual.app import App
 from textual.pilot import Pilot
@@ -17,12 +18,18 @@ from weread_cli.account.credentials import Credentials
 from weread_cli.core.models import Book, Chapter, ChapterDocument
 from weread_cli.terminal import terminal
 from weread_cli.terminal.terminal import TerminalCapabilities
+from weread_cli.ui.app import WereadApp
 from weread_cli.ui.graphics_screen import (
     GraphicsRenderOptions,
     GraphicsScreen,
     GraphicsSessionOptions,
 )
 from weread_cli.weread.provider import WereadProvider
+
+
+async def _wait_workers(app: App[None], timeout: float = 15.0) -> None:
+    """复用共享 wait_for_workers 带超时等待任意 App 实例后台任务完成。"""
+    await wait_for_workers(cast(WereadApp, app), timeout)
 
 
 @pytest.fixture
@@ -47,7 +54,7 @@ async def reading_view(
         )
         await app.push_screen(screen)
         await pilot.pause()
-        await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+        await _wait_workers(app, 15)
         yield app, pilot, screen
 
 
@@ -58,12 +65,12 @@ async def test_resize_updates_real_page_and_keeps_character(
     """reading_view 提供正在阅读的界面，缩放后图像大小与新视口一致。"""
     app, pilot, screen = reading_view
     await pilot.press("l")
-    await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+    await _wait_workers(app, 15)
     anchor = screen.reading_anchor
     assert anchor is not None
     previous = screen.session.directory
     await pilot.resize_terminal(100, 40)
-    await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+    await _wait_workers(app, 15)
     path = screen.picture.image
     assert isinstance(path, Path)
     area = screen.query_one("#graphics-page").content_size
@@ -82,7 +89,7 @@ async def test_pixel_density_change_with_same_grid_updates_page_and_image_cache(
     app, pilot, screen = reading_view
     app.post_message(events.Resize.from_dimensions((80, 30), (1600, 1200)))
     await pilot.pause()
-    await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+    await _wait_workers(app, 15)
     path = screen.picture.image
     assert isinstance(path, Path)
     area = screen.query_one("#graphics-page").content_size
@@ -100,10 +107,13 @@ async def test_pixel_size_poll_detects_changes_without_resize_event(
     """reading_view 没有收到 Resize；monkeypatch 模拟跨屏后 ioctl 返回新像素。"""
     app, pilot, screen = reading_view
     monkeypatch.setattr(terminal, "get_tiocgwinsz", lambda: (30, 80, 960, 720))
-    async with asyncio.timeout(2):
-        while terminal.terminal_capabilities().cell_width != 12:
-            await pilot.pause(0.01)
-    await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+    await wait_until(
+        pilot,
+        lambda: terminal.terminal_capabilities().cell_width == 12,
+        timeout=5.0,
+        description="像素轮询检测到终端单元格宽度变更",
+    )
+    await _wait_workers(app, 15)
     path = screen.picture.image
     assert isinstance(path, Path)
     area = screen.query_one("#graphics-page").content_size
@@ -126,7 +136,7 @@ async def test_rapid_settings_only_launch_final_render(
     for key in ("plus", "plus", "minus", "plus"):
         app.simulate_key(key)
     await pilot.pause()
-    await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+    await _wait_workers(app, 15)
     assert screen.rendered_settings == (1.2, 1.6, 1.0)
     actions = [job["action"] for job in screen.render_worker.jobs[jobs_before:]]
     assert actions.count("paginate") == 1
@@ -164,13 +174,13 @@ async def test_native_crash_keeps_current_page_and_next_attempt_recovers(
 
     screen.render_worker.on_request = crash_once
     await pilot.press("plus")
-    await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+    await _wait_workers(app, 15)
     assert screen.session is previous
     assert screen.picture.image is not None
     assert screen.rendered_settings == (1.0, 1.6, 1.0)
     assert not screen.rendering
     await pilot.press("plus")
-    await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+    await _wait_workers(app, 15)
     assert screen.rendered_settings == (1.1, 1.6, 1.0)
     assert screen.session is not previous
     assert not previous.directory.exists()
@@ -220,13 +230,16 @@ async def test_late_result_cannot_replace_new_settings(
         await pilot.press("plus")
         await asyncio.wait_for(latest_ready.wait(), 10)
         # 原生排版响应不代表可见页已挂载，等待实际界面完成再放行旧响应。
-        async with asyncio.timeout(15):
-            while screen.rendered_settings != (1.2, 1.6, 1.0):
-                await pilot.pause()
+        await wait_until(
+            pilot,
+            lambda: screen.rendered_settings == (1.2, 1.6, 1.0),
+            timeout=15.0,
+            description="新版排版完成展示",
+        )
         assert screen.rendered_settings == (1.2, 1.6, 1.0)
         latest = screen.session
         release_old.set()
-        await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+        await _wait_workers(app, 15)
         assert screen.rendered_settings == (1.2, 1.6, 1.0)
         assert screen.font_scale == 1.2
         assert screen.session is latest
@@ -253,7 +266,7 @@ async def test_close_during_debounce_does_not_launch_process(
     app.simulate_key("plus")
     app.simulate_key("escape")
     await pilot.pause()
-    await asyncio.wait_for(app.workers.wait_for_complete(), 10)
+    await _wait_workers(app, 10)
     assert screen.picture.image is None
     assert not list((screen.provider.cache_root.parent / "render").iterdir())
 
@@ -288,23 +301,23 @@ async def test_late_neighbour_page_cannot_delete_current_image(
         await asyncio.wait_for(old_ready.wait(), 10)
         await pilot.press("plus")
 
-        async def wait_for_reflow() -> None:
-            """新排版完成重排，不等待旧邻页的延迟通知。"""
-            while screen.rendered_settings != (1.1, 1.6, 1.0):
-                await asyncio.sleep(0.01)
-
-        await asyncio.wait_for(wait_for_reflow(), 10)
+        await wait_until(
+            pilot,
+            lambda: screen.rendered_settings == (1.1, 1.6, 1.0),
+            timeout=10.0,
+            description="新排版完成重排",
+        )
         target = screen.current_page + 3
         await pilot.press("l", "l", "l")
 
-        async def wait_for_page() -> None:
-            """等最新翻页完成，不等待仍被延迟的旧邻页任务。"""
-            while screen.current_page != target:
-                await asyncio.sleep(0.01)
-
-        await asyncio.wait_for(wait_for_page(), 10)
+        await wait_until(
+            pilot,
+            lambda: screen.current_page == target,
+            timeout=10.0,
+            description="最新翻页完成",
+        )
         release_old.set()
-        await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+        await _wait_workers(app, 15)
         path = screen.picture.image
         assert isinstance(path, Path)
         assert path.is_file()
@@ -339,7 +352,7 @@ async def test_resize_and_pixel_poll_during_dismiss_unmount_window_do_not_rerend
         )
         await app.push_screen(screen, dismissed.append)
         await pilot.pause()
-        await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+        await _wait_workers(app, 15)
         assert screen.session.page_count == 1
 
         from support.fake_render_worker import FakeRenderWorker
@@ -369,7 +382,7 @@ async def test_resize_and_pixel_poll_during_dismiss_unmount_window_do_not_rerend
         assert screen.render_version == version_before
 
         await pilot.pause()
-        await asyncio.wait_for(app.workers.wait_for_complete(), 10)
+        await _wait_workers(app, 10)
         assert len(dismissed) == 1
         assert screen not in app.screen_stack
 
@@ -404,7 +417,7 @@ async def test_unchanged_resize_event_is_ignored_while_real_resize_preserves_let
     """收到与当前视口网格及像素能力完全相同的 Resize 不应重复重排；真实尺寸变化仍正常重排并保留字间距倍率。"""
     app, pilot, screen = reading_view
     await pilot.press("shift+right")
-    await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+    await _wait_workers(app, 15)
     expected_spacing = screen.letter_spacing_scale
     assert expected_spacing > 1.0
     version_before = screen.render_version
@@ -415,10 +428,11 @@ async def test_unchanged_resize_event_is_ignored_while_real_resize_preserves_let
         same_size.height * screen.capabilities.cell_height,
     )
     screen.on_resize(events.Resize.from_dimensions(same_size, same_pixels))
-    await pilot.pause(0.03)
+    await pilot.pause()
+    await _wait_workers(app, 15)
     assert screen.render_version == version_before
 
     await pilot.resize_terminal(100, 40)
-    await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+    await _wait_workers(app, 15)
     assert screen.render_version > version_before
     assert screen.letter_spacing_scale == expected_spacing

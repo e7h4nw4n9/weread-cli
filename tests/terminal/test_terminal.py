@@ -445,6 +445,17 @@ def test_real_pty_tgp_single_stream_has_zero_wire_corruption_or_premature_delete
         for row in range(10)
     )
 
+    captured = bytearray()
+    captured_lock = threading.Lock()
+    stop_reader = threading.Event()
+
+    def _wire_counts() -> tuple[int, int, int]:
+        """读取当前 PTY 缓冲并统计已落盘的同步帧、放置帧与删除帧数量。"""
+        with captured_lock:
+            snapshot = bytes(captured)
+        _, sync_frames, placements, deletes, _ = _analyze_tgp_pty_wire(snapshot)
+        return sync_frames, placements, deletes
+
     class _FixedLinuxDriver(LinuxDriver):
         def __init__(self, app: App[None], **kwargs: Any) -> None:
             kwargs["size"] = (80, 30)
@@ -470,6 +481,7 @@ def test_real_pty_tgp_single_stream_has_zero_wire_corruption_or_premature_delete
 
         async def _drive(self) -> None:
             for step in range(12):
+                prev_placements = _wire_counts()[1]
                 cursor = glyphs[(step * 17) % len(glyphs)]
                 req = PageSelectionRender(
                     page=0,
@@ -488,19 +500,25 @@ def test_real_pty_tgp_single_stream_has_zero_wire_corruption_or_premature_delete
                     foreground="#e0e0e0",
                     background="#1c1c1c",
                 )
-                await asyncio.sleep(0.02)
-            await asyncio.sleep(0.08)
+                step_deadline = time.monotonic() + 2.0
+                while _wire_counts()[1] <= prev_placements and time.monotonic() < step_deadline:
+                    await asyncio.sleep(0.01)
+            flush_deadline = time.monotonic() + 5.0
+            while time.monotonic() < flush_deadline:
+                sync_frames, placements, _ = _wire_counts()
+                if sync_frames >= 1 and placements >= 2:
+                    break
+                await asyncio.sleep(0.01)
             self.overlay.clear()
-            await asyncio.sleep(0.08)
+            delete_deadline = time.monotonic() + 5.0
+            while _wire_counts()[2] < 1 and time.monotonic() < delete_deadline:
+                await asyncio.sleep(0.01)
             self.exit()
 
     master_fd, slave_fd = pty.openpty()
     attrs = termios.tcgetattr(slave_fd)
     attrs[1] &= ~termios.OPOST
     termios.tcsetattr(slave_fd, termios.TCSANOW, attrs)
-
-    captured = bytearray()
-    stop_reader = threading.Event()
 
     def _reader() -> None:
         while not stop_reader.is_set():
@@ -513,7 +531,9 @@ def test_real_pty_tgp_single_stream_has_zero_wire_corruption_or_premature_delete
                 break
             if not chunk:
                 break
-            captured.extend(chunk)
+            with captured_lock:
+                captured.extend(chunk)
+            # 故意制造 PTY 读端背压，覆盖多帧写入与读取交错竞态。
             time.sleep(0.002)
         while True:
             readable, _, _ = select.select([master_fd], [], [], 0.02)
@@ -525,7 +545,8 @@ def test_real_pty_tgp_single_stream_has_zero_wire_corruption_or_premature_delete
                 break
             if not chunk:
                 break
-            captured.extend(chunk)
+            with captured_lock:
+                captured.extend(chunk)
 
     reader_thread = threading.Thread(target=_reader, daemon=True)
     reader_thread.start()
