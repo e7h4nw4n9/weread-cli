@@ -12,12 +12,18 @@ from typing import Any
 import httpx
 import pytest
 from PIL import Image
+from support.fake_timer import ManualTimerController
 from support.ui_harness import (
     make_render_worker_factory,
     track_fake_workers,
+    wait_for_library,
     wait_for_page,
+    wait_for_render_settled,
+    wait_for_workers,
+    wait_until,
 )
 from textual.pilot import Pilot
+from textual.widgets import ListView
 from textual_image.renderable.tgp import Image as TGPRenderable
 
 from weread_cli.account.account import AccountService
@@ -54,13 +60,15 @@ async def wait_for_settled_page(
     exclude: GraphicsScreen | None = None,
 ) -> GraphicsScreen:
     """等待目标图形页完成首帧展示且临时 chapter.pdf 归档完成。"""
-    return await wait_for_page(
+    screen = await wait_for_page(
         app,
         pilot,
         chapter_uid=chapter_uid,
         exclude=exclude,
         require_pdf=True,
     )
+    await wait_for_render_settled(screen, pilot, require_frame=True)
+    return screen
 
 
 class SessionCacheScenario:
@@ -155,23 +163,30 @@ async def open_reading_session(
     monkeypatch: pytest.MonkeyPatch,
     scenario: SessionCacheScenario,
     *,
-    delay: float = 5.0,
     render_worker_factory: RenderWorkerFactory | None = None,
-) -> AsyncIterator[tuple[WereadApp, Pilot[None]]]:
-    """隔离主目录、图形终端能力与预取延迟并进入测试书籍；可选注入自定义渲染执行器工厂。"""
+) -> AsyncIterator[tuple[WereadApp, Pilot[None], ManualTimerController]]:
+    """隔离主目录、图形终端能力，接管 ReaderScreen 预取定时器并进入测试书籍。"""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(terminal, "Image", TGPRenderable)
-    monkeypatch.setattr(ReaderScreen, "PREFETCH_DELAY_SECONDS", delay)
+    timers = ManualTimerController.patch_widget_timers(monkeypatch, ReaderScreen)
     app = WereadApp(
         AccountService(scenario.credentials, httpx.MockTransport(scenario.respond)),
         scenario.store,
         render_worker_factory=render_worker_factory,
     )
     async with app.run_test(size=(100, 40)) as pilot:
-        await pilot.pause()
-        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        await wait_until(
+            pilot,
+            lambda: (
+                isinstance(app.screen, LibraryScreen)
+                and not app.screen.loading_books
+                and app.screen.query_one("#books", ListView).display
+            ),
+            timeout=10.0,
+            description="书架完成初始加载",
+        )
         await pilot.press("enter")
-        yield app, pilot
+        yield app, pilot, timers
 
 
 def _assert_disk_has_only_raw_cache(home: Path) -> None:
@@ -197,7 +212,7 @@ async def test_round_trip_chapter_switches_hit_session_cache_with_single_worker_
 
     spawned, sent_jobs = track_fake_workers(monkeypatch)
     scenario = SessionCacheScenario(tmp_path)
-    async with open_reading_session(tmp_path, monkeypatch, scenario, delay=5.0) as (app, pilot):
+    async with open_reading_session(tmp_path, monkeypatch, scenario) as (app, pilot, _timers):
         ch2 = await wait_for_settled_page(app, pilot, chapter_uid="2")
         assert not orphan.exists()
         assert len(spawned) == 1
@@ -234,8 +249,7 @@ async def test_round_trip_chapter_switches_hit_session_cache_with_single_worker_
 
         # Esc 返回书架：立刻关闭渲染执行器并彻底删除整个会话渲染目录。
         await pilot.press("escape")
-        await pilot.pause()
-        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        await wait_for_library(app, pilot, timeout=5.0)
         assert isinstance(app.screen, LibraryScreen)
         assert spawned[0].pid is None
         assert spawned[0].close_count >= 1
@@ -256,7 +270,7 @@ async def test_r_force_refresh_invalidates_only_current_chapter_session_cache(
     saved_anchor = prepare_document(doc2.source).anchor_from_source(doc2.source.index("你好"))
     scenario.store.save(doc2, saved_anchor, updated_at=100)
 
-    async with open_reading_session(tmp_path, monkeypatch, scenario, delay=5.0) as (app, pilot):
+    async with open_reading_session(tmp_path, monkeypatch, scenario) as (app, pilot, _timers):
         ch2 = await wait_for_settled_page(app, pilot, chapter_uid="2")
         await pilot.press("]")
         ch3 = await wait_for_settled_page(app, pilot, chapter_uid="3", exclude=ch2)
@@ -283,8 +297,7 @@ async def test_r_force_refresh_invalidates_only_current_chapter_session_cache(
         assert sum(1 for job in sent_jobs if job["action"] == "paginate") == paginate_after_refresh
 
         await pilot.press("escape")
-        await pilot.pause()
-        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        await wait_for_library(app, pilot, timeout=5.0)
     _assert_disk_has_only_raw_cache(tmp_path)
 
 
@@ -297,7 +310,7 @@ async def test_all_reader_exit_paths_destroy_worker_and_session_render_files(
     """离书、正常退出、会话失效收口与退出登录四条路径均彻底关闭渲染子进程并清空所有会话 PDF/PNG。"""
     spawned, _ = track_fake_workers(monkeypatch)
     scenario = SessionCacheScenario(tmp_path)
-    async with open_reading_session(tmp_path, monkeypatch, scenario, delay=5.0) as (app, pilot):
+    async with open_reading_session(tmp_path, monkeypatch, scenario) as (app, pilot, _timers):
         await wait_for_settled_page(app, pilot, chapter_uid="2")
         reader = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
         assert len(spawned) == 1
@@ -305,18 +318,25 @@ async def test_all_reader_exit_paths_destroy_worker_and_session_render_files(
 
         if exit_mode == "escape":
             await pilot.press("escape")
-            await pilot.pause()
-            await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+            await wait_for_library(app, pilot, timeout=5.0)
             assert isinstance(app.screen, LibraryScreen)
         elif exit_mode == "quit":
             await app.action_quit()
         elif exit_mode == "session_expired":
             await app.on_session_expired(SessionExpired(reader))
-            await pilot.pause()
+            await wait_until(
+                pilot,
+                lambda: isinstance(app.screen, LoginScreen),
+                description="会话失效切回登录屏",
+            )
             assert isinstance(app.screen, LoginScreen)
         else:
             await app.logout()
-            await pilot.pause()
+            await wait_until(
+                pilot,
+                lambda: isinstance(app.screen, LoginScreen),
+                description="退出登录切回登录屏",
+            )
             assert isinstance(app.screen, LoginScreen)
 
         assert spawned[0].pid is None
@@ -361,10 +381,11 @@ async def test_idle_prefetch_prerenders_next_chapter_pdf_and_first_two_pages_for
     monkeypatch.setattr(WereadProvider, "prefetch_chapter", prefetch_with_multipage_ch3)
     monkeypatch.setattr(terminal, "_terminal_colors", ("#c0caf5", "#24283b"))
 
-    async with open_reading_session(tmp_path, monkeypatch, scenario, delay=0.02) as (app, pilot):
+    async with open_reading_session(tmp_path, monkeypatch, scenario) as (app, pilot, timers):
         ch2 = await wait_for_settled_page(app, pilot, chapter_uid="2")
-        await pilot.pause(0.05)
-        await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+        await wait_until(pilot, lambda: len(timers.pending) == 1, description="挂起第 3 章预取定时")
+        assert await timers.flush(pilot) == 1
+        await wait_for_workers(app, 15)
 
         foreground_jobs = [
             job for job in sent_jobs if job["action"] == "paginate" and not job.get("write_pdf")
@@ -378,8 +399,7 @@ async def test_idle_prefetch_prerenders_next_chapter_pdf_and_first_two_pages_for
         assert prerender_jobs[0].get("initial_pages") == [0, 1]
         assert prerender_jobs[0].get("background") == "#24283b"
 
-        # 顺翻进入已预渲染的第 3 章：先调大防抖窗口隔离第 4 章预取，验证切入第 3 章及翻至第 2 页零子进程 IPC。
-        monkeypatch.setattr(ReaderScreen, "PREFETCH_DELAY_SECONDS", 5.0)
+        # 顺翻进入已预渲染的第 3 章：受控定时器保持第 4 章预取未触发，验证切入第 3 章及翻至第 2 页零子进程 IPC。
         scenario.requests.clear()
         jobs_before_switch = len(sent_jobs)
         await pilot.press("]")
@@ -392,15 +412,14 @@ async def test_idle_prefetch_prerenders_next_chapter_pdf_and_first_two_pages_for
 
         # 翻到已预栅格化的第 2 页（index=1）：无需重新 paginate，邻页暖机仅按需栅格化第 3 页（index=2）。
         await pilot.press("l")
-        await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+        await wait_for_workers(app, 15)
         assert ch3.current_page == 1
         assert [job["action"] for job in sent_jobs[jobs_before_switch:]] == ["rasterize"]
         assert sent_jobs[-1]["index"] == 2
         assert len(spawned) == 1
 
         await pilot.press("escape")
-        await pilot.pause()
-        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        await wait_for_library(app, pilot, timeout=5.0)
     _assert_disk_has_only_raw_cache(tmp_path)
 
 
@@ -451,13 +470,14 @@ async def test_foreground_actions_immediately_preempt_and_cancel_background_next
         tmp_path,
         monkeypatch,
         scenario,
-        delay=0.05,
         render_worker_factory=make_render_worker_factory(on_request=gated_request),
-    ) as (app, pilot):
+    ) as (app, pilot, timers):
         ch2 = await wait_for_settled_page(app, pilot, chapter_uid="2")
         assert ch2.session.page_count >= 3
 
         # 触发后台预取并等待后台预渲染进入执行。
+        await wait_until(pilot, lambda: len(timers.pending) == 1, description="挂起第 3 章预取定时")
+        assert await timers.flush(pilot) == 1
         await asyncio.wait_for(prerender_started.wait(), 5)
         before_entries = set(app.task_entries.keys())
         block_prerender = False
@@ -465,14 +485,21 @@ async def test_foreground_actions_immediately_preempt_and_cancel_background_next
         if action == "page_turn":
             await pilot.press("l", "l")
             await asyncio.wait_for(prerender_cancelled.wait(), 3)
-            await pilot.pause(0.1)
+            await wait_until(
+                pilot,
+                lambda: ch2.current_page == 2 and not ch2.rendering,
+                description="翻页抢占预渲染并完成页码更新",
+            )
             assert ch2.current_page == 2
         elif action == "reflow":
             await pilot.press("+")
             await asyncio.wait_for(prerender_cancelled.wait(), 3)
-            async with asyncio.timeout(15):
-                while ch2.rendered_settings != (1.1, 1.6, 1.0):
-                    await pilot.pause(0.02)
+            await wait_until(
+                pilot,
+                lambda: ch2.rendered_settings == (1.1, 1.6, 1.0) and not ch2.rendering,
+                timeout=15.0,
+                description="重排抢占预渲染并更新排版设置",
+            )
         elif action == "switch_chapter":
             await pilot.press("]")
             await asyncio.wait_for(prerender_cancelled.wait(), 3)
@@ -486,8 +513,7 @@ async def test_foreground_actions_immediately_preempt_and_cancel_background_next
         else:
             await pilot.press("escape")
             await asyncio.wait_for(prerender_cancelled.wait(), 3)
-            await pilot.pause()
-            await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+            await wait_for_library(app, pilot, timeout=5.0)
             assert isinstance(app.screen, LibraryScreen)
             _assert_disk_has_only_raw_cache(tmp_path)
 
@@ -524,18 +550,19 @@ async def test_background_prerender_failure_stays_silent_and_logs_sanitized_warn
         tmp_path,
         monkeypatch,
         scenario,
-        delay=0.05,
         render_worker_factory=make_render_worker_factory(on_request=fail_prerender),
-    ) as (app, pilot):
+    ) as (app, pilot, timers):
         assert diagnostics.configure()
         log = tmp_path / ".local/state/weread-cli/weread.log"
         ch2 = await wait_for_settled_page(app, pilot, chapter_uid="2")
         before_entries = set(app.task_entries.keys())
         before_size = log.stat().st_size
         allow_prerender.set()
+        await wait_until(pilot, lambda: len(timers.pending) == 1, description="挂起第 3 章预取定时")
+        assert await timers.flush(pilot) == 1
 
         await asyncio.wait_for(attempted.wait(), 5)
-        await asyncio.wait_for(app.workers.wait_for_complete(), 10)
+        await wait_for_workers(app, 10)
         await pilot.pause()
 
         assert app.screen is ch2
@@ -559,7 +586,7 @@ async def test_chapter_switch_loads_target_without_settlement_and_reuses_session
     _, sent_jobs = track_fake_workers(monkeypatch)
     scenario = SessionCacheScenario(tmp_path)
 
-    async with open_reading_session(tmp_path, monkeypatch, scenario, delay=5.0) as (app, pilot):
+    async with open_reading_session(tmp_path, monkeypatch, scenario) as (app, pilot, _timers):
         ch2 = await wait_for_settled_page(app, pilot, chapter_uid="2")
         reader = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
         settle_called = False
@@ -621,7 +648,7 @@ async def test_reselect_or_leave_during_chapter_load_cancels_old_target_request(
 
     monkeypatch.setattr(scenario, "respond", controlled_respond)
 
-    async with open_reading_session(tmp_path, monkeypatch, scenario, delay=5.0) as (app, pilot):
+    async with open_reading_session(tmp_path, monkeypatch, scenario) as (app, pilot, _timers):
         ch2 = await wait_for_settled_page(app, pilot, chapter_uid="2")
         before_position = scenario.store.load("reader", "1")
         assert before_position is not None and before_position.chapter_uid == "2"
@@ -642,8 +669,9 @@ async def test_reselect_or_leave_during_chapter_load_cancels_old_target_request(
             # 加载第 3 章期间按 Esc 离书：立即取消第 3 章请求，返回书架、保留旧章位置且磁盘零渲染残留。
             app.simulate_key("escape")
             await asyncio.wait_for(ch3_cancelled.wait(), 3)
+            await wait_for_library(app, pilot, wait_workers=False, timeout=5.0)
             await pilot.pause()
-            await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+            await wait_for_workers(app, 5.0)
             assert isinstance(app.screen, LibraryScreen)
             assert scenario.store.load("reader", "1") == before_position
             _assert_disk_has_only_raw_cache(tmp_path)
@@ -656,42 +684,49 @@ async def test_custom_font_scale_persists_across_chapter_switch_and_hits_prerend
     """调整字号后后台预渲染按当前字号生成下一章缓存；切入下一章应保留字号并零 paginate 命中预渲染缓存。"""
     _, sent_jobs = track_fake_workers(monkeypatch)
     scenario = SessionCacheScenario(tmp_path)
-    async with open_reading_session(tmp_path, monkeypatch, scenario, delay=0.05) as (app, pilot):
+    async with open_reading_session(tmp_path, monkeypatch, scenario) as (app, pilot, timers):
         ch2 = await wait_for_settled_page(app, pilot, chapter_uid="2")
         assert ch2.font_scale == pytest.approx(1.0)
 
         # 放大字号与字间距并等待当前章重排停稳及下一章后台预渲染完成。
         await pilot.press("+")
         await pilot.press("shift+right")
-        async with asyncio.timeout(15):
-            while not (
+        await wait_until(
+            pilot,
+            lambda: (
                 isinstance(app.screen, GraphicsScreen)
                 and app.screen.font_scale > 1.0
                 and app.screen.letter_spacing_scale > 1.0
                 and not app.screen.rendering
                 and app.screen.session.has_pdf
-            ):
-                await pilot.pause(0.02)
+                and bool(timers.pending)
+            ),
+            timeout=15.0,
+            description="放大字号与字间距并完成当前章重排",
+        )
         enlarged_scale = ch2.font_scale
         enlarged_font_size = ch2.font_size
         enlarged_line_height = ch2.line_height
         enlarged_letter_spacing = ch2.letter_spacing_scale
 
-        # 等待以放大后字号与字间距执行的下一章后台预渲染落入工作区。
-        async with asyncio.timeout(15):
-            while not any(
+        # 触发下一章预取，并等待以放大后字号与字间距执行的后台预渲染落入工作区。
+        assert await timers.flush(pilot) >= 1
+        await wait_until(
+            pilot,
+            lambda: any(
                 job["action"] == "paginate"
                 and job.get("write_pdf") is True
                 and float(job.get("font_size", 0.0)) == pytest.approx(enlarged_font_size)
                 and float(job.get("letter_spacing_scale", 0.0))
                 == pytest.approx(enlarged_letter_spacing)
                 for job in sent_jobs
-            ):
-                await pilot.pause(0.05)
-        await asyncio.wait_for(app.workers.wait_for_complete(), 15)
+            ),
+            timeout=15.0,
+            description="放大字号与字间距后的下一章后台预渲染完成",
+        )
+        await wait_for_workers(app, 15)
 
-        # 冻结第 4 章预取延迟，切入第 3 章验证字号与字间距继承且零 paginate 命中预渲染缓存。
-        monkeypatch.setattr(ReaderScreen, "PREFETCH_DELAY_SECONDS", 5.0)
+        # 切入第 3 章验证字号与字间距继承且零 paginate 命中预渲染缓存（受控定时器保持第 4 章预取未触发）。
         paginate_before = sum(1 for job in sent_jobs if job["action"] == "paginate")
         await pilot.press("]")
         ch3 = await wait_for_settled_page(app, pilot, chapter_uid="3", exclude=ch2)
@@ -702,6 +737,5 @@ async def test_custom_font_scale_persists_across_chapter_switch_and_hits_prerend
         assert sum(1 for job in sent_jobs if job["action"] == "paginate") == paginate_before
 
         await pilot.press("escape")
-        await pilot.pause()
-        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        await wait_for_library(app, pilot, timeout=5.0)
     _assert_disk_has_only_raw_cache(tmp_path)

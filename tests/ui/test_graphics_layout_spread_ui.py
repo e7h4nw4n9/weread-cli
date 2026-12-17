@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 import pytest
 from support.fake_render_worker import FakeRenderWorker
+from support.ui_harness import wait_for_render_settled, wait_until
 from textual.app import App, ComposeResult
 from textual.pilot import Pilot
 from textual.widgets import Static
@@ -82,20 +83,6 @@ class _ScreenHost(App[object]):
         self.push_screen(self._target_screen, self.dismissed.append)
 
 
-async def _wait_settled(screen: GraphicsScreen, pilot: Pilot[Any]) -> None:
-    """等待图形书页完成排版、首帧展示与临时 PDF 归档。"""
-    for _ in range(60):
-        await pilot.pause(0.05)
-        if (
-            not screen.rendering
-            and not screen._pipeline_busy
-            and screen.session.page_map is not None
-            and screen.displayed_frame is not None
-        ):
-            return
-    raise AssertionError("图形书页未在超时内完成排版展示")
-
-
 @asynccontextmanager
 async def _mount_graphics(
     tmp_path: Path,
@@ -149,7 +136,7 @@ async def _mount_graphics(
     host = _ScreenHost(screen)
     try:
         async with host.run_test(size=size) as pilot:
-            await _wait_settled(screen, pilot)
+            await wait_for_render_settled(screen, pilot, require_frame=True)
             yield host, screen, pilot, worker
     finally:
         if workspace is not None:
@@ -185,16 +172,30 @@ async def test_wide_screen_auto_spread_paging_status_and_chapter_boundary(
 
         # 翻到下一个对开（第 3-4 页）。
         await pilot.press("l")
-        await pilot.pause(0.15)
+        await wait_until(
+            pilot,
+            lambda: screen.current_page == 2 and not screen.rendering,
+            description="翻到第 3-4 页对开",
+        )
         assert screen.current_page == 2
         status_next = str(screen.query_one("#graphics-status", Static).render())
         assert f"第 3-4/{screen.session.page_count} 页" in status_next
 
         # 一直翻到末对开，验证最后再按一次 l 切向下一章。
         total_spreads = screen.pages.spread_count(screen.session.page_count)
-        for _ in range(total_spreads - 2):
+        for spread_idx in range(2, total_spreads):
+            expected_first = spread_idx * 2
+
+            def _at_spread(target: int = expected_first) -> bool:
+                """判断当前对开页码已落点至 target 且渲染完成。"""
+                return screen.current_page == target and not screen.rendering
+
             await pilot.press("l")
-            await pilot.pause(0.15)
+            await wait_until(
+                pilot,
+                _at_spread,
+                description=f"翻到第 {spread_idx + 1} 对开",
+            )
         last_spread_first = (total_spreads - 1) * 2
         assert screen.current_page == last_spread_first
         last_status = str(screen.query_one("#graphics-status", Static).render())
@@ -207,7 +208,11 @@ async def test_wide_screen_auto_spread_paging_status_and_chapter_boundary(
             )
 
         await pilot.press("l")
-        await pilot.pause(0.15)
+        await wait_until(
+            pilot,
+            lambda: len(host.dismissed) == 1,
+            description="末对开继续翻页切向下一章",
+        )
         assert len(host.dismissed) == 1
         target = host.dismissed[0]
         assert isinstance(target, ChapterTarget)
@@ -242,7 +247,11 @@ async def test_wide_screen_odd_last_spread_and_backward_landing(
         assert "第 5/5 页" in str(screen.query_one("#graphics-status", Static).render())
 
         await pilot.press("h")
-        await pilot.pause(0.15)
+        await wait_until(
+            pilot,
+            lambda: screen.current_page == 2 and not screen.rendering,
+            description="向前翻返回第 3-4 页对开",
+        )
         assert screen.current_page == 2
         assert "第 3-4/5 页" in str(screen.query_one("#graphics-status", Static).render())
 
@@ -265,7 +274,15 @@ async def test_center_to_spread_resize_reuses_session_cache_and_keeps_anchor(
 
         # 先翻到第 2 页（索引 1）记录阅读锚点与更新时间。
         await pilot.press("l")
-        await pilot.pause(0.15)
+        await wait_until(
+            pilot,
+            lambda: (
+                screen.current_page == 1
+                and not screen.rendering
+                and progress.load("acc-1", "book-1", "2") is not None
+            ),
+            description="翻到第 2 页并落盘阅读锚点",
+        )
         assert screen.current_page == 1
         saved_before = progress.load("acc-1", "book-1", "2")
         assert saved_before is not None
@@ -274,7 +291,7 @@ async def test_center_to_spread_resize_reuses_session_cache_and_keeps_anchor(
 
         # 拉宽到 200 列进入双页对开，单页宽仍为 820px，应命中缓存零重排。
         await pilot.resize_terminal(200, 14)
-        await _wait_settled(screen, pilot)
+        await wait_for_render_settled(screen, pilot, require_frame=True)
 
         paginate_after = sum(1 for job in worker.jobs if job.get("action") == "paginate")
         assert paginate_after == paginate_before
@@ -341,7 +358,14 @@ async def test_dual_spread_annotation_hints_cover_both_pages_and_jump_aligns_spr
         assert saved_before is not None
 
         await pilot.press("c")
-        await pilot.pause(0.1)
+        await wait_until(
+            pilot,
+            lambda: (
+                screen.hint_active
+                and len([slot for slot in screen.pages.hint_overlay.slots if slot.display]) == 2
+            ),
+            description="双页对开激活左右两页注释角标",
+        )
 
         assert screen.hint_active is True
         target_pages = {item.page for item in screen.hint_targets.values()}
@@ -359,7 +383,11 @@ async def test_dual_spread_annotation_hints_cover_both_pages_and_jump_aligns_spr
             label for label, item in screen.hint_targets.items() if item.kind == "jump"
         )
         await pilot.press(jump_label)
-        await pilot.pause(0.15)
+        await wait_until(
+            pilot,
+            lambda: screen.current_page == 2 and not screen.rendering,
+            description="跳转到第 3-4 页对开末注",
+        )
         assert screen.current_page == 2
         assert screen.pages.displayed_row == screen.pages.page_rows
         saved_after_jump = progress.load("acc-1", "book-1", "2")
@@ -368,7 +396,11 @@ async def test_dual_spread_annotation_hints_cover_both_pages_and_jump_aligns_spr
         assert saved_after_jump.anchor == saved_before.anchor
 
         await pilot.press("ctrl+o")
-        await pilot.pause(0.15)
+        await wait_until(
+            pilot,
+            lambda: screen.current_page == 0 and not screen.rendering,
+            description="按 Ctrl+o 返回首对开",
+        )
         assert screen.current_page == 0
         assert screen.pages.displayed_row == 0
         saved_after_return = progress.load("acc-1", "book-1", "2")
@@ -470,17 +502,23 @@ async def test_reader_controller_dual_spread_prerender_hits_cache_on_next_chapte
     )
     host = _ReaderHost(reader)
     async with host.run_test(size=(200, 14)) as pilot:
-        for _ in range(80):
-            await pilot.pause(0.05)
-            prerender_jobs = [
-                job
-                for job in worker.jobs
-                if job.get("action") == "paginate" and job.get("initial_pages") == [0, 1]
-            ]
-            if reader.graphic_screen is not None and prerender_jobs:
-                break
-        else:
-            raise AssertionError("宽屏双页下后台预渲染下一章未在超时内完成")
+        await wait_until(
+            pilot,
+            lambda: (
+                reader.graphic_screen is not None
+                and any(
+                    job.get("action") == "paginate" and job.get("initial_pages") == [0, 1]
+                    for job in worker.jobs
+                )
+            ),
+            timeout=10.0,
+            description="宽屏双页下后台预渲染下一章前两页",
+        )
+        prerender_jobs = [
+            job
+            for job in worker.jobs
+            if job.get("action") == "paginate" and job.get("initial_pages") == [0, 1]
+        ]
 
         first_screen = reader.graphic_screen
         assert first_screen is not None
@@ -490,18 +528,17 @@ async def test_reader_controller_dual_spread_prerender_hits_cache_on_next_chapte
 
         # 直接切到下一章，应命中已预渲染的会话渲染缓存且立即显示第 1-2 页对开。
         await pilot.press("]")
-        for _ in range(80):
-            await pilot.pause(0.05)
-            current = reader.graphic_screen
-            if (
-                current is not None
-                and current is not first_screen
-                and not current.rendering
-                and current.displayed_frame is not None
-            ):
-                break
-        else:
-            raise AssertionError("切换至预渲染下一章未在超时内完成展示")
+        await wait_until(
+            pilot,
+            lambda: (
+                reader.graphic_screen is not None
+                and reader.graphic_screen is not first_screen
+                and not reader.graphic_screen.rendering
+                and reader.graphic_screen.displayed_frame is not None
+            ),
+            timeout=10.0,
+            description="切换至预渲染下一章并展示首对开",
+        )
 
         second_screen = reader.graphic_screen
         assert second_screen is not None
