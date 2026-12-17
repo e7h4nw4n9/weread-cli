@@ -5,12 +5,35 @@ from pathlib import Path
 
 import httpx
 import pytest
-from textual.widgets import Label
+from support.ui_harness import wait_for_library, wait_for_page, wait_until
+from textual.widgets import Label, ListView, Static
 
 from weread_cli.account.account import AccountService
 from weread_cli.account.credentials import Credentials, CredentialStore
 from weread_cli.ui.app import WereadApp
 from weread_cli.ui.library import LibraryScreen
+
+
+def _api_key_ready(app: WereadApp) -> bool:
+    """判断补 Key 弹窗已挂载且 #api-key 输入框已完成布局可点击。"""
+    from textual.widgets import Input
+
+    from weread_cli.ui.login import ApiKeyScreen
+
+    if not isinstance(app.screen, ApiKeyScreen):
+        return False
+    inputs = list(app.screen.query("#api-key").results(Input))
+    return bool(inputs) and inputs[0].region.width > 0 and inputs[0].region.height > 0
+
+
+def _shelf_ready(app: WereadApp, *, allow_empty: bool = False) -> bool:
+    """判断应用已进入书架且初始书单加载完成。"""
+    if not isinstance(app.screen, LibraryScreen) or app.screen.loading_books:
+        return False
+    shelf = app.screen.query_one("#books", ListView)
+    if allow_empty:
+        return shelf.display or app.screen.query_one("#library-state", Static).display
+    return shelf.display
 
 
 async def test_saved_account_opens_bookshelf_without_welcome_or_button() -> None:
@@ -32,7 +55,7 @@ async def test_saved_account_opens_bookshelf_without_welcome_or_button() -> None
     store.save(Credentials(vid="reader", skey="test-session", api_key="wrk-test"))
     app = WereadApp(account=AccountService(store, httpx.MockTransport(respond)))
     async with app.run_test(size=(100, 40)) as pilot:
-        await pilot.pause()
+        await wait_until(pilot, lambda: _shelf_ready(app), description="等待恢复账号后加载书架")
         assert isinstance(app.screen, LibraryScreen)
         assert [
             str(label.content) for label in app.screen.query("#books Label").results(Label)
@@ -40,6 +63,7 @@ async def test_saved_account_opens_bookshelf_without_welcome_or_button() -> None
         assert not app.query("#welcome") and not app.query("#bookshelf")
         assert not app.screen.query("#chapters")
         await pilot.press("q")
+        await wait_until(pilot, lambda: not app.is_running, description="按 q 后应用退出")
         assert not app.is_running
 
 
@@ -78,7 +102,7 @@ async def test_pinned_books_use_latest_real_reading_time_and_account_isolation(
     credentials.save(Credentials(vid="reader", skey="test-session", api_key="wrk-test"))
     app = WereadApp(AccountService(credentials, httpx.MockTransport(respond)), progress)
     async with app.run_test(size=(100, 40)) as pilot:
-        await pilot.pause()
+        await wait_until(pilot, lambda: _shelf_ready(app), description="等待置顶与阅读时间排序加载")
         labels = [str(label.content) for label in app.screen.query("#books Label").results(Label)]
         assert labels == ["新置顶", "旧置顶", "本地最近", "云端最近", "同时间", "缺时间"]
 
@@ -90,8 +114,6 @@ async def test_offline_restore_keeps_only_own_cached_shelf(
     account_id: str,
 ) -> None:
     """account_id 区分缓存所有者；离线不强制扫码，也不显示其他账号缓存。"""
-    from textual.widgets import Static
-
     from weread_cli.storage.progress import ProgressStore
     from weread_cli.weread.provider import WereadProvider
 
@@ -120,7 +142,11 @@ async def test_offline_restore_keeps_only_own_cached_shelf(
         debug_mode=True,
     )
     async with app.run_test(size=(100, 40)) as pilot:
-        await pilot.pause()
+        await wait_until(
+            pilot,
+            lambda: _shelf_ready(app, allow_empty=True),
+            description="等待离线恢复书架状态收口",
+        )
         assert isinstance(app.screen, LibraryScreen)
         status = str(app.screen.query_one("#library-status", Static).content)
         assert "离线" in status and "待验证" in status and "已失效" not in status
@@ -138,9 +164,6 @@ async def test_return_from_reading_updates_sort_and_keeps_selected_book(
     progress_unavailable: bool,
 ) -> None:
     """removed_chapter/进度网络故障仅影响续读；临时存储验证首章回退、旧记录保留及排序。"""
-    import asyncio
-
-    from textual.widgets import ListView
     from textual_image.renderable.tgp import Image as TGPRenderable
 
     from weread_cli.storage.progress import ProgressStore
@@ -207,22 +230,31 @@ async def test_return_from_reading_updates_sort_and_keeps_selected_book(
         )
     app = WereadApp(AccountService(credentials, httpx.MockTransport(respond)), progress)
     async with app.run_test(size=(100, 40)) as pilot:
-        await pilot.pause()
+        await wait_until(pilot, lambda: _shelf_ready(app), description="等待两本书书架加载完成")
         await pilot.press("down", "enter")
-        await pilot.pause()
-        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        await wait_for_page(app, pilot, chapter_uid="2")
         assert isinstance(app.screen, GraphicsScreen)
         assert progress.load("reader", "2") is not None
         if removed_chapter:
             assert progress.load("reader", "2", "removed") == previous
         await pilot.press("escape")
-        await pilot.pause()
+        await wait_for_library(app, pilot)
+        await wait_until(
+            pilot,
+            lambda: (
+                _shelf_ready(app)
+                and [
+                    str(label.content)
+                    for label in app.screen.query_one("#books", ListView).query(Label)
+                ]
+                == ["刚读的书", "原先最近"]
+            ),
+            description="等待返回书架后按最新阅读时间重排",
+        )
         shelf = app.screen.query_one("#books", ListView)
         labels = [str(label.content) for label in shelf.query(Label)]
         assert labels == ["刚读的书", "原先最近"]
         assert shelf.index == 0
-        from textual.widgets import Static
-
         assert "正在读取" not in str(app.screen.query_one("#library-status", Static).content)
 
 
@@ -249,8 +281,9 @@ async def test_new_scan_with_key_goes_directly_to_bookshelf() -> None:
 
     app = WereadApp(AccountService(CredentialStore(), httpx.MockTransport(respond)))
     async with app.run_test(size=(100, 40)) as pilot:
-        await pilot.pause()
-        await pilot.pause()
+        await wait_until(
+            pilot, lambda: _shelf_ready(app), description="等待新账号扫码后直达并加载书架"
+        )
         assert isinstance(app.screen, LibraryScreen)
         assert "新账号的书" in str(app.screen.query_one("#books Label", Label).content)
         assert requests.count("/api/auth/getLoginUid") == 1
@@ -259,7 +292,7 @@ async def test_new_scan_with_key_goes_directly_to_bookshelf() -> None:
 
 async def test_expired_key_prompts_once_without_restarting_scan() -> None:
     """网页会话有效但 Key 明确拒绝时，引导补 Key；再次拒绝只保留手动重试。"""
-    from textual.widgets import Input, Static
+    from textual.widgets import Input
 
     from weread_cli.ui.login import ApiKeyScreen
 
@@ -274,12 +307,18 @@ async def test_expired_key_prompts_once_without_restarting_scan() -> None:
     store.save(Credentials(vid="reader", skey="session", api_key="wrk-expired"))
     app = WereadApp(AccountService(store, httpx.MockTransport(respond)))
     async with app.run_test(size=(100, 40)) as pilot:
-        await pilot.pause()
+        await wait_until(
+            pilot, lambda: _api_key_ready(app), description="等待弹出补 Key 页面并完成布局"
+        )
         assert isinstance(app.screen, ApiKeyScreen)
         assert app.screen.query_one(Input).password
         await pilot.click("#api-key")
         await pilot.press(*"wrk-invalid", "enter")
-        await pilot.pause()
+        await wait_until(
+            pilot,
+            lambda: len(app.screen_stack) == 1 and app.query_one("#set-api-key").display,
+            description="等待无效 Key 返回首页并保留手动重试入口",
+        )
         assert len(app.screen_stack) == 1
         assert app.query_one("#set-api-key").display
         assert "需要补充官方 API Key" in str(app.query_one("#account-status", Static).content)
@@ -312,7 +351,7 @@ async def test_bookshelf_hides_audio_and_articles() -> None:
     credentials.save(Credentials(vid="reader", skey="session", api_key="wrk-test"))
     app = WereadApp(AccountService(credentials, httpx.MockTransport(respond)))
     async with app.run_test(size=(100, 40)) as pilot:
-        await pilot.pause()
+        await wait_until(pilot, lambda: _shelf_ready(app), description="等待电子书过滤后加载完成")
         labels = [str(label.content) for label in app.screen.query("#books Label").results(Label)]
         assert labels == ["电子书"]
 
@@ -343,13 +382,23 @@ async def test_account_actions_are_disabled_until_scan_is_saved() -> None:
 
     app = WereadApp(AccountService(CredentialStore(), httpx.MockTransport(respond)))
     async with app.run_test(size=(100, 40)) as pilot:
-        await asyncio.wait_for(waiting.wait(), 2)
+        await asyncio.wait_for(waiting.wait(), 5)
+        await wait_until(
+            pilot,
+            lambda: (
+                app.query_one("#login", Button).disabled
+                and app.query_one("#set-api-key", Button).disabled
+            ),
+            description="等待慢速授权验证期间禁用账号操作按钮",
+        )
         assert app.query_one("#login", Button).disabled
         assert app.query_one("#set-api-key", Button).disabled
         await pilot.click("#login")
         assert attempts == 1
         release.set()
-        await pilot.pause()
+        await wait_until(
+            pilot, lambda: isinstance(app.screen, LibraryScreen), description="等待授权保存进入书架"
+        )
         assert isinstance(app.screen, LibraryScreen)
 
 
@@ -374,19 +423,20 @@ async def test_shelf_authentication_failure_can_be_repaired_without_restart() ->
     store.save(Credentials(vid="reader", skey="session", api_key="wrk-old"))
     app = WereadApp(AccountService(store, httpx.MockTransport(respond)))
     async with app.run_test(size=(100, 40)) as pilot:
-        await pilot.pause()
+        await wait_until(
+            pilot, lambda: _api_key_ready(app), description="等待书架 401 弹出补 Key 并完成布局"
+        )
         assert isinstance(app.screen, ApiKeyScreen)
         await pilot.click("#api-key")
         assert app.screen.query_one(Input).password
         await pilot.press(*"wrk-repaired", "enter")
-        await pilot.pause()
+        await wait_until(pilot, lambda: _shelf_ready(app), description="等待补 Key 后恢复加载书架")
         assert isinstance(app.screen, LibraryScreen)
         assert "已修复" in str(app.screen.query_one("#books Label", Label).content)
 
 
 async def test_book_with_empty_catalogue_stays_on_shelf_with_reason() -> None:
     """无可读章节时留在书籍列表解释原因，不尝试索引空目录或进入空阅读页。"""
-    from textual.widgets import Static
 
     def respond(request: httpx.Request) -> httpx.Response:
         """外部书架包含一个空目录条目，其余认证通过。"""
@@ -404,9 +454,16 @@ async def test_book_with_empty_catalogue_stays_on_shelf_with_reason() -> None:
     credentials.save(Credentials(vid="reader", skey="session", api_key="wrk-test"))
     app = WereadApp(AccountService(credentials, httpx.MockTransport(respond)))
     async with app.run_test(size=(100, 40)) as pilot:
-        await pilot.pause()
+        await wait_until(pilot, lambda: _shelf_ready(app), description="等待空目录测试书架加载完成")
         await pilot.press("enter")
-        await pilot.pause()
+        await wait_until(
+            pilot,
+            lambda: any(
+                "暂无可读章节" in str(widget.content)
+                for widget in app.screen.query("MessageHost Static").results(Static)
+            ),
+            description="等待书架展示暂无可读章节提示",
+        )
         assert isinstance(app.screen, LibraryScreen)
         assert any(
             "暂无可读章节" in str(widget.content)
