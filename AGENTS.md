@@ -5,6 +5,7 @@
 - **代码检查与格式**：`.venv/bin/ruff check .`、`.venv/bin/ruff format --check .`（配置见 `pyproject.toml`，提交前由 `.pre-commit-config.yaml` 校验）。
 - **类型检查**：开发迭代可定向运行 `.venv/bin/mypy <path>`，收尾运行全量 `.venv/bin/mypy`（配置见 `pyproject.toml`）。
 - **测试分层**：开发迭代运行目标文件 `.venv/bin/pytest tests/<path>.py`（默认 `--tb=short`）；全量 `.venv/bin/pytest -q` 耗时约 5 分钟，仅在最终收尾执行一次。
+- **开发分支**：所有代码修改均在 `dev` 分支进行；修改前若当前位于 `main`，先切换到 `dev` 再编辑，禁止直接在 `main` 修改代码。
 - **沙盒 Git**：沙盒内使用 `/Library/Developer/CommandLineTools/usr/bin/git`（避免 `/usr/bin/git` 触发 `xcode-select` 错）。
 - **独立渲染脚本**：脱离应用直接调用 WeasyPrint 时需带 `DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib:/usr/local/lib`。
 - **运行日志**：本机运行与耗时诊断日志位于 `~/.local/state/weread-cli/weread.log`；排查大体积日志时优先派发只读 `research` 子代理提取根因摘要，避免整段原始日志灌入主上下文。
