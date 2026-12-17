@@ -141,14 +141,25 @@ class LoginScreen(ModalScreen[Credentials | None]):
         self._qr_widget.styles.width = cols
         self._qr_widget.styles.height = rows
 
+    def _is_active(self) -> bool:
+        """返回登录弹窗是否仍挂载于运行中的应用且位于屏幕栈内。"""
+        return self.is_attached and self.app.is_running and self in self.app.screen_stack
+
     async def _show_qr(self, url: str) -> None:
         """优先用受限尺寸图形二维码展示 url，非图形环境回退紧凑半高字符。"""
+        if not self._is_active():
+            return
         qr = self.query_one("#qr", Static)
         if has_graphics_protocol():
             image = await asyncio.to_thread(qr_image, url)
+            if not self._is_active():
+                return
             if self._qr_widget is None:
                 self._qr_widget = TextualImage(image, id="qr-image")
                 await self.query_one("#login-dialog", Vertical).mount(self._qr_widget, before=qr)
+                if not self._is_active():
+                    self._qr_widget.image = None
+                    return
             else:
                 self._qr_widget.image = image
             qr.display = False
@@ -160,12 +171,14 @@ class LoginScreen(ModalScreen[Credentials | None]):
 
     def _hide_qr(self) -> None:
         """隐藏二维码区域。"""
-        qr = self.query_one("#qr", Static)
-        qr.update("")
-        qr.display = False
         if self._qr_widget is not None:
             self._qr_widget.image = None
             self._qr_widget.display = False
+        if not self._is_active():
+            return
+        qr = self.query_one("#qr", Static)
+        qr.update("")
+        qr.display = False
 
     def start_login(self) -> None:
         """重试前取消旧轮询，只保留当前扫码尝试。"""
@@ -175,6 +188,8 @@ class LoginScreen(ModalScreen[Credentials | None]):
 
     async def login(self) -> None:
         """完成匿名扫码握手，退出界面时由 Textual 取消此任务。"""
+        if not self._is_active():
+            return
         version = self.notice_version
         loading = self.query_one("#login-loading", LoadingState)
         otp_input = self.query_one("#otp", Input)
@@ -183,17 +198,25 @@ class LoginScreen(ModalScreen[Credentials | None]):
         loading.show("正在获取二维码…")
         try:
             identity = await asyncio.to_thread(detect_browser_identity)
+            if not self._is_active():
+                return
             if identity.warning:
                 self.notify(identity.warning, severity="warning")
             async with self.account.web_client(user_agent=identity.user_agent) as client:
                 attempt = LoginAttempt(client)
                 url = await attempt.start()
+                if not self._is_active():
+                    return
                 await self._show_qr(url)
+                if not self._is_active():
+                    return
                 loading.hide()
                 report(self, "login", version, "等待扫码确认")
                 otp = ""
                 while True:
                     result = await attempt.poll(otp)
+                    if not self._is_active():
+                        return
                     report(self, "login", version, result.message)
                     if result.credentials is not None:
                         self.dismiss(result.credentials)
@@ -208,10 +231,16 @@ class LoginScreen(ModalScreen[Credentials | None]):
                         async with asyncio.timeout_at(attempt.deadline):
                             otp = await self._otp
                         self._otp = None
+                        if not self._is_active():
+                            return
                         otp_input.display = False
                     else:
                         await asyncio.sleep(1.5)
+                        if not self._is_active():
+                            return
         except (LoginError, TimeoutError) as error:
+            if not self._is_active():
+                return
             loading.hide()
             self._hide_qr()
             report(
@@ -223,6 +252,8 @@ class LoginScreen(ModalScreen[Credentials | None]):
                 level="error",
             )
         except httpx.HTTPError:
+            if not self._is_active():
+                return
             loading.hide()
             report(
                 self,
@@ -233,6 +264,8 @@ class LoginScreen(ModalScreen[Credentials | None]):
                 level="error",
             )
         except (ValueError, KeyError):
+            if not self._is_active():
+                return
             loading.hide()
             report(
                 self,

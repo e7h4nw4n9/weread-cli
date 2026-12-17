@@ -8,9 +8,9 @@ import httpx
 import pytest
 from support.fake_render_worker import FakeRenderWorker
 from support.fake_timer import ManualTimerController
+from support.ui_harness import wait_for_render_settled, wait_until
 from textual.app import App
 from textual.notifications import SeverityLevel
-from textual.pilot import Pilot
 from textual.widgets import Static
 
 from weread_cli.account.account import AccountService
@@ -73,16 +73,6 @@ def _make_provider(tmp_path: Path) -> WereadProvider:
     return WereadProvider(Credentials(vid="reader", skey="session"), account.transport, tmp_path)
 
 
-async def _wait_for_ready(screen: GraphicsScreen, pilot: Pilot[None]) -> None:
-    """等待图形阅读页完成排版并显示首帧。"""
-
-    async def ready() -> None:
-        while screen.rendering or screen.picture.image is None or screen.displayed_frame is None:
-            await pilot.pause(0.02)
-
-    await asyncio.wait_for(ready(), timeout=10)
-
-
 def _status_text(screen: GraphicsScreen) -> str:
     """读取底部模式状态栏纯文本内容。"""
     return str(screen.query_one("#graphics-mode-status", Static).render())
@@ -104,7 +94,7 @@ async def test_single_page_normal_mode_guards_and_cursor_navigation(tmp_path: Pa
             provider, img_doc, TerminalCapabilities(8, 16, True, "#ffffff", "#1e1e2e")
         )
         await app.push_screen(img_screen)
-        await _wait_for_ready(img_screen, pilot)
+        await wait_for_render_settled(img_screen, pilot, timeout=10.0, require_frame=True)
 
         await pilot.press("v")
         await pilot.pause()
@@ -119,10 +109,12 @@ async def test_single_page_normal_mode_guards_and_cursor_navigation(tmp_path: Pa
         assert any(msg == "当前页面没有可复制的正文。" for msg, _ in app.notices)
 
     # 2. 排版未就绪时按 v / Ctrl+v 提示「正在加载书页，请稍候。」。
+    paginate_started = asyncio.Event()
     gate = asyncio.Event()
 
     async def hold_paginate(job: dict[str, object]) -> None:
         if job.get("action") == "paginate":
+            paginate_started.set()
             await gate.wait()
 
     text_source = "<p>一二三四五六<br/>甲乙<br/>子丑寅卯辰巳</p>" + "".join(
@@ -149,14 +141,18 @@ async def test_single_page_normal_mode_guards_and_cursor_navigation(tmp_path: Pa
             render=GraphicsRenderOptions(worker=worker),
         )
         await app2.push_screen(screen)
-        await pilot.pause(0.05)
+        await asyncio.wait_for(paginate_started.wait(), 5)
         await pilot.press("v")
-        await pilot.pause()
+        await wait_until(
+            pilot,
+            lambda: any(msg == "正在加载书页，请稍候。" for msg, _ in app2.notices),
+            description="排版未就绪按 v 弹出加载中提示",
+        )
         assert not screen.selection_active
         assert any(msg == "正在加载书页，请稍候。" for msg, _ in app2.notices)
 
         gate.set()
-        await _wait_for_ready(screen, pilot)
+        await wait_for_render_settled(screen, pilot, timeout=10.0, require_frame=True)
         assert screen.session.page_count >= 2
 
         # 普通态无光标，j/k/↑/↓ 不进入光标态，l/h 仍正常翻页。
@@ -167,10 +163,18 @@ async def test_single_page_normal_mode_guards_and_cursor_navigation(tmp_path: Pa
         assert screen.current_page == 0
 
         await pilot.press("l")
-        await asyncio.wait_for(app2.workers.wait_for_complete(), 10)
+        await wait_until(
+            pilot,
+            lambda: screen.current_page == 1 and not screen.rendering,
+            description="翻到第 2 页",
+        )
         assert screen.current_page == 1
         await pilot.press("h")
-        await asyncio.wait_for(app2.workers.wait_for_complete(), 10)
+        await wait_until(
+            pilot,
+            lambda: screen.current_page == 0 and not screen.rendering,
+            description="翻回第 1 页",
+        )
         assert screen.current_page == 0
 
         paginate_count_before = sum(1 for job in worker.jobs if job.get("action") == "paginate")
@@ -279,7 +283,7 @@ async def test_visual_selection_copy_loop_and_clipboard_failure_handling(tmp_pat
             callbacks=GraphicsCallbacks(write_clipboard=fake_clipboard),
         )
         await app.push_screen(screen)
-        await _wait_for_ready(screen, pilot)
+        await wait_for_render_settled(screen, pilot, timeout=10.0, require_frame=True)
 
         # 普通态直按 Ctrl+v 从首字一步进入可视选区。
         await pilot.press("ctrl+v")
@@ -355,8 +359,7 @@ async def test_vim_motions_command_hint_debug_inset_three_layer_esc_and_line_num
         "<p>第四段壬癸子丑</p>",
         "epub",
     )
-    timers = ManualTimerController()
-    monkeypatch.setattr(GraphicsScreen, "set_timer", timers.schedule)
+    timers = ManualTimerController.patch_widget_timers(monkeypatch, GraphicsScreen)
     app = _RecordingApp(debug_mode=True)
     async with app.run_test(size=(80, 26)) as pilot:
         screen = GraphicsScreen(
@@ -366,7 +369,7 @@ async def test_vim_motions_command_hint_debug_inset_three_layer_esc_and_line_num
             callbacks=GraphicsCallbacks(reading_time_status=lambda: "有效阅读 00:01"),
         )
         await app.push_screen(screen)
-        await _wait_for_ready(screen, pilot)
+        await wait_for_render_settled(screen, pilot, timeout=10.0, require_frame=True)
 
         hint = screen.query_one("#command-hint", CommandHint)
         assert hint.display is False
@@ -511,7 +514,7 @@ async def test_cursor_mode_line_and_paragraph_yank_including_truncated_paragraph
             callbacks=GraphicsCallbacks(write_clipboard=fake_copy),
         )
         await app.push_screen(screen)
-        await _wait_for_ready(screen, pilot)
+        await wait_for_render_settled(screen, pilot, timeout=10.0, require_frame=True)
         assert screen.session.page_count >= 2
 
         # 1. yy 复制当前行并提示「已复制至剪贴板」、自动退回普通阅读态。
@@ -580,7 +583,7 @@ async def test_dual_page_spread_selection_tab_cross_page_copy_and_odd_last_page(
             render=GraphicsRenderOptions(reflow_debounce=0.01),
         )
         await app.push_screen(screen)
-        await _wait_for_ready(screen, pilot)
+        await wait_for_render_settled(screen, pilot, timeout=10.0, require_frame=True)
         assert screen.pages.page_columns == 2
         assert screen.session.page_count >= 3
 
@@ -645,9 +648,14 @@ async def test_dual_page_spread_selection_tab_cross_page_copy_and_odd_last_page(
         # 6. 翻到奇数末页（右侧留白）：仅左页槽位激活，Tab 安全无操作。
         assert screen.session.page_count % 2 == 1
         while screen.current_page < screen.session.page_count - 1:
+            before_page = screen.current_page
             await pilot.press("l")
-            await pilot.pause(0.05)
-            await _wait_for_ready(screen, pilot)
+            await wait_until(
+                pilot,
+                lambda page=before_page: screen.current_page > page,
+                description="双页对开向后翻页至奇数末页",
+            )
+            await wait_for_render_settled(screen, pilot, timeout=10.0, require_frame=True)
         await pilot.press("v")
         await pilot.pause()
         assert screen.selection.snapshot is not None
@@ -683,7 +691,7 @@ async def test_selection_mode_annotation_exclusivity_and_lifecycle_cleanup(
             render=GraphicsRenderOptions(reflow_debounce=0.01),
         )
         await app.push_screen(screen)
-        await _wait_for_ready(screen, pilot)
+        await wait_for_render_settled(screen, pilot, timeout=10.0, require_frame=True)
         hint_widget = screen.query_one("#command-hint", CommandHint)
 
         # 1. 注释选取模式 -> 进入光标定位态：自动退出注释模式并清理角标覆层。
@@ -711,7 +719,7 @@ async def test_selection_mode_annotation_exclusivity_and_lifecycle_cleanup(
 
         # 3. 字号/行距/字间距/还原默认重排、窗口缩放与翻页均自动退出定位态并彻底释放位图与底图缓存。
         async def _assert_exited_and_released() -> None:
-            await _wait_for_ready(screen, pilot)
+            await wait_for_render_settled(screen, pilot, timeout=10.0, require_frame=True)
             assert not screen.selection_active
             assert not screen.selection_input.has_pending
             assert hint_widget.display is False
@@ -729,15 +737,19 @@ async def test_selection_mode_annotation_exclusivity_and_lifecycle_cleanup(
             await pilot.pause()
             assert screen.selection_active and hint_widget.display is True
             trigger()
-            await pilot.pause(0.05)
             await _assert_exited_and_released()
 
         # 窗口缩放触发重排同样自动收口。
         await pilot.press("v", "2")
         await pilot.pause()
         assert screen.selection_active and hint_widget.display is True
+        version_before = screen.render_version
         await pilot.resize_terminal(82, 16)
-        await pilot.pause(0.05)
+        await wait_until(
+            pilot,
+            lambda: screen.render_version > version_before,
+            description="窗口缩放触发重排",
+        )
         await _assert_exited_and_released()
 
         # 翻页滚动同样自动收口。
@@ -745,15 +757,19 @@ async def test_selection_mode_annotation_exclusivity_and_lifecycle_cleanup(
         await pilot.pause()
         assert screen.selection_active and hint_widget.display is True
         screen.move_page(1)
-        await pilot.pause(0.05)
+        await wait_until(
+            pilot,
+            lambda: not screen.selection_active,
+            description="翻页滚动退出光标定位态",
+        )
         await _assert_exited_and_released()
 
         # 卸载书页时彻底收口并释放全部覆层位图。
         await pilot.press("v", "7")
         await pilot.pause()
         assert screen.selection_active and hint_widget.display is True
-        screen.dismiss(None)
-        await pilot.pause(0.05)
+        await screen.dismiss(None)
+        await pilot.pause()
         assert not screen.selection_active
         assert not screen.selection_input.has_pending
         assert not screen.pages.selection_overlay.active
@@ -788,7 +804,7 @@ async def test_selection_key_repeat_coalesces_paints_and_cancels_on_exit_or_copy
             callbacks=GraphicsCallbacks(write_clipboard=fake_clipboard),
         )
         await app.push_screen(screen)
-        await _wait_for_ready(screen, pilot)
+        await wait_for_render_settled(screen, pilot, timeout=10.0, require_frame=True)
 
         await pilot.press("v")
         await pilot.pause()
@@ -808,7 +824,11 @@ async def test_selection_key_repeat_coalesces_paints_and_cancels_on_exit_or_copy
         for _ in range(5):
             screen._handle_selection_key("l", "l")
         assert paint_calls == 0
-        await pilot.pause(0.02)
+        await wait_until(
+            pilot,
+            lambda: not screen._selection_paint_pending and paint_calls == 1,
+            description="等待同批次移动合批绘制完成",
+        )
         assert paint_calls == 1
         assert screen.selection.cursor_glyph is not None
         assert screen.selection.cursor_glyph.text == "己"
@@ -819,7 +839,7 @@ async def test_selection_key_repeat_coalesces_paints_and_cancels_on_exit_or_copy
         screen._handle_selection_key("j", "j")
         screen._handle_selection_key("l", "l")
         screen._handle_selection_key("escape", None)
-        await pilot.pause(0.02)
+        await pilot.pause()
         assert paint_calls == 0
         assert not screen.selection_active
         assert not screen.pages.selection_overlay.active
@@ -832,7 +852,7 @@ async def test_selection_key_repeat_coalesces_paints_and_cancels_on_exit_or_copy
         screen._handle_selection_key("l", "l")
         screen._handle_selection_key("l", "l")
         screen._handle_selection_key("y", "y")
-        await pilot.pause(0.02)
+        await pilot.pause()
         assert copied == ["甲乙丙"]
         assert paint_calls == 0
         assert not screen.selection_active
@@ -864,7 +884,7 @@ async def test_cursor_mode_motion_and_word_object_yank_e2e(tmp_path: Path) -> No
             callbacks=GraphicsCallbacks(write_clipboard=fake_copy),
         )
         await app.push_screen(screen)
-        await _wait_for_ready(screen, pilot)
+        await wait_for_render_settled(screen, pilot, timeout=10.0, require_frame=True)
 
         # 1. yw 复制当前中文子句并退出普通态。
         await pilot.press("v", "y", "w")

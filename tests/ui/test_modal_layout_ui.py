@@ -5,6 +5,7 @@ from typing import Any
 
 import httpx
 import pytest
+from support.ui_harness import wait_until
 from textual.app import App
 from textual.geometry import Size
 from textual.screen import ModalScreen
@@ -128,19 +129,34 @@ async def test_login_graphical_qr_respects_max_size_resizes_and_cleans_up_on_unm
     async with app.run_test(size=(140, 50)) as pilot:
         modal = LoginScreen(account)
         await app.push_screen(modal)
-        await pilot.pause()
-        await pilot.pause()
+        await wait_until(
+            pilot,
+            lambda: (
+                modal._qr_widget is not None
+                and modal._qr_widget.display
+                and modal._qr_widget.image is not None
+            ),
+            description="等待图形二维码挂载并显示",
+        )
         qr_widget = modal._qr_widget
         assert qr_widget is not None and qr_widget.display
         assert qr_widget.image is not None
         large = qr_widget.region
         assert large.height == MAX_QR_ROWS
         await pilot.resize_terminal(44, 20)
-        await pilot.pause()
+        await wait_until(
+            pilot,
+            lambda: qr_widget.region.height < large.height and qr_widget.region.width < large.width,
+            description="等待二维码随窗口缩放",
+        )
         small = qr_widget.region
         assert small.height < large.height and small.width < large.width
         await pilot.press("escape")
-        await pilot.pause()
+        await wait_until(
+            pilot,
+            lambda: qr_widget.image is None,
+            description="等待关闭登录弹窗后清空二维码图像",
+        )
         assert qr_widget.image is None
 
 
@@ -165,7 +181,11 @@ async def test_login_modal_displays_centered_loading_while_fetching_qr() -> None
         modal = LoginScreen(account)
         await app.push_screen(modal)
         await asyncio.wait_for(started.wait(), timeout=2)
-        await pilot.pause()
+        await wait_until(
+            pilot,
+            lambda: modal.query_one("#login-loading", LoadingState).display,
+            description="等待获取二维码期间显示居中加载态",
+        )
         loading = modal.query_one("#login-loading", LoadingState)
         assert loading.display
         assert "正在获取二维码" in str(loading.query_one(".loading-label", Static).content)
@@ -174,6 +194,9 @@ async def test_login_modal_displays_centered_loading_while_fetching_qr() -> None
             for w in modal.query("MessageHost Static").results(Static)
         )
         gate.set()
-        await pilot.pause()
-        await pilot.pause()
+        await wait_until(
+            pilot,
+            lambda: not loading.display,
+            description="等待获取二维码完成后隐藏加载态",
+        )
         assert not loading.display

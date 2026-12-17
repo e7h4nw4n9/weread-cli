@@ -183,7 +183,7 @@ def test_pixeldata_fast_path_skips_identity_resize_and_scales_different_size(
         assert decoded.getpixel((0, 0)) == (10, 20, 30, 255)
 
 
-def _analyze_tgp_pty_wire(raw: bytes) -> tuple[list[tuple[str, str]], int, int, int]:
+def _analyze_tgp_pty_wire(raw: bytes) -> tuple[list[tuple[str, str]], int, int, int, set[int]]:
     """解析真实 PTY 主端字节流，检测跨流交错、UTF-8/ESC 撕裂、同步帧内插入 APC 及过早删图。"""
     from textual_image.renderable import tgp as tgp_mod
 
@@ -192,6 +192,7 @@ def _analyze_tgp_pty_wire(raw: bytes) -> tuple[list[tuple[str, str]], int, int, 
     live_images: set[int] = set()
     displayed_ids: set[int] = set()
     pending_frame_ids: set[int] = set()
+    decoded_frame_ids: set[int] = set()
     in_sync = False
     sync_frames = 0
     placements = 0
@@ -307,7 +308,9 @@ def _analyze_tgp_pty_wire(raw: bytes) -> tuple[list[tuple[str, str]], int, int, 
                 if expecting_diacritics == 0 and current_fg is not None:
                     r, g, bl = current_fg
                     msb = diacritic_to_num.get(cp, 0)
-                    pending_frame_ids.add((msb << 24) | (r << 16) | (g << 8) | bl)
+                    frame_id = (msb << 24) | (r << 16) | (g << 8) | bl
+                    pending_frame_ids.add(frame_id)
+                    decoded_frame_ids.add(frame_id)
             i += seq_len
             continue
         if state == "ESC":
@@ -361,7 +364,7 @@ def _analyze_tgp_pty_wire(raw: bytes) -> tuple[list[tuple[str, str]], int, int, 
                 continue
             i += 1
 
-    return anomalies, sync_frames, placements, deletes
+    return anomalies, sync_frames, placements, deletes, decoded_frame_ids
 
 
 def test_real_pty_tgp_single_stream_has_zero_wire_corruption_or_premature_delete(
@@ -442,6 +445,17 @@ def test_real_pty_tgp_single_stream_has_zero_wire_corruption_or_premature_delete
         for row in range(10)
     )
 
+    captured = bytearray()
+    captured_lock = threading.Lock()
+    stop_reader = threading.Event()
+
+    def _wire_counts() -> tuple[int, int, int]:
+        """读取当前 PTY 缓冲并统计已落盘的同步帧、放置帧与删除帧数量。"""
+        with captured_lock:
+            snapshot = bytes(captured)
+        _, sync_frames, placements, deletes, _ = _analyze_tgp_pty_wire(snapshot)
+        return sync_frames, placements, deletes
+
     class _FixedLinuxDriver(LinuxDriver):
         def __init__(self, app: App[None], **kwargs: Any) -> None:
             kwargs["size"] = (80, 30)
@@ -467,6 +481,7 @@ def test_real_pty_tgp_single_stream_has_zero_wire_corruption_or_premature_delete
 
         async def _drive(self) -> None:
             for step in range(12):
+                prev_placements = _wire_counts()[1]
                 cursor = glyphs[(step * 17) % len(glyphs)]
                 req = PageSelectionRender(
                     page=0,
@@ -485,19 +500,25 @@ def test_real_pty_tgp_single_stream_has_zero_wire_corruption_or_premature_delete
                     foreground="#e0e0e0",
                     background="#1c1c1c",
                 )
-                await asyncio.sleep(0.02)
-            await asyncio.sleep(0.08)
+                step_deadline = time.monotonic() + 2.0
+                while _wire_counts()[1] <= prev_placements and time.monotonic() < step_deadline:
+                    await asyncio.sleep(0.01)
+            flush_deadline = time.monotonic() + 5.0
+            while time.monotonic() < flush_deadline:
+                sync_frames, placements, _ = _wire_counts()
+                if sync_frames >= 1 and placements >= 2:
+                    break
+                await asyncio.sleep(0.01)
             self.overlay.clear()
-            await asyncio.sleep(0.08)
+            delete_deadline = time.monotonic() + 5.0
+            while _wire_counts()[2] < 1 and time.monotonic() < delete_deadline:
+                await asyncio.sleep(0.01)
             self.exit()
 
     master_fd, slave_fd = pty.openpty()
     attrs = termios.tcgetattr(slave_fd)
     attrs[1] &= ~termios.OPOST
     termios.tcsetattr(slave_fd, termios.TCSANOW, attrs)
-
-    captured = bytearray()
-    stop_reader = threading.Event()
 
     def _reader() -> None:
         while not stop_reader.is_set():
@@ -510,7 +531,9 @@ def test_real_pty_tgp_single_stream_has_zero_wire_corruption_or_premature_delete
                 break
             if not chunk:
                 break
-            captured.extend(chunk)
+            with captured_lock:
+                captured.extend(chunk)
+            # 故意制造 PTY 读端背压，覆盖多帧写入与读取交错竞态。
             time.sleep(0.002)
         while True:
             readable, _, _ = select.select([master_fd], [], [], 0.02)
@@ -522,7 +545,8 @@ def test_real_pty_tgp_single_stream_has_zero_wire_corruption_or_premature_delete
                 break
             if not chunk:
                 break
-            captured.extend(chunk)
+            with captured_lock:
+                captured.extend(chunk)
 
     reader_thread = threading.Thread(target=_reader, daemon=True)
     reader_thread.start()
@@ -535,6 +559,8 @@ def test_real_pty_tgp_single_stream_has_zero_wire_corruption_or_premature_delete
     f_err = os.fdopen(dup_err, "w", encoding="utf-8", buffering=1)
     try:
         with monkeypatch.context() as mp:
+            mp.setenv("TERM", "xterm-256color")
+            mp.setenv("COLORTERM", "truecolor")
             mp.setattr(sys, "__stdin__", f_in)
             mp.setattr(sys, "__stdout__", f_out)
             mp.setattr(sys, "__stderr__", f_err)
@@ -548,8 +574,11 @@ def test_real_pty_tgp_single_stream_has_zero_wire_corruption_or_premature_delete
         reader_thread.join(timeout=2.0)
         os.close(master_fd)
 
-    anomalies, sync_frames, placements, deletes = _analyze_tgp_pty_wire(bytes(captured))
+    anomalies, sync_frames, placements, deletes, decoded_frame_ids = _analyze_tgp_pty_wire(
+        bytes(captured)
+    )
     assert sync_frames >= 1
     assert placements >= 2
     assert deletes >= 1
+    assert decoded_frame_ids, "线协议解析器应解码到非空真彩图像帧 ID，避免因色彩降级造成假绿"
     assert anomalies == []

@@ -5,6 +5,8 @@ from typing import Any
 
 import httpx
 import pytest
+from support.ui_boundaries import ui_runtime_boundaries
+from support.ui_harness import wait_until
 
 from weread_cli.account.account import AccountService
 from weread_cli.account.credentials import Credentials, CredentialStore
@@ -131,7 +133,10 @@ async def test_session_and_workspace_accept_explicit_worker_or_factory(
     assert created[-1].closed == 1
 
 
-async def test_ui_hosts_wire_optional_render_worker_factory(tmp_path: Path) -> None:
+async def test_ui_hosts_wire_optional_render_worker_factory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """WereadApp、LibraryScreen、ReaderScreen 与 GraphicsScreen 均支持可选注入渲染执行器或其工厂。"""
     import json
 
@@ -167,14 +172,24 @@ async def test_ui_hosts_wire_optional_render_worker_factory(tmp_path: Path) -> N
         created.append(worker)
         return worker
 
-    app = WereadApp(account=account, render_worker_factory=factory)
-    async with app.run_test(size=(80, 24)) as pilot:
-        await pilot.pause()
-        await pilot.press("enter")
-        await pilot.pause()
-        assert any(isinstance(screen, LibraryScreen) for screen in app.screen_stack)
-        readers = [screen for screen in app.screen_stack if isinstance(screen, ReaderScreen)]
-        if readers:
+    with ui_runtime_boundaries(monkeypatch):
+        app = WereadApp(account=account, render_worker_factory=factory)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await wait_until(
+                pilot,
+                lambda: any(
+                    isinstance(screen, LibraryScreen) and bool(screen.books)
+                    for screen in app.screen_stack
+                ),
+                description="等待书架加载完成并展示书籍",
+            )
+            await pilot.press("enter")
+            await wait_until(
+                pilot,
+                lambda: any(isinstance(screen, ReaderScreen) for screen in app.screen_stack),
+                description="按下回车后应进入 ReaderScreen 并将 render_worker_factory 透传至阅读会话",
+            )
+            readers = [screen for screen in app.screen_stack if isinstance(screen, ReaderScreen)]
             assert readers[0].render_workspace.worker in created
 
     reader = ReaderScreen(provider, account, book, chapter, render_worker_factory=factory)

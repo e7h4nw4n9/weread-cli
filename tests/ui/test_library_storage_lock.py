@@ -4,7 +4,7 @@ import sqlite3
 from pathlib import Path
 
 import pytest
-from support.ui_harness import reading_app, wait_for_library, wait_for_page
+from support.ui_harness import reading_app, wait_for_library, wait_for_page, wait_for_workers
 from textual.widgets import ListView
 
 from weread_cli.core import diagnostics
@@ -49,7 +49,7 @@ async def test_library_survives_real_exclusive_lock_and_recovers_after_release(
                     await pilot.press("enter")
                 else:
                     library.retry_pending_books()
-                await app.workers.wait_for_complete()
+                await wait_for_workers(app)
             await pilot.pause()
             assert app.is_running and app.screen is library
             assert not any(isinstance(screen, ReaderScreen) for screen in app.screen_stack)

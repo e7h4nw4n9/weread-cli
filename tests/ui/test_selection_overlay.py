@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 from PIL import Image as PillowImage
+from support.ui_harness import wait_until
 
 from weread_cli.reading.text_selection import SelectionGlyph, SelectionLine
 from weread_cli.ui.selection_overlay import (
@@ -406,7 +407,11 @@ async def test_selection_overlay_tgp_defers_old_image_delete_until_after_refresh
             foreground="#ffffff",
             background="#101820",
         )
-        await pilot.pause(0.05)
+        await wait_until(
+            pilot,
+            lambda: any(action == "p" for action, _ in events),
+            description="等待首次选区图像放置事件",
+        )
         first_bitmap = overlay.bitmaps[0]
         assert first_bitmap is not None
         first_id = next(img_id for action, img_id in events if action == "p")
@@ -428,7 +433,11 @@ async def test_selection_overlay_tgp_defers_old_image_delete_until_after_refresh
         assert not any(action == "d" for action, _ in events)
 
         # 下一帧上屏后：先放置新图 (a=p)，再删除旧图 (a=d)，且旧位图已关闭释放。
-        await pilot.pause(0.05)
+        await wait_until(
+            pilot,
+            lambda: any(action == "d" and img_id == first_id for action, img_id in events),
+            description="等待选区跳转后旧图延迟删除",
+        )
         placed_idx = next(idx for idx, (action, _) in enumerate(events) if action == "p")
         deleted_idx = next(
             idx
@@ -470,7 +479,11 @@ async def test_selection_overlay_tgp_defers_old_image_delete_until_after_refresh
             background="#101820",
         )
         assert not any(action == "d" for action, _ in events)
-        await pilot.pause(0.05)
+        await wait_until(
+            pilot,
+            lambda: any(action == "d" and img_id == second_id for action, img_id in events),
+            description="等待连续跳转后旧图延迟删除",
+        )
         placed_idx2 = next(idx for idx, (action, _) in enumerate(events) if action == "p")
         deleted_idx2 = next(
             idx
@@ -488,7 +501,11 @@ async def test_selection_overlay_tgp_defers_old_image_delete_until_after_refresh
         overlay.clear()
         assert not overlay.active
         assert not any(action == "d" for action, _ in events)
-        await pilot.pause(0.05)
+        await wait_until(
+            pilot,
+            lambda: ("d", third_id) in events,
+            description="等待退出 clear 后延迟删除选区图像",
+        )
         assert ("d", third_id) in events
 
 
@@ -620,7 +637,7 @@ async def test_selection_overlay_same_geometry_update_skips_full_relayout_except
             foreground="#ffffff",
             background="#101820",
         )
-        await pilot.pause(0.03)
+        await pilot.pause()
 
         slot = overlay.slots[0]
         refresh_layouts: list[bool] = []
@@ -641,7 +658,7 @@ async def test_selection_overlay_same_geometry_update_skips_full_relayout_except
             background="#101820",
         )
         assert refresh_layouts == [False]
-        await pilot.pause(0.03)
+        await pilot.pause()
 
         # 2. 偏移量变化：必须走完整布局更新 layout=True。
         refresh_layouts.clear()
@@ -653,7 +670,7 @@ async def test_selection_overlay_same_geometry_update_skips_full_relayout_except
             background="#101820",
         )
         assert True in refresh_layouts
-        await pilot.pause(0.03)
+        await pilot.pause()
 
         # 3. Sixel 模式即使几何不变也走标准布局更新路径。
         monkeypatch.setattr(overlay_module, "Image", ti_widget.SixelImage)
