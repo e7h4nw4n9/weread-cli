@@ -126,8 +126,12 @@ class PrefetchScenario:
             self.requests.append(("image-tar", "3"))
             self.ch3_done.set()
             return httpx.Response(200, content=self.archive)
-        if path in ("/web/login/renewal", "/api/skills/apikeyGet"):
+        if path == "/web/login/renewal":
             return httpx.Response(401)
+        if path == "/api/skills/apikeyGet":
+            return httpx.Response(200, json={"apikey": "wrk-test"})
+        if path == "/web/book/read":
+            return httpx.Response(200, json={"succ": 1})
         assert path == "/api/agent/gateway"
         api = json.loads(request.content)["api_name"]
         if api == "/shelf/sync":

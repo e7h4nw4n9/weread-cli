@@ -645,8 +645,13 @@ class PositionSync:
         send_event = await self._prepare_send_event(event)
         if self._is_blocked(state, send_event, manual=manual, is_time=is_time):
             return
-        if cloud is None or cloud.percentage is None:
+        if cloud is None:
+            # 云端确无章节阅读记录（未读新书），对齐官网第一方首次上报规则以 0% 发起写入。
+            percentage = 0
+        elif cloud.percentage is None:
             raise ValueError("云端缺少可沿用的实际百分比，未猜测写入。")
+        else:
+            percentage = cloud.percentage
         await self.provider.ensure_write_account()
         client = self.provider.web_client()
         renewed_this_sync = False
@@ -732,7 +737,7 @@ class PositionSync:
             client,
             context,
             send_event,
-            cloud.percentage,
+            percentage,
             interval,
             renewed_this_sync=renewed_this_sync,
             context_cached=context_cached,
@@ -805,6 +810,8 @@ class PositionSync:
                 else "本地已保存 · 待同步"
             )
         else:
+            # 写后读回未匹配时主动失效该章缓存上下文，避免后续同步持续复用已退化的旧上下文，绝不当轮重发。
+            self.provider.invalidate_write_context(book, send_event.position.chapter_uid)
             self._log_position_mismatch(
                 "sync.position.unconfirmed",
                 expected=send_event,

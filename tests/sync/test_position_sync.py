@@ -2188,3 +2188,323 @@ async def test_unconfirmed_and_unknown_time_logs_include_sanitized_context_diagn
         assert record["context_age_s"] >= 0
         assert record["pc_eq_ps"] is False
         assert record["renewed_this_sync"] is False
+
+
+async def test_write_context_expires_after_25_minute_ttl_and_refreshes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """同章 WriteContext 在 1500 秒内复用缓存，达到 1500 秒后惰性失效并重新拉取新上下文。"""
+    import json
+
+    import httpx
+
+    from weread_cli.account.credentials import Credentials
+    from weread_cli.sync.position_sync import PositionSync
+    from weread_cli.weread.provider import WereadProvider
+
+    book = Book("reader", "1", "书")
+    doc = ChapterDocument(book, Chapter("2", "章"), "甲乙丙丁戊己庚辛", "txt")
+    prep = prepare_document(doc.source, "txt")
+    mono = [100.0]
+    wall = [1_796_268_000.0]
+    monkeypatch.setattr("weread_cli.weread.write_context.time.time", lambda: wall[0])
+    cloud: dict[str, int | float] = {
+        "chapterUid": 2,
+        "chapterOffset": 0,
+        "updateTime": wall[0] - 120,
+        "progress": 10,
+    }
+    reader_fetches = 0
+    writes: list[dict[str, object]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal reader_fetches
+        if request.url.path == "/api/agent/gateway":
+            return httpx.Response(200, json={"bookId": "1", "book": dict(cloud)})
+        if request.url.path == "/api/skills/apikeyGet":
+            return httpx.Response(200, json={"apikey": "key"})
+        if request.url.path == "/web/login/renewal":
+            return httpx.Response(200, json={"succ": 1})
+        if request.method == "GET":
+            reader_fetches += 1
+            state = {
+                "reader": {
+                    "psvts": f"ps-gen-{reader_fetches}",
+                    "pclts": reader_fetches * 100,
+                    "bookInfo": {"bookId": "1", "version": 1},
+                    "currentChapter": {"chapterUid": 2, "chapterIdx": 1},
+                }
+            }
+            return httpx.Response(
+                200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
+            )
+        body = json.loads(request.content)
+        writes.append(body)
+        cloud.update(chapterOffset=int(body["co"]), updateTime=int(body["ct"]))
+        return httpx.Response(200, json={"succ": 1, "synckey": int(body["ct"])})
+
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="session", api_key="key"),
+        httpx.MockTransport(respond),
+        tmp_path / "cache",
+        clock=lambda: mono[0],
+    )
+    store = ProgressStore(tmp_path / "progress.sqlite3")
+    sync = PositionSync(provider, store, book, clock=lambda: wall[0])
+
+    # 1. 首次同步拉取并缓存第 1 代 WriteContext。
+    sync.record(doc, prep.anchor_from_source(1), updated_at=wall[0])
+    assert (await sync.sync()).status == "同步成功"
+    assert reader_fetches == 1
+    assert writes[0]["ps"] == "ps-gen-1"
+
+    # 2. 单调时钟推进 1499s（< 1500s）：复用已缓存的第 1 代 WriteContext，不重新拉取阅读页。
+    mono[0] += 1499.0
+    wall[0] += 1499.0
+    sync.record(doc, prep.anchor_from_source(2), updated_at=wall[0])
+    assert (await sync.sync()).status == "同步成功"
+    assert reader_fetches == 1
+    assert writes[1]["ps"] == "ps-gen-1"
+
+    # 3. 单调时钟再推进 1s（总计 1500s >= TTL）：缓存惰性失效，重新拉取第 2 代 WriteContext。
+    mono[0] += 1.0
+    wall[0] += 1.0
+    sync.record(doc, prep.anchor_from_source(3), updated_at=wall[0])
+    assert (await sync.sync()).status == "同步成功"
+    assert reader_fetches == 2
+    assert writes[2]["ps"] == "ps-gen-2"
+    assert writes[2]["pc"] != writes[1]["pc"]
+    await provider.aclose()
+
+
+async def test_readback_mismatch_invalidates_cached_context_and_recovers_next_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """confirmed + readback_mismatch 不当轮重发、保留诊断日志、立即失效缓存并在下轮同步刷新恢复。"""
+    import json
+
+    import httpx
+
+    from weread_cli.account.credentials import Credentials
+    from weread_cli.core import diagnostics
+    from weread_cli.sync.position_sync import PositionSync
+    from weread_cli.weread.provider import WereadProvider
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    assert diagnostics.configure(level="warning")
+
+    book = Book("reader", "1", "书")
+    doc = ChapterDocument(book, Chapter("2", "章"), "甲乙丙丁戊己庚辛", "txt")
+    prep = prepare_document(doc.source, "txt")
+    mono = [500.0]
+    wall = [1_796_268_000.0]
+    cloud: dict[str, int | float] = {
+        "chapterUid": 2,
+        "chapterOffset": 0,
+        "updateTime": wall[0] - 120,
+        "progress": 10,
+    }
+    reader_fetches = 0
+    writes: list[dict[str, object]] = []
+    silently_ignore_stale_ps = False
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal reader_fetches
+        if request.url.path == "/api/agent/gateway":
+            return httpx.Response(200, json={"bookId": "1", "book": dict(cloud)})
+        if request.url.path == "/api/skills/apikeyGet":
+            return httpx.Response(200, json={"apikey": "key"})
+        if request.url.path == "/web/login/renewal":
+            return httpx.Response(200, json={"succ": 1})
+        if request.method == "GET":
+            reader_fetches += 1
+            state = {
+                "reader": {
+                    "psvts": f"ps-gen-{reader_fetches}",
+                    "pclts": 0,
+                    "bookInfo": {"bookId": "1", "version": 1},
+                    "currentChapter": {"chapterUid": 2, "chapterIdx": 1},
+                }
+            }
+            return httpx.Response(
+                200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
+            )
+        body = json.loads(request.content)
+        writes.append(body)
+        if silently_ignore_stale_ps and body["ps"] == "ps-gen-1":
+            # 模拟微信读书对老化上下文静默返回 {"succ": 1} 且不落盘进度。
+            return httpx.Response(200, json={"succ": 1})
+        cloud.update(chapterOffset=int(body["co"]), updateTime=int(body["ct"]))
+        return httpx.Response(200, json={"succ": 1, "synckey": int(body["ct"])})
+
+    async def no_sleep(_: float) -> None:
+        return None
+
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="session", api_key="key"),
+        httpx.MockTransport(respond),
+        tmp_path / "cache",
+        clock=lambda: mono[0],
+    )
+    store = ProgressStore(tmp_path / "progress.sqlite3")
+    sync = PositionSync(provider, store, book, clock=lambda: wall[0], sleep=no_sleep)
+
+    # 1. 首轮正常同步，建立第 1 代 WriteContext 缓存。
+    sync.record(doc, prep.anchor_from_source(1), updated_at=wall[0])
+    assert (await sync.sync()).status == "同步成功"
+    assert reader_fetches == 1
+    assert provider.cached_write_context("1", "2") is not None
+
+    # 2. 次轮复用缓存（推进 120s），服务端静默忽略返回 {"succ": 1} -> 触发 readback_mismatch。
+    mono[0] += 120.0
+    wall[0] += 120.0
+    silently_ignore_stale_ps = True
+    sync.record(doc, prep.anchor_from_source(2), updated_at=wall[0])
+    mismatch_outcome = await sync.sync()
+    assert mismatch_outcome.notice_level == "warning"
+    assert "未重发" in mismatch_outcome.status
+    # 绝不当轮重发：本轮仅发 1 次 POST（累计 2 次）。
+    assert len(writes) == 2
+    # 写后读回未匹配后立即失效该章缓存上下文。
+    assert provider.cached_write_context("1", "2") is None
+
+    # 核查 sync.position.unconfirmed 日志仍完整保留发送前快照的 context_cached 与 context_age_s。
+    content = (tmp_path / ".local/state/weread-cli/weread.log").read_text()
+    records = [json.loads(line.split(" ", 3)[3]) for line in content.splitlines() if line.strip()]
+    unconfirmed = next(rec for rec in records if rec.get("stage") == "sync.position.unconfirmed")
+    assert unconfirmed["reason"] == "readback_mismatch"
+    assert unconfirmed["context_cached"] is True
+    assert unconfirmed["context_age_s"] == 120.0
+
+    # 3. 下一轮用户手动按 s（或继续翻页）：自动拉取第 2 代新鲜 WriteContext 后成功落盘回执。
+    wall[0] += 10.0
+    recovered = await sync.sync(manual=True)
+    assert recovered.status == "同步成功"
+    assert reader_fetches == 2
+    assert len(writes) == 3
+    assert writes[2]["ps"] == "ps-gen-2"
+    assert store.pending_position("reader", "1") is None
+    assert store.sync_receipt("reader", "1") is not None
+    await provider.aclose()
+
+
+@pytest.mark.parametrize(
+    "initial_cloud",
+    [
+        {"chapterUid": 0, "chapterOffset": 0, "progress": 0, "isStartReading": 0, "updateTime": 0},
+        {},
+    ],
+)
+async def test_unread_book_first_position_sync_writes_with_zero_percentage(
+    tmp_path: Path, initial_cloud: dict[str, int]
+) -> None:
+    """云端未读新书（chapterUid=0 或空进度对象）首次同步以 pr=0 写入并核实回执。"""
+    import json
+
+    import httpx
+
+    from weread_cli.account.credentials import Credentials
+    from weread_cli.sync.position_sync import PositionSync
+    from weread_cli.weread.provider import WereadProvider
+
+    book = Book("reader", "1", "新书")
+    doc = ChapterDocument(book, Chapter("2", "第一章"), "甲乙丙丁戊", "txt")
+    prep = prepare_document(doc.source, "txt")
+    wall = 1_796_268_000.0
+    cloud: dict[str, int | float] = dict(initial_cloud)
+    writes: list[dict[str, object]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/agent/gateway":
+            return httpx.Response(200, json={"bookId": "1", "book": dict(cloud)})
+        if request.url.path == "/api/skills/apikeyGet":
+            return httpx.Response(200, json={"apikey": "key"})
+        if request.url.path == "/web/login/renewal":
+            return httpx.Response(200, json={"succ": 1})
+        if request.method == "GET":
+            state = {
+                "reader": {
+                    "psvts": "ps-unread-1",
+                    "pclts": 0,
+                    "bookInfo": {"bookId": "1", "version": 1},
+                    "currentChapter": {"chapterUid": 2, "chapterIdx": 1},
+                }
+            }
+            return httpx.Response(
+                200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
+            )
+        body = json.loads(request.content)
+        writes.append(body)
+        cloud.update(
+            chapterUid=2,
+            chapterOffset=int(body["co"]),
+            progress=int(body["pr"]),
+            updateTime=int(body["ct"]),
+        )
+        return httpx.Response(200, json={"succ": 1, "synckey": int(body["ct"])})
+
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="session", api_key="key"),
+        httpx.MockTransport(respond),
+        tmp_path / "cache",
+    )
+    store = ProgressStore(tmp_path / "progress.sqlite3")
+    sync = PositionSync(provider, store, book, clock=lambda: wall)
+    sync.record(doc, prep.anchor_from_source(2), updated_at=wall)
+
+    outcome = await sync.sync()
+    assert outcome.status == "同步成功"
+    assert outcome.notice_level == "information"
+    assert len(writes) == 1
+    assert writes[0]["pr"] == 0
+    assert writes[0]["co"] == 2
+    assert store.pending_position("reader", "1") is None
+    assert store.sync_receipt("reader", "1") is not None
+    await provider.aclose()
+
+
+async def test_cloud_chapter_without_progress_percentage_still_refuses_guess(
+    tmp_path: Path,
+) -> None:
+    """云端已有章节记录但缺少合法 progress 字段时仍拒绝猜测且不发送写回请求。"""
+    import httpx
+
+    from weread_cli.account.credentials import Credentials
+    from weread_cli.sync.position_sync import PositionSync
+    from weread_cli.weread.provider import WereadProvider
+
+    book = Book("reader", "1", "书")
+    doc = ChapterDocument(book, Chapter("2", "章"), "甲乙丙丁戊", "txt")
+    prep = prepare_document(doc.source, "txt")
+    wall = 1_796_268_000.0
+    writes = 0
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal writes
+        if request.url.path == "/api/agent/gateway":
+            return httpx.Response(
+                200,
+                json={
+                    "bookId": "1",
+                    "book": {"chapterUid": 2, "chapterOffset": 10, "updateTime": wall - 120},
+                },
+            )
+        if request.url.path == "/web/book/read":
+            writes += 1
+        raise AssertionError(f"不应触发写回或额外请求: {request.method} {request.url.path}")
+
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="session", api_key="key"),
+        httpx.MockTransport(respond),
+        tmp_path / "cache",
+    )
+    store = ProgressStore(tmp_path / "progress.sqlite3")
+    sync = PositionSync(provider, store, book, clock=lambda: wall)
+    sync.record(doc, prep.anchor_from_source(2), updated_at=wall)
+
+    outcome = await sync.sync()
+    assert outcome.notice_level == "error"
+    assert "云端缺少可沿用的实际百分比，未猜测写入。" in outcome.status
+    assert writes == 0
+    assert store.pending_position("reader", "1") is not None
+    await provider.aclose()

@@ -48,6 +48,7 @@ ReadValue = TypeVar("ReadValue")
 COVER_TITLES = frozenset({"封面", "cover"})
 PSVTS_TTL_SECONDS = 30.0
 WRITE_ACCOUNT_CHECK_TTL_SECONDS = 600.0
+WRITE_CONTEXT_TTL_SECONDS = 1500.0
 
 
 def _filter_visible_chapters(chapters: list[Chapter]) -> list[Chapter]:
@@ -197,12 +198,16 @@ class WereadProvider:
     def cached_write_context(
         self, book_id: str, chapter_uid: str, *, require_timing_token: bool = False
     ) -> WriteContext | None:
-        """读取同会话已缓存的 book_id/chapter_uid 写回上下文；require_timing_token 为真且缺少 token 时返回 None。"""
+        """读取同会话内未过期的 book_id/chapter_uid 写回上下文；超时或缺少所需 token 时返回 None。"""
         self._observe_renewal()
         entry = self._write_contexts.get((book_id, chapter_uid))
         if entry is None:
             return None
-        context, _ = entry
+        context, stored_at = entry
+        # 25 分钟单调时钟惰性过期，避免同章长停留复用老化上下文；不新增后台保活轮询。
+        if self._clock() - stored_at >= WRITE_CONTEXT_TTL_SECONDS:
+            self._write_contexts.pop((book_id, chapter_uid), None)
+            return None
         if require_timing_token and not context.token:
             return None
         return context

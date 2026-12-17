@@ -568,7 +568,7 @@ async def reading_app(
     cloud_state: dict[str, int] = {} if cloud is None else cloud
 
     async def respond(request: httpx.Request) -> httpx.Response:
-        """只接受真实只读端点，不允许上传阅读进度或时长。"""
+        """响应阅读只读端点及未读新书首次位置写回所需的最小认证与落盘端点。"""
         if on_request is not None:
             custom = on_request(request)
             if custom is not None:
@@ -578,6 +578,20 @@ async def reading_app(
             return httpx.Response(503)
         if path == "/api/userInfo":
             return httpx.Response(200, json={})
+        if path == "/api/skills/apikeyGet":
+            return httpx.Response(200, json={"apikey": "wrk-test"})
+        if path == "/web/book/read":
+            body = json.loads(request.content)
+            cloud_state.update(
+                chapterUid=next(
+                    (uid for encoded, uid in uids.items() if encoded == body.get("c")),
+                    2,
+                ),
+                chapterOffset=int(body.get("co", 0)),
+                progress=int(body.get("pr", 0)),
+                updateTime=int(body.get("ct", 0)),
+            )
+            return httpx.Response(200, json={"succ": 1, "synckey": int(body.get("ct", 0))})
         if path.startswith("/web/reader/"):
             uid = uids[path.rsplit("k", 1)[1]]
             if blocked is not None and uid == blocked[0]:
@@ -596,8 +610,8 @@ async def reading_app(
                     {
                         "reader": {
                             "psvts": "state",
-                            "bookInfo": {"bookId": "1"},
-                            "currentChapter": {"chapterUid": uid},
+                            "bookInfo": {"bookId": "1", "version": 1},
+                            "currentChapter": {"chapterUid": uid, "chapterIdx": uid - 1},
                         }
                     }
                 ),
