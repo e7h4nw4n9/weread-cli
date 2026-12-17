@@ -10,6 +10,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from weread_cli.core import upgrade
 from weread_cli.core.upgrade import (
     ReleaseAsset,
     ReleaseInfo,
@@ -313,8 +314,11 @@ def _build_tarball(archive_path: Path, files: dict[str, bytes]) -> None:
             tar.addfile(info, io.BytesIO(data))
 
 
-def test_extract_and_install_runs_install_script_and_passes_python_env(tmp_path: Path) -> None:
-    """安全解压后应执行 install.sh，并在未显式指定时透传当前 Python 3.13 基准解释器。"""
+def test_extract_and_install_runs_install_script_and_passes_python_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """安全解压后应执行 install.sh，并按探测替身或显式 env 决定 WEREAD_PYTHON 透传。"""
     marker = tmp_path / "installed.txt"
     archive = tmp_path / "weread-cli-0.2.0-macos-arm64.tar.gz"
     script = (
@@ -322,9 +326,15 @@ def test_extract_and_install_runs_install_script_and_passes_python_env(tmp_path:
     ).encode()
     _build_tarball(archive, {"weread-cli-0.2.0-macos-arm64/install.sh": script})
 
+    monkeypatch.setattr(upgrade, "_default_python313_base", lambda: "/detected/python3.13")
     extract_and_install(archive, "0.2.0", env={"PATH": "/usr/bin:/bin"})
-    assert marker.read_text(encoding="utf-8") != ""
+    assert marker.read_text(encoding="utf-8") == "/detected/python3.13"
 
+    monkeypatch.setattr(upgrade, "_default_python313_base", lambda: None)
+    extract_and_install(archive, "0.2.0", env={"PATH": "/usr/bin:/bin"})
+    assert marker.read_text(encoding="utf-8") == ""
+
+    monkeypatch.setattr(upgrade, "_default_python313_base", lambda: "/detected/python3.13")
     extract_and_install(
         archive,
         "0.2.0",

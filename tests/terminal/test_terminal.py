@@ -183,7 +183,7 @@ def test_pixeldata_fast_path_skips_identity_resize_and_scales_different_size(
         assert decoded.getpixel((0, 0)) == (10, 20, 30, 255)
 
 
-def _analyze_tgp_pty_wire(raw: bytes) -> tuple[list[tuple[str, str]], int, int, int]:
+def _analyze_tgp_pty_wire(raw: bytes) -> tuple[list[tuple[str, str]], int, int, int, set[int]]:
     """解析真实 PTY 主端字节流，检测跨流交错、UTF-8/ESC 撕裂、同步帧内插入 APC 及过早删图。"""
     from textual_image.renderable import tgp as tgp_mod
 
@@ -192,6 +192,7 @@ def _analyze_tgp_pty_wire(raw: bytes) -> tuple[list[tuple[str, str]], int, int, 
     live_images: set[int] = set()
     displayed_ids: set[int] = set()
     pending_frame_ids: set[int] = set()
+    decoded_frame_ids: set[int] = set()
     in_sync = False
     sync_frames = 0
     placements = 0
@@ -307,7 +308,9 @@ def _analyze_tgp_pty_wire(raw: bytes) -> tuple[list[tuple[str, str]], int, int, 
                 if expecting_diacritics == 0 and current_fg is not None:
                     r, g, bl = current_fg
                     msb = diacritic_to_num.get(cp, 0)
-                    pending_frame_ids.add((msb << 24) | (r << 16) | (g << 8) | bl)
+                    frame_id = (msb << 24) | (r << 16) | (g << 8) | bl
+                    pending_frame_ids.add(frame_id)
+                    decoded_frame_ids.add(frame_id)
             i += seq_len
             continue
         if state == "ESC":
@@ -361,7 +364,7 @@ def _analyze_tgp_pty_wire(raw: bytes) -> tuple[list[tuple[str, str]], int, int, 
                 continue
             i += 1
 
-    return anomalies, sync_frames, placements, deletes
+    return anomalies, sync_frames, placements, deletes, decoded_frame_ids
 
 
 def test_real_pty_tgp_single_stream_has_zero_wire_corruption_or_premature_delete(
@@ -535,6 +538,8 @@ def test_real_pty_tgp_single_stream_has_zero_wire_corruption_or_premature_delete
     f_err = os.fdopen(dup_err, "w", encoding="utf-8", buffering=1)
     try:
         with monkeypatch.context() as mp:
+            mp.setenv("TERM", "xterm-256color")
+            mp.setenv("COLORTERM", "truecolor")
             mp.setattr(sys, "__stdin__", f_in)
             mp.setattr(sys, "__stdout__", f_out)
             mp.setattr(sys, "__stderr__", f_err)
@@ -548,8 +553,11 @@ def test_real_pty_tgp_single_stream_has_zero_wire_corruption_or_premature_delete
         reader_thread.join(timeout=2.0)
         os.close(master_fd)
 
-    anomalies, sync_frames, placements, deletes = _analyze_tgp_pty_wire(bytes(captured))
+    anomalies, sync_frames, placements, deletes, decoded_frame_ids = _analyze_tgp_pty_wire(
+        bytes(captured)
+    )
     assert sync_frames >= 1
     assert placements >= 2
     assert deletes >= 1
+    assert decoded_frame_ids, "线协议解析器应解码到非空真彩图像帧 ID，避免因色彩降级造成假绿"
     assert anomalies == []
