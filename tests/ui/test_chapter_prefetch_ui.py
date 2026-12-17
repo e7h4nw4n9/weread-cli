@@ -11,8 +11,10 @@ from pathlib import Path
 import httpx
 import pytest
 from PIL import Image
-from support.ui_harness import wait_for_page
+from support.fake_timer import ManualTimerController
+from support.ui_harness import wait_for_library, wait_for_page, wait_for_workers, wait_until
 from textual.pilot import Pilot
+from textual.widgets import ListView
 from textual_image.renderable.tgp import Image as TGPRenderable
 
 from weread_cli.account.account import AccountService
@@ -152,24 +154,30 @@ async def open_book(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     scenario: PrefetchScenario,
-    *,
-    delay: float = 0.05,
-) -> AsyncIterator[tuple[WereadApp, Pilot[None]]]:
-    """隔离主目录、XDG 目录与终端能力，按 delay 设定预取防抖并打开测试书籍。"""
+) -> AsyncIterator[tuple[WereadApp, Pilot[None], ManualTimerController]]:
+    """隔离主目录、XDG 目录与终端能力，定向接管 ReaderScreen 预取定时器并打开测试书籍。"""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / ".local/share"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / ".local/state"))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / ".cache"))
     monkeypatch.setattr(terminal, "Image", TGPRenderable)
-    monkeypatch.setattr(ReaderScreen, "PREFETCH_DELAY_SECONDS", delay)
+    timers = ManualTimerController.patch_widget_timers(monkeypatch, ReaderScreen)
     app = WereadApp(
         AccountService(scenario.credentials, httpx.MockTransport(scenario.respond)), scenario.store
     )
     async with app.run_test(size=(100, 40)) as pilot:
-        await pilot.pause()
-        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        await wait_until(
+            pilot,
+            lambda: (
+                isinstance(app.screen, LibraryScreen)
+                and not app.screen.loading_books
+                and app.screen.query_one("#books", ListView).display
+            ),
+            timeout=10.0,
+            description="书架完成初始加载",
+        )
         await pilot.press("enter")
-        yield app, pilot
+        yield app, pilot, timers
 
 
 async def test_next_chapter_auto_prefetches_and_switches_from_cache_without_network(
@@ -178,10 +186,12 @@ async def test_next_chapter_auto_prefetches_and_switches_from_cache_without_netw
 ) -> None:
     """首帧就绪后自动后台预取下一章正文、样式与插图，按 ] 切章零请求命中且无离线告警。"""
     scenario = PrefetchScenario(tmp_path, ch3_mode="illustrated")
-    async with open_book(tmp_path, monkeypatch, scenario, delay=0.02) as (app, pilot):
+    async with open_book(tmp_path, monkeypatch, scenario) as (app, pilot, timers):
         first = await wait_for_page(app, pilot, chapter_uid="2")
+        await wait_until(pilot, lambda: len(timers.pending) == 1, description="挂起第 3 章预取定时")
+        assert await timers.flush(pilot) == 1
         await asyncio.wait_for(scenario.ch3_done.wait(), 5)
-        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        await wait_for_workers(app, 5)
         await pilot.pause()
 
         scenario.requests.clear()
@@ -208,22 +218,22 @@ async def test_r_key_in_graphics_screen_force_refreshes_and_preserves_anchor_and
     saved_anchor = prepare_document(doc2.source).anchor_from_source(doc2.source.index("微信读书"))
     scenario.store.save(doc2, saved_anchor, updated_at=100)
 
-    async with open_book(tmp_path, monkeypatch, scenario, delay=5.0) as (app, pilot):
+    async with open_book(tmp_path, monkeypatch, scenario) as (app, pilot, _timers):
         first = await wait_for_page(app, pilot, chapter_uid="2")
         assert first.stylesheet == ""
         assert first.reading_anchor == saved_anchor
 
         await pilot.press("+")
         await pilot.pause()
-        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        await wait_for_workers(app, 5)
         first = await wait_for_page(app, pilot, chapter_uid="2")
         await pilot.press("shift+up")
         await pilot.pause()
-        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        await wait_for_workers(app, 5)
         first = await wait_for_page(app, pilot, chapter_uid="2")
         await pilot.press("shift+right")
         await pilot.pause()
-        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        await wait_for_workers(app, 5)
         first = await wait_for_page(app, pilot, chapter_uid="2")
         assert (
             first.font_scale == 1.1
@@ -264,38 +274,50 @@ async def test_leaving_book_and_quick_switch_cancel_pending_prefetch(
     """离书返回书架或快速切章时立即取消挂起与进行中的后台预取任务。"""
     # 1. 离书返回书架：进行中且阻塞的第 3 章预取任务应被立即取消
     scenario = PrefetchScenario(tmp_path, blocked_uid="3")
-    async with open_book(tmp_path, monkeypatch, scenario, delay=0.05) as (app, pilot):
+    async with open_book(tmp_path, monkeypatch, scenario) as (app, pilot, timers):
         first = await wait_for_page(app, pilot, chapter_uid="2")
+        await wait_until(pilot, lambda: len(timers.pending) == 1, description="挂起第 3 章预取定时")
+        assert await timers.flush(pilot) == 1
         await asyncio.wait_for(scenario.blocked_started.wait(), 3)
         await pilot.press("escape")
         await asyncio.wait_for(scenario.blocked_cancelled.wait(), 3)
-        await pilot.pause()
+        await wait_for_library(app, pilot, wait_workers=False)
         assert isinstance(app.screen, LibraryScreen)
         assert first.picture.image is None
 
     # 2. 仍在防抖窗口内按 Esc 离书：挂起定时器被取消且不会为第 3 章发起请求
     scenario2 = PrefetchScenario(tmp_path / "leave-debounce", ch3_mode="illustrated")
-    async with open_book(tmp_path / "leave-debounce", monkeypatch, scenario2, delay=5.0) as (
+    async with open_book(tmp_path / "leave-debounce", monkeypatch, scenario2) as (
         app,
         pilot,
+        timers2,
     ):
         first2 = await wait_for_page(app, pilot, chapter_uid="2")
         reader = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
-        assert reader.prefetch_timer is not None
+        await wait_until(
+            pilot,
+            lambda: reader.prefetch_timer is not None and len(timers2.pending) == 1,
+            description="等待第 3 章防抖定时器挂起",
+        )
         await pilot.press("escape")
-        await pilot.pause()
+        await wait_for_library(app, pilot, wait_workers=False)
         assert isinstance(app.screen, LibraryScreen)
         assert reader.prefetch_timer is None
+        assert timers2.pending == []
+        assert await timers2.flush(pilot) == 0
         assert [item for item in scenario2.requests if item[1] == "3"] == []
         assert first2.picture.image is None
 
     # 3. 阻塞中的第 3 章预取期间按 ] 快速切章：旧预取被立即取消并顺利切入目标章
     scenario3 = PrefetchScenario(tmp_path / "switch-blocked", blocked_uid="3")
-    async with open_book(tmp_path / "switch-blocked", monkeypatch, scenario3, delay=0.05) as (
+    async with open_book(tmp_path / "switch-blocked", monkeypatch, scenario3) as (
         app,
         pilot,
+        timers3,
     ):
         first3 = await wait_for_page(app, pilot, chapter_uid="2")
+        await wait_until(pilot, lambda: len(timers3.pending) == 1, description="挂起阻塞预取定时器")
+        assert await timers3.flush(pilot) == 1
         await asyncio.wait_for(scenario3.blocked_started.wait(), 3)
         scenario3.blocked_uid = None
         await pilot.press("]")
@@ -305,24 +327,39 @@ async def test_leaving_book_and_quick_switch_cancel_pending_prefetch(
 
     # 4. 防抖窗口内按 ] / [ 快速切章：挂起预取定时器被取消且不为跳过的后续章浪费请求
     scenario4 = PrefetchScenario(tmp_path / "switch-debounce", ch3_mode="illustrated")
-    async with open_book(tmp_path / "switch-debounce", monkeypatch, scenario4, delay=1.0) as (
+    async with open_book(tmp_path / "switch-debounce", monkeypatch, scenario4) as (
         app,
         pilot,
+        timers4,
     ):
         first4 = await wait_for_page(app, pilot, chapter_uid="2")
         reader4 = next(screen for screen in app.screen_stack if isinstance(screen, ReaderScreen))
-        assert reader4.prefetch_timer is not None
+        await wait_until(
+            pilot,
+            lambda: reader4.prefetch_timer is not None and len(timers4.pending) == 1,
+            description="等待第 2 章挂起预取定时器",
+        )
+        first_timer = timers4.pending[0]
         scenario4.requests.clear()
         await pilot.press("]")
         second4 = await wait_for_page(app, pilot, chapter_uid="3", exclude=first4)
+        assert first_timer.stopped
         ch3_body_requests = [
             endpoint for endpoint, uid in scenario4.requests if uid == "3" and endpoint == "e_0"
         ]
         assert ch3_body_requests == ["e_0"]
-        assert reader4.prefetch_timer is not None
+        await wait_until(
+            pilot,
+            lambda: reader4.prefetch_timer is not None and len(timers4.pending) == 1,
+            description="等待第 3 章挂起预取定时器",
+        )
+        ch4_timer = timers4.pending[0]
         await pilot.press("[")
         await wait_for_page(app, pilot, chapter_uid="2", exclude=second4)
-        await pilot.pause(1.1)
+        assert ch4_timer.stopped
+        assert ch4_timer not in timers4.pending
+        await timers4.flush(pilot)
+        await wait_for_workers(app, 5)
         assert [item for item in scenario4.requests if item[1] == "4"] == []
 
 
@@ -334,11 +371,13 @@ async def test_prefetch_failure_stays_silent_without_logout_or_offline_flag(
 ) -> None:
     """后台预取遇 401 或网络故障时保持静默：不登出、不弹新错误/告警、不置离线缓存标记。"""
     scenario = PrefetchScenario(tmp_path, ch3_mode=failure_mode)
-    async with open_book(tmp_path, monkeypatch, scenario, delay=0.05) as (app, pilot):
+    async with open_book(tmp_path, monkeypatch, scenario) as (app, pilot, timers):
         first = await wait_for_page(app, pilot, chapter_uid="2")
+        await wait_until(pilot, lambda: len(timers.pending) == 1, description="挂起预取定时器")
         before_entries = set(app.task_entries.keys())
+        assert await timers.flush(pilot) == 1
         await asyncio.wait_for(scenario.ch3_attempted.wait(), 3)
-        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        await wait_for_workers(app, 5)
         await pilot.pause()
         assert app.screen is first
         assert not first.provider.using_cache
@@ -357,10 +396,12 @@ async def test_round_trip_cached_chapter_switches_succeed_under_eager_task_facto
     """tmp_path/monkeypatch 隔离缓存与终端；eager_task_factory 下经 []、目录与边界翻页往返切章不卡死。"""
     assert asyncio.get_running_loop().get_task_factory() is asyncio.eager_task_factory
     scenario = PrefetchScenario(tmp_path, ch3_mode="illustrated")
-    async with open_book(tmp_path, monkeypatch, scenario, delay=0.02) as (app, pilot):
+    async with open_book(tmp_path, monkeypatch, scenario) as (app, pilot, timers):
         first = await wait_for_page(app, pilot, chapter_uid="2")
+        await wait_until(pilot, lambda: len(timers.pending) == 1, description="挂起第 3 章预取定时")
+        assert await timers.flush(pilot) == 1
         await asyncio.wait_for(scenario.ch3_done.wait(), 5)
-        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        await wait_for_workers(app, 5)
         await pilot.pause()
 
         scenario.requests.clear()

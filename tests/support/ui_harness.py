@@ -9,12 +9,13 @@ from contextlib import asynccontextmanager
 from hashlib import md5
 from pathlib import Path
 from time import time
+from typing import Any
 
 import httpx
 import pytest
 from PIL import Image
 from textual.pilot import Pilot
-from textual.widgets import Static
+from textual.widgets import ListView, Static
 from textual_image.renderable.tgp import Image as TGPRenderable
 
 from support.fake_render_worker import FakeRenderWorker, RequestHook, track_fake_workers
@@ -47,6 +48,9 @@ __all__ = [
     "visible_messages",
     "wait_for_library",
     "wait_for_page",
+    "wait_for_render_settled",
+    "wait_for_workers",
+    "wait_until",
 ]
 
 _FIXTURES_DIR = Path(__file__).parents[1] / "fixtures"
@@ -353,6 +357,71 @@ class MultiChapterSyncServer:
         return httpx.Response(200, json={})
 
 
+async def wait_for_workers(app: WereadApp, timeout: float = 10.0) -> None:
+    """带超时等待 app 全部后台任务完成，替代无超时保护的裸 wait_for_complete。"""
+    await asyncio.wait_for(app.workers.wait_for_complete(), timeout=timeout)
+
+
+async def wait_until(
+    pilot: Pilot[Any],
+    predicate: Callable[[], object],
+    *,
+    timeout: float = 5.0,
+    interval: float = 0.01,
+    description: str = "",
+) -> None:
+    """在 timeout 内按 interval 轮询 predicate，超时时抛出包含诊断说明的 AssertionError。"""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not predicate():
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            detail = description or getattr(predicate, "__name__", "<predicate>")
+            raise AssertionError(f"等待条件超时（{timeout:.2f}s）：{detail}")
+        try:
+            async with asyncio.timeout(remaining):
+                await pilot.pause(min(interval, remaining))
+        except TimeoutError:
+            if predicate():
+                return
+            detail = description or getattr(predicate, "__name__", "<predicate>")
+            raise AssertionError(f"等待条件超时（{timeout:.2f}s）：{detail}") from None
+
+
+async def wait_for_render_settled(
+    screen: GraphicsScreen,
+    pilot: Pilot[Any],
+    *,
+    timeout: float = 5.0,
+    require_frame: bool = False,
+) -> None:
+    """等待图形书页完成防抖重排与渲染收口；require_frame 为真时同时校验首帧与位图已就绪。"""
+
+    def _is_settled() -> bool:
+        """判断图形书页是否退出渲染与管线忙碌状态并生成有效页表。"""
+        if screen.rendering or screen._pipeline_busy or screen.session.page_map is None:
+            return False
+        return not (
+            require_frame and (screen.displayed_frame is None or screen.picture.image is None)
+        )
+
+    await wait_until(
+        pilot,
+        _is_settled,
+        timeout=timeout,
+        description="图形书页重排与渲染收口",
+    )
+
+
+def _is_library_loaded(app: WereadApp) -> bool:
+    """判断应用已进入书架且初始书单加载（含空书架或离线错误态）已收口。"""
+    if not isinstance(app.screen, LibraryScreen) or app.screen.loading_books:
+        return False
+    shelf = app.screen.query_one("#books", ListView)
+    state = app.screen.query_one("#library-state", Static)
+    return shelf.display or state.display
+
+
 async def wait_for_page(
     app: WereadApp,
     pilot: Pilot[None],
@@ -397,13 +466,17 @@ async def wait_for_library(
     timeout: float = 5.0,
 ) -> LibraryScreen:
     """等待 app/pilot 返回书架屏幕；wait_workers 为真时同步等待后台任务完成。"""
-    async with asyncio.timeout(timeout):
-        while not isinstance(app.screen, LibraryScreen):
-            await pilot.pause(0.02)
+    await wait_until(
+        pilot,
+        lambda: isinstance(app.screen, LibraryScreen),
+        timeout=timeout,
+        interval=0.02,
+        description="返回书架屏幕",
+    )
     library = app.screen
     assert isinstance(library, LibraryScreen)
     if wait_workers:
-        await asyncio.wait_for(app.workers.wait_for_complete(), timeout)
+        await wait_for_workers(app, timeout)
     return library
 
 
@@ -452,7 +525,12 @@ async def sync_app(
         quit_sync_timeout=quit_sync_timeout,
     )
     async with app.run_test(size=(100, 40)) as pilot:
-        await pilot.pause()
+        await wait_until(
+            pilot,
+            lambda: _is_library_loaded(app),
+            timeout=10.0,
+            description="书架完成初始加载",
+        )
         yield app, pilot, store
 
 
@@ -547,6 +625,11 @@ async def reading_app(
         quit_sync_timeout=quit_sync_timeout,
     )
     async with app.run_test(size=(100, 40)) as pilot:
-        await pilot.pause()
+        await wait_until(
+            pilot,
+            lambda: _is_library_loaded(app),
+            timeout=10.0,
+            description="书架完成初始加载",
+        )
         await pilot.press("enter")
         yield app, pilot, store
