@@ -132,12 +132,20 @@ async def test_single_page_normal_mode_guards_and_cursor_navigation(tmp_path: Pa
         Book("reader", "1", "测试书"), Chapter("2", "第一章"), text_source, "epub"
     )
     worker = FakeRenderWorker(on_request=hold_paginate)
+    copied: list[str] = []
+
+    def fake_clipboard(text: str) -> ClipboardResult:
+        """隔离宿主机剪贴板并记录意外复制调用，避免依赖外部 pbcopy 环境。"""
+        copied.append(text)
+        return ClipboardResult(ok=True, method="pbcopy")
+
     app2 = _RecordingApp()
     async with app2.run_test(size=(80, 26)) as pilot:
         screen = GraphicsScreen(
             provider,
             doc,
             TerminalCapabilities(8, 16, True, "#ffffff", "#1e1e2e"),
+            callbacks=GraphicsCallbacks(write_clipboard=fake_clipboard),
             render=GraphicsRenderOptions(worker=worker),
         )
         await app2.push_screen(screen)
@@ -201,13 +209,15 @@ async def test_single_page_normal_mode_guards_and_cursor_navigation(tmp_path: Pa
         await pilot.pause()
         assert screen.selection.cursor_glyph.text == "辰"
 
-        # 激活态下未绑定按键被吞掉，不触发翻页、目录、切章、注释或帮助。
-        await pilot.press("space", "t", "[", "]", "c", "?", "r", "y")
+        # 激活态下未绑定按键被吞掉，不触发翻页、目录、切章、注释、帮助或挂起操作符前缀。
+        await pilot.press("space", "t", "[", "]", "c", "?", "r")
         await pilot.pause()
         assert app2.screen is screen
         assert screen.current_page == 0
         assert not screen.hint_active
         assert screen.selection_active
+        assert not screen.selection_input.has_pending
+        assert copied == []
 
         # 持续向下与向右抵达当前单页末尾后严格钳制，不触发自动翻到下一页。
         assert screen.selection.snapshot is not None
@@ -219,6 +229,7 @@ async def test_single_page_normal_mode_guards_and_cursor_navigation(tmp_path: Pa
         await pilot.pause()
         assert screen.current_page == 0
         assert screen.selection.cursor_index == last_index
+        assert copied == []
         await pilot.press("l", "right", "j", "down")
         await pilot.pause()
         assert screen.current_page == 0
