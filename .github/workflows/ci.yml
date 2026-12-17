@@ -25,6 +25,7 @@ jobs:
       - name: 安装 uv
         uses: astral-sh/setup-uv@v5
         with:
+          version: "0.12.18"
           enable-cache: true
 
       - name: 同步开发依赖（Python 3.13）
@@ -41,6 +42,16 @@ jobs:
       - name: 运行跨平台单元测试
         run: .venv/bin/pytest -q -m "not macos_native"
 
+      - name: 运行核心异步界面套件慢调度压测
+        env:
+          WEREAD_TEST_STRESS_THREAD_DELAY_MS: "2"
+        run: |
+          .venv/bin/pytest -q \
+            tests/ui/test_session_recovery.py \
+            tests/ui/test_exit_sync_queue_ui.py \
+            tests/ui/test_login_ui.py \
+            tests/ui/test_home.py
+
   verify-macos-native:
     name: 原生排版与平台专项测试 (macOS 15 ARM64)
     runs-on: macos-15
@@ -52,9 +63,12 @@ jobs:
       - name: 安装 uv
         uses: astral-sh/setup-uv@v5
         with:
+          version: "0.12.18"
           enable-cache: true
 
       - name: 安装 Pango 与 Python 3.13 并预热字体缓存
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
         run: |
           brew install pango python@3.13
           fc-cache -f || true
@@ -62,7 +76,16 @@ jobs:
       - name: 同步开发依赖（Python 3.13）
         run: uv sync --locked --dev --python /opt/homebrew/opt/python@3.13/bin/python3.13
 
-      - name: 运行 macOS 原生专项测试
+      - name: 运行全量单元测试（main 推送与 Release PR）
+        if: >-
+          (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+          (github.event_name == 'pull_request' && startsWith(github.head_ref, 'release-please--branches--main'))
+        run: .venv/bin/pytest -q
+
+      - name: 运行 macOS 原生专项测试（普通 PR）
+        if: >-
+          !((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+            (github.event_name == 'pull_request' && startsWith(github.head_ref, 'release-please--branches--main')))
         run: .venv/bin/pytest -q -m macos_native
 
   detect-bundle-changes:
@@ -90,7 +113,9 @@ jobs:
             exit 0
           fi
 
-          if git diff --name-only "${BASE_SHA}...HEAD" | grep -Eq '^(pyproject\.toml|uv\.lock|LICENSE)$|^(scripts/|\.github/workflows/)'; then
+          CHANGED_FILES="$(git diff --name-only "${BASE_SHA}...HEAD")"
+          BUNDLE_PATTERN='^(pyproject\.toml|uv\.lock|LICENSE|README\.md|release-please-config\.json|\.release-please-manifest\.json)$|^(scripts/|\.github/workflows/|tests/packaging/)|^src/weread_cli/(__main__\.py|cli\.py|rendering/native_check\.py|rendering/graphics_render\.py|terminal/startup\.py|core/upgrade\.py|core/paths\.py|core/models\.py|core/positions\.py|storage/progress\.py)$'
+          if grep -Eq "${BUNDLE_PATTERN}" <<< "${CHANGED_FILES}"; then
             echo "run_bundle=true" >> "${GITHUB_OUTPUT}"
           else
             echo "run_bundle=false" >> "${GITHUB_OUTPUT}"
@@ -109,9 +134,12 @@ jobs:
       - name: 安装 uv
         uses: astral-sh/setup-uv@v5
         with:
+          version: "0.12.18"
           enable-cache: true
 
       - name: 安装 Pango 与 Python 3.13 并预热字体缓存
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
         run: |
           brew install pango python@3.13
           fc-cache -f || true

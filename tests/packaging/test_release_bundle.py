@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -13,8 +14,10 @@ import tarfile
 import textwrap
 import zipfile
 from pathlib import Path
+from typing import Any
 
 import pytest
+import yaml  # type: ignore[import-untyped]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = str(REPO_ROOT / "scripts")
@@ -274,6 +277,8 @@ def test_install_and_uninstall_scripts_end_to_end_offline(tmp_path: Path) -> Non
         "HOME": str(fake_home),
         "WEREAD_PYTHON": sys.executable,
     }
+    # 移除宿主机可能注入的 PYTHONPATH，避免隔离 venv 中的离线安装入口加载到外部源码目录
+    env.pop("PYTHONPATH", None)
 
     # 1. 篡改 wheel 字节必须导致 install.sh 失败
     tampered_dir = tmp_path / "tampered"
@@ -419,7 +424,7 @@ def _run_check_pr_script(
     script = _extract_check_pr_script(workflow_text)
 
     fake_bin = tmp_path / "bin"
-    fake_bin.mkdir(exist_ok=True)
+    fake_bin.mkdir(parents=True, exist_ok=True)
     gh_args_log = tmp_path / "gh_args.json"
     gh_payload = tmp_path / "gh_stdout.json"
     gh_payload.write_text(gh_stdout, encoding="utf-8")
@@ -587,3 +592,792 @@ def test_release_workflow_check_pr_fails_loudly_on_multiple_candidate_branches(
     assert result.returncode != 0
     assert "多个" in result.stderr
     assert outputs == {}
+
+
+def _load_workflow(filename: str) -> dict[str, Any]:
+    """解析 .github/workflows 下的 YAML 文件并返回顶层映射。"""
+    workflow_path = REPO_ROOT / ".github" / "workflows" / filename
+    loaded = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+    assert isinstance(loaded, dict), f"{filename} 顶层必须是 YAML 映射"
+    return loaded
+
+
+def _workflow_jobs(workflow: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """提取工作流中的 jobs 映射并校验结构类型。"""
+    jobs = workflow.get("jobs")
+    assert isinstance(jobs, dict), "工作流缺少有效的 jobs 映射"
+    result: dict[str, dict[str, Any]] = {}
+    for job_id, job_data in jobs.items():
+        assert isinstance(job_id, str) and isinstance(job_data, dict)
+        result[job_id] = job_data
+    return result
+
+
+def _job_steps(job: dict[str, Any]) -> list[dict[str, Any]]:
+    """提取单个作业中的 steps 列表并校验元素为映射。"""
+    steps = job.get("steps")
+    assert isinstance(steps, list), "作业缺少有效的 steps 列表"
+    result: list[dict[str, Any]] = []
+    for step in steps:
+        assert isinstance(step, dict)
+        result.append(step)
+    return result
+
+
+def _effective_step_env(
+    workflow: dict[str, Any],
+    job: dict[str, Any],
+    step: dict[str, Any],
+) -> dict[str, str]:
+    """合并工作流、作业与步骤三级 env，返回字符串键值字典。"""
+    merged: dict[str, str] = {}
+    for scope in (workflow, job, step):
+        raw_env = scope.get("env")
+        if isinstance(raw_env, dict):
+            for key, value in raw_env.items():
+                merged[str(key)] = str(value)
+    return merged
+
+
+def _parse_semver_tuple(version: str) -> tuple[int, int, int]:
+    """将形如 '0.12.18' 的版本号解析为三元组，便于比较最低兼容版本。"""
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", version.strip())
+    assert match is not None, f"无效的 uv 版本号：{version!r}"
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+def test_workflows_pin_consistent_uv_version_and_enable_cache() -> None:
+    """ci.yml 与 release.yml 中所有 setup-uv@v5 必须锁定一致版本（>=0.12.18）并开启缓存，且 resolve-target 使用 uv 调度 Python 3.13。"""
+    pinned_versions: set[str] = set()
+    uv_step_count = 0
+
+    for filename in ("ci.yml", "release.yml"):
+        workflow = _load_workflow(filename)
+        for job_id, job in _workflow_jobs(workflow).items():
+            for step in _job_steps(job):
+                uses = step.get("uses")
+                if not isinstance(uses, str) or not uses.startswith("astral-sh/setup-uv@"):
+                    continue
+                uv_step_count += 1
+                assert uses == "astral-sh/setup-uv@v5", f"{filename}:{job_id} 应使用 setup-uv@v5"
+                with_cfg = step.get("with")
+                assert isinstance(with_cfg, dict), f"{filename}:{job_id} setup-uv 缺少 with 配置"
+                version = with_cfg.get("version")
+                assert isinstance(version, str) and version.strip(), (
+                    f"{filename}:{job_id} setup-uv 必须显式锁定 version"
+                )
+                assert _parse_semver_tuple(version) >= (0, 12, 18), (
+                    f"{filename}:{job_id} uv 版本 {version} 不兼容 uv.lock revision 5"
+                )
+                assert with_cfg.get("enable-cache") is True, (
+                    f"{filename}:{job_id} setup-uv 必须开启 enable-cache: true"
+                )
+                pinned_versions.add(version.strip())
+
+    assert uv_step_count >= 7
+    assert len(pinned_versions) == 1, f"跨工作流 uv 锁定版本不一致：{pinned_versions}"
+
+    release_workflow = _load_workflow("release.yml")
+    resolve_steps = _job_steps(_workflow_jobs(release_workflow)["resolve-target"])
+    assert any(
+        isinstance(step.get("uses"), str) and step["uses"] == "astral-sh/setup-uv@v5"
+        for step in resolve_steps
+    ), "resolve-target 必须安装锁定版本的 uv"
+    target_step = next((step for step in resolve_steps if step.get("id") == "target"), None)
+    assert target_step is not None, "resolve-target 缺少 id: target 步骤"
+    target_run = str(target_step.get("run", ""))
+    assert "uv run --no-project --python 3.13" in target_run, (
+        "resolve-target 必须通过 uv run --no-project --python 3.13 执行脚本，避免系统 Python 3.12 漂移"
+    )
+
+
+def test_workflows_disable_homebrew_auto_update() -> None:
+    """ci.yml 与 release.yml 中所有 brew install 步骤均必须禁用 Homebrew 自动更新。"""
+    brew_steps = 0
+    for filename in ("ci.yml", "release.yml"):
+        workflow = _load_workflow(filename)
+        for job_id, job in _workflow_jobs(workflow).items():
+            for step in _job_steps(job):
+                run_cmd = str(step.get("run", ""))
+                if "brew install" not in run_cmd:
+                    continue
+                brew_steps += 1
+                env = _effective_step_env(workflow, job, step)
+                assert env.get("HOMEBREW_NO_AUTO_UPDATE") == "1", (
+                    f"{filename}:{job_id} 的 brew install 步骤必须设置 HOMEBREW_NO_AUTO_UPDATE='1'"
+                )
+
+    assert brew_steps >= 3
+
+
+def test_ci_workflow_macos_dual_track_and_no_release_commit_skip() -> None:
+    """ci.yml 在普通 PR 跑 macOS 原生快检，在 main 推送或 Release PR 跑全量单测，且不做发布提交跳过特判。"""
+    workflow_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "chore(main): release" not in workflow_text
+
+    workflow = _load_workflow("ci.yml")
+    macos_job = _workflow_jobs(workflow)["verify-macos-native"]
+    assert macos_job.get("runs-on") == "macos-15"
+    assert "if" not in macos_job, "verify-macos-native 不得通过作业级 if 跳过发布提交"
+
+    steps = _job_steps(macos_job)
+    full_step = next(
+        (
+            step
+            for step in steps
+            if ".venv/bin/pytest -q" in str(step.get("run", ""))
+            and "-m macos_native" not in str(step.get("run", ""))
+        ),
+        None,
+    )
+    native_step = next(
+        (
+            step
+            for step in steps
+            if ".venv/bin/pytest -q -m macos_native" in str(step.get("run", ""))
+        ),
+        None,
+    )
+    assert full_step is not None, "verify-macos-native 缺少全量 pytest -q 步骤"
+    assert native_step is not None, "verify-macos-native 缺少普通 PR 原生专项测试步骤"
+
+    full_if = str(full_step.get("if", ""))
+    native_if = str(native_step.get("if", ""))
+    assert "github.event_name == 'push'" in full_if
+    assert "github.ref == 'refs/heads/main'" in full_if
+    assert "github.event_name == 'pull_request'" in full_if
+    assert "startsWith(github.head_ref, 'release-please--branches--main')" in full_if
+    assert native_if.strip().startswith("!")
+    assert "release-please--branches--main" in native_if
+
+
+def test_ci_workflow_ubuntu_stress_tests_core_async_ui_suites() -> None:
+    """ci.yml 的 Ubuntu 跨平台作业必须以 2ms 线程池延迟压测核心异步界面套件。"""
+    workflow = _load_workflow("ci.yml")
+    ubuntu_job = _workflow_jobs(workflow)["verify-cross-platform"]
+    assert ubuntu_job.get("runs-on") == "ubuntu-latest"
+
+    stress_steps = [
+        step
+        for step in _job_steps(ubuntu_job)
+        if _effective_step_env(workflow, ubuntu_job, step).get("WEREAD_TEST_STRESS_THREAD_DELAY_MS")
+        == "2"
+        or "WEREAD_TEST_STRESS_THREAD_DELAY_MS=2" in str(step.get("run", ""))
+    ]
+    assert len(stress_steps) == 1, "verify-cross-platform 必须包含慢调度压测步骤"
+    run_cmd = str(stress_steps[0].get("run", ""))
+    assert ".venv/bin/pytest -q" in run_cmd
+    for suite in (
+        "tests/ui/test_session_recovery.py",
+        "tests/ui/test_exit_sync_queue_ui.py",
+        "tests/ui/test_login_ui.py",
+        "tests/ui/test_home.py",
+    ):
+        assert suite in run_cmd, f"慢调度压测缺少核心异步套件：{suite}"
+
+
+def _run_detect_bundle_changes_script(
+    tmp_path: Path,
+    *,
+    event_name: str,
+    changed_files: list[str] | None = None,
+    git_exit_code: int = 0,
+) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
+    """在隔离环境和伪造 git 下执行 ci.yml 的 detect-bundle-changes 判定脚本。"""
+    workflow = _load_workflow("ci.yml")
+    detect_job = _workflow_jobs(workflow)["detect-bundle-changes"]
+    check_step = next(
+        (step for step in _job_steps(detect_job) if step.get("id") == "check"),
+        None,
+    )
+    assert check_step is not None, "detect-bundle-changes 缺少 id: check 步骤"
+    script = str(check_step.get("run", ""))
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir(parents=True, exist_ok=True)
+    diff_stdout_file = tmp_path / "git_diff_stdout.txt"
+    diff_stdout_file.write_text(
+        "\n".join(changed_files or []) + ("\n" if changed_files else ""), encoding="utf-8"
+    )
+
+    fake_git = fake_bin / "git"
+    if git_exit_code != 0:
+        fake_git.write_text(
+            f"#!/bin/sh\necho 'fatal: bad revision' >&2\nexit {git_exit_code}\n",
+            encoding="utf-8",
+        )
+    else:
+        fake_git.write_text(
+            f"#!/bin/sh\ncat '{diff_stdout_file}'\n",
+            encoding="utf-8",
+        )
+    fake_git.chmod(fake_git.stat().st_mode | stat.S_IXUSR)
+
+    output_file = tmp_path / "github_output.txt"
+    output_file.write_text("", encoding="utf-8")
+
+    env = os.environ.copy()
+    env.update(
+        {
+            "PATH": f"{fake_bin}{os.pathsep}{env.get('PATH', '')}",
+            "GITHUB_OUTPUT": str(output_file),
+            "EVENT_NAME": event_name,
+            "BASE_SHA": "0000000000000000000000000000000000000000",
+        }
+    )
+
+    result = subprocess.run(
+        ["bash", "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    outputs: dict[str, str] = {}
+    for line in output_file.read_text(encoding="utf-8").splitlines():
+        if "=" in line:
+            key, value = line.split("=", maxsplit=1)
+            outputs[key] = value
+    return result, outputs
+
+
+def test_ci_detect_bundle_changes_covers_coupled_paths_and_fails_loudly_on_git_error(
+    tmp_path: Path,
+) -> None:
+    """detect-bundle-changes 必须覆盖全部强耦合路径、过滤无关路径，且 git diff 报错时不得静默吞错。"""
+    workflow = _load_workflow("ci.yml")
+    detect_job = _workflow_jobs(workflow)["detect-bundle-changes"]
+    check_step = next(step for step in _job_steps(detect_job) if step.get("id") == "check")
+    check_script = str(check_step.get("run", ""))
+    assert not re.search(r"if\s+git\s+diff\b.*\|", check_script), (
+        "detect-bundle-changes 禁止使用 `if git diff ... | grep` 管道以免静默吞掉 git 报错"
+    )
+
+    # 1. push 事件始终触发
+    push_result, push_outputs = _run_detect_bundle_changes_script(
+        tmp_path / "push", event_name="push"
+    )
+    assert push_result.returncode == 0, push_result.stderr
+    assert push_outputs == {"run_bundle": "true"}
+
+    # 2. 所有与离线归档打包/安装/原生依赖校验/入口/升级迁移强耦合的路径均必须触发
+    coupled_paths = [
+        "pyproject.toml",
+        "uv.lock",
+        "LICENSE",
+        "README.md",
+        "release-please-config.json",
+        ".release-please-manifest.json",
+        "scripts/build_release_bundle.py",
+        ".github/workflows/ci.yml",
+        "tests/packaging/test_release_bundle.py",
+        "src/weread_cli/__main__.py",
+        "src/weread_cli/cli.py",
+        "src/weread_cli/rendering/native_check.py",
+        "src/weread_cli/rendering/graphics_render.py",
+        "src/weread_cli/terminal/startup.py",
+        "src/weread_cli/core/upgrade.py",
+        "src/weread_cli/core/paths.py",
+        "src/weread_cli/core/models.py",
+        "src/weread_cli/core/positions.py",
+        "src/weread_cli/storage/progress.py",
+    ]
+    for index, rel_path in enumerate(coupled_paths):
+        run_dir = tmp_path / f"coupled_{index}"
+        run_dir.mkdir()
+        result, outputs = _run_detect_bundle_changes_script(
+            run_dir, event_name="pull_request", changed_files=[rel_path]
+        )
+        assert result.returncode == 0, f"{rel_path}: {result.stderr}"
+        assert outputs == {"run_bundle": "true"}, f"强耦合路径未触发离线归档验证：{rel_path}"
+
+    # 3. 无关路径不触发
+    unrelated_dir = tmp_path / "unrelated"
+    unrelated_dir.mkdir()
+    unrelated_result, unrelated_outputs = _run_detect_bundle_changes_script(
+        unrelated_dir,
+        event_name="pull_request",
+        changed_files=[
+            "src/weread_cli/ui/home.py",
+            "docs/adr/0019-render-worker-seam-and-native-test-boundary.md",
+        ],
+    )
+    assert unrelated_result.returncode == 0, unrelated_result.stderr
+    assert unrelated_outputs == {"run_bundle": "false"}
+
+    # 4. git diff 失败时必须非零退出，不得静默输出 run_bundle=false
+    error_dir = tmp_path / "git_error"
+    error_dir.mkdir()
+    error_result, error_outputs = _run_detect_bundle_changes_script(
+        error_dir, event_name="pull_request", git_exit_code=128
+    )
+    assert error_result.returncode != 0
+    assert error_outputs == {}
+
+
+def test_release_workflow_verifies_release_pr_in_isolated_readonly_job() -> None:
+    """release.yml 必须保持零自定义密钥与最小权限隔离，在独立只读作业 verify-release-pr 中校验 Release PR。"""
+    workflow_text = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "secrets." not in workflow_text, (
+        "发版工作流必须保持零外部密钥模式（仅用内置 github.token）"
+    )
+
+    workflow = _load_workflow("release.yml")
+    jobs = _workflow_jobs(workflow)
+
+    # 1. 写权限 release-please 仅输出待检 PR 状态，不执行应用依赖同步或测试
+    rp_job = jobs["release-please"]
+    rp_outputs = rp_job.get("outputs")
+    assert isinstance(rp_outputs, dict)
+    assert rp_outputs.get("pr_exists") == "${{ steps.check_pr.outputs.exists }}"
+    assert rp_outputs.get("pr_branch") == "${{ steps.check_pr.outputs.branch }}"
+    rp_runs = "\n".join(str(step.get("run", "")) for step in _job_steps(rp_job))
+    assert "uv sync" not in rp_runs, "写权限 release-please 作业禁止直接安装项目依赖或运行测试"
+    assert "pytest" not in rp_runs
+
+    # 2. 独立只读下游作业 verify-release-pr 执行完整静态/类型检查与跨平台单测
+    assert "verify-release-pr" in jobs, "release.yml 缺少独立只读下游作业 verify-release-pr"
+    verify_job = jobs["verify-release-pr"]
+    assert verify_job.get("needs") == "release-please" or verify_job.get("needs") == [
+        "release-please"
+    ]
+    verify_if = str(verify_job.get("if", ""))
+    assert "needs.release-please.result == 'success'" in verify_if
+    assert "needs.release-please.outputs.pr_exists == 'true'" in verify_if
+    assert verify_job.get("runs-on") == "ubuntu-latest"
+    assert verify_job.get("permissions") == {"contents": "read"}, (
+        "verify-release-pr 必须严格限定为 contents: read 只读权限"
+    )
+
+    verify_steps = _job_steps(verify_job)
+    checkout_step = next(
+        (
+            step
+            for step in verify_steps
+            if str(step.get("uses", "")).startswith("actions/checkout@")
+        ),
+        None,
+    )
+    assert checkout_step is not None
+    checkout_with = checkout_step.get("with")
+    assert isinstance(checkout_with, dict)
+    assert checkout_with.get("ref") == "${{ needs.release-please.outputs.pr_branch }}"
+
+    verify_runs = "\n".join(str(step.get("run", "")) for step in verify_steps)
+    for expected_cmd in (
+        "uv sync --locked --dev --python 3.13",
+        ".venv/bin/ruff check .",
+        ".venv/bin/ruff format --check .",
+        ".venv/bin/mypy",
+        '.venv/bin/pytest -q -m "not macos_native"',
+    ):
+        assert expected_cmd in verify_runs, f"verify-release-pr 缺少校验命令：{expected_cmd}"
+
+
+def _extract_embedded_python_script(step_run: str) -> str:
+    """从步骤的 run 脚本中提取 heredoc 内嵌 Python 源码。"""
+    match = re.search(
+        r"(?:python3|python)\s+-\s+<<'PY'\n(.*?)\n[ \t]*PY\b",
+        step_run,
+        flags=re.DOTALL,
+    )
+    assert match is not None, "步骤缺少内嵌 Python heredoc 脚本"
+    return textwrap.dedent(match.group(1))
+
+
+def _run_upload_draft_assets_script(
+    tmp_path: Path,
+    *,
+    release_payload: dict[str, Any],
+    existing_assets: list[dict[str, Any]] | None = None,
+    curl_exit_code: int = 0,
+    patch_response_tag: str | None = None,
+) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]]]:
+    """在隔离环境和伪造 gh/curl 下执行 upload-draft-assets 的内嵌 Python 上传与写回脚本。"""
+    workflow = _load_workflow("release.yml")
+    upload_job = _workflow_jobs(workflow)["upload-draft-assets"]
+    upload_step = next(
+        (step for step in _job_steps(upload_job) if "sha256sum" in str(step.get("run", ""))),
+        None,
+    )
+    assert upload_step is not None, "upload-draft-assets 缺少校验上传步骤"
+    script = _extract_embedded_python_script(str(upload_step.get("run", "")))
+
+    work_dir = tmp_path / "work"
+    dist_dir = work_dir / "dist"
+    dist_dir.mkdir(parents=True, exist_ok=True)
+    archive_name = "weread-cli-0.2.0-macos-arm64.tar.gz"
+    sha_name = f"{archive_name}.sha256"
+    (dist_dir / archive_name).write_bytes(b"fake-tarball")
+    (dist_dir / sha_name).write_text(f"{'a' * 64}  {archive_name}\n", encoding="utf-8")
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir(parents=True, exist_ok=True)
+    events_log = tmp_path / "events.jsonl"
+    events_log.write_text("", encoding="utf-8")
+    state_file = tmp_path / "mock_state.json"
+    state_file.write_text(
+        json.dumps(
+            {
+                "release": release_payload,
+                "assets": existing_assets or [],
+                "patch_response_tag": patch_response_tag,
+                "curl_exit_code": curl_exit_code,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    fake_gh = fake_bin / "gh"
+    fake_gh.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        f"state = json.loads(pathlib.Path({str(state_file)!r}).read_text(encoding='utf-8'))\n"
+        f"log_path = pathlib.Path({str(events_log)!r})\n"
+        "args = sys.argv[1:]\n"
+        "method = 'GET'\n"
+        "if '--method' in args:\n"
+        "    method = args[args.index('--method') + 1]\n"
+        "endpoint = next((a for a in args if a.startswith('/repos/')), '')\n"
+        "stdin_body = sys.stdin.read() if '--input' in args else ''\n"
+        "payload = json.loads(stdin_body) if stdin_body.strip() else None\n"
+        "with log_path.open('a', encoding='utf-8') as f:\n"
+        "    f.write(json.dumps({'tool': 'gh', 'method': method, 'endpoint': endpoint, 'payload': payload}) + '\\n')\n"
+        "if method == 'GET' and endpoint.endswith('/assets?per_page=100'):\n"
+        "    print(json.dumps(state['assets']))\n"
+        "elif method == 'GET':\n"
+        "    print(json.dumps(state['release']))\n"
+        "elif method == 'DELETE':\n"
+        "    print('{}')\n"
+        "elif method == 'PATCH':\n"
+        "    resp = dict(payload or {})\n"
+        "    if state['patch_response_tag'] is not None:\n"
+        "        resp['tag_name'] = state['patch_response_tag']\n"
+        "    print(json.dumps(resp))\n",
+        encoding="utf-8",
+    )
+    fake_gh.chmod(fake_gh.stat().st_mode | stat.S_IXUSR)
+
+    fake_curl = fake_bin / "curl"
+    fake_curl.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        f"state = json.loads(pathlib.Path({str(state_file)!r}).read_text(encoding='utf-8'))\n"
+        f"log_path = pathlib.Path({str(events_log)!r})\n"
+        "args = sys.argv[1:]\n"
+        "url = args[-1] if args else ''\n"
+        "with log_path.open('a', encoding='utf-8') as f:\n"
+        "    f.write(json.dumps({'tool': 'curl', 'url': url}) + '\\n')\n"
+        "if state['curl_exit_code'] != 0:\n"
+        "    sys.stderr.write('curl: upload failed\\n')\n"
+        "    sys.exit(state['curl_exit_code'])\n",
+        encoding="utf-8",
+    )
+    fake_curl.chmod(fake_curl.stat().st_mode | stat.S_IXUSR)
+
+    env = os.environ.copy()
+    env.update(
+        {
+            "PATH": f"{fake_bin}{os.pathsep}{env.get('PATH', '')}",
+            "GH_TOKEN": "fake-token",
+            "REPO": "e7h4nw4n9/weread-cli",
+            "RELEASE_ID": "999",
+            "TARGET_TAG": "v0.2.0",
+            "TARGET_VERSION": "0.2.0",
+            "TARGET_SHA": "deadbeef1234",
+        }
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=work_dir,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    events = [
+        json.loads(line)
+        for line in events_log.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    return result, events
+
+
+def test_release_upload_draft_assets_uploads_before_patch_and_heals_failed_markers(
+    tmp_path: Path,
+) -> None:
+    """upload-draft-assets 必须先清旧资产并完成全部上传，最后一步再 PATCH 且幂等清除失败前缀与警示块。"""
+    dirty_body = (
+        "<!-- release-build-status:start -->\n"
+        "> [!CAUTION]\n"
+        "> 旧失败警示\n"
+        "<!-- release-build-status:end -->\n\n"
+        "## [0.2.0]\n\n维护者手写说明。\n\n"
+        "<!-- release-bundle-metadata:start -->\n"
+        "旧元数据\n"
+        "<!-- release-bundle-metadata:end -->"
+    )
+    draft_release = {
+        "id": 999,
+        "draft": True,
+        "tag_name": "v0.2.0",
+        "name": "[BUILD FAILED - DO NOT PUBLISH] [BUILD FAILED - DO NOT PUBLISH] weread-cli v0.2.0",
+        "body": dirty_body,
+        "upload_url": "https://uploads.github.com/repos/e7h4nw4n9/weread-cli/releases/999/assets{?name,label}",
+    }
+    existing_assets = [
+        {"id": 101, "name": "weread-cli-0.2.0-macos-arm64.tar.gz"},
+        {"id": 102, "name": "weread-cli-0.2.0-macos-arm64.tar.gz.sha256"},
+        {"id": 103, "name": "other-asset.txt"},
+    ]
+
+    # 1. 成功路径：必须先 DELETE 旧资产 -> curl 上传全部资产 -> 最后 PATCH，并自愈标题和正文
+    ok_result, ok_events = _run_upload_draft_assets_script(
+        tmp_path / "ok",
+        release_payload=draft_release,
+        existing_assets=existing_assets,
+    )
+    assert ok_result.returncode == 0, ok_result.stderr
+
+    delete_indices = [
+        idx for idx, ev in enumerate(ok_events) if ev["tool"] == "gh" and ev["method"] == "DELETE"
+    ]
+    upload_indices = [idx for idx, ev in enumerate(ok_events) if ev["tool"] == "curl"]
+    patch_indices = [
+        idx for idx, ev in enumerate(ok_events) if ev["tool"] == "gh" and ev["method"] == "PATCH"
+    ]
+    assert len(delete_indices) == 2
+    assert len(upload_indices) == 2
+    assert len(patch_indices) == 1
+    assert max(delete_indices) < min(upload_indices), "必须先删除同名旧资产再上传新资产"
+    assert max(upload_indices) < patch_indices[0], "必须完成全部资产上传后再 PATCH 更新草稿"
+
+    patch_payload = ok_events[patch_indices[0]]["payload"]
+    assert patch_payload["tag_name"] == "v0.2.0"
+    assert patch_payload["target_commitish"] == "deadbeef1234"
+    assert patch_payload["name"] == "weread-cli v0.2.0"
+    assert "[BUILD FAILED - DO NOT PUBLISH]" not in patch_payload["name"]
+    assert "<!-- release-build-status:start -->" not in patch_payload["body"]
+    assert "<!-- release-build-status:end -->" not in patch_payload["body"]
+    assert "## [0.2.0]" in patch_payload["body"]
+    assert "维护者手写说明。" in patch_payload["body"]
+    assert "<!-- release-bundle-metadata:start -->" in patch_payload["body"]
+    assert "deadbeef1234" in patch_payload["body"]
+    assert "a" * 64 in patch_payload["body"]
+
+    # 2. 上传失败路径：curl 失败后严禁执行 PATCH（避免写回成功元数据或清除失败标记）
+    fail_result, fail_events = _run_upload_draft_assets_script(
+        tmp_path / "curl_fail",
+        release_payload=draft_release,
+        existing_assets=existing_assets,
+        curl_exit_code=22,
+    )
+    assert fail_result.returncode != 0
+    assert not any(ev["tool"] == "gh" and ev["method"] == "PATCH" for ev in fail_events)
+
+    # 3. 非草稿态护栏：已公开 Release 必须立即拒绝，不得删资产、上传或 PATCH
+    published_release = {**draft_release, "draft": False}
+    pub_result, pub_events = _run_upload_draft_assets_script(
+        tmp_path / "published",
+        release_payload=published_release,
+        existing_assets=existing_assets,
+    )
+    assert pub_result.returncode != 0
+    assert len(pub_events) == 1 and pub_events[0]["method"] == "GET"
+
+    # 4. tag_name 漂移护栏：PATCH 返回的 tag_name 异常时必须报错
+    drift_result, _ = _run_upload_draft_assets_script(
+        tmp_path / "drift",
+        release_payload=draft_release,
+        existing_assets=existing_assets,
+        patch_response_tag="untagged-999",
+    )
+    assert drift_result.returncode != 0
+
+
+def _run_mark_draft_failed_script(
+    tmp_path: Path,
+    *,
+    release_payload: dict[str, Any],
+    run_url: str = "https://github.com/e7h4nw4n9/weread-cli/actions/runs/12345",
+    patch_response_tag: str | None = None,
+) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]]]:
+    """在隔离环境和伪造 gh 下执行 mark-draft-failed 的内嵌 Python 标记脚本。"""
+    workflow = _load_workflow("release.yml")
+    jobs = _workflow_jobs(workflow)
+    assert "mark-draft-failed" in jobs, "release.yml 缺少 mark-draft-failed 作业"
+    mark_job = jobs["mark-draft-failed"]
+    steps = _job_steps(mark_job)
+    mark_step = next(
+        (step for step in steps if "python3 - <<'PY'" in str(step.get("run", ""))),
+        None,
+    )
+    assert mark_step is not None, "mark-draft-failed 缺少内嵌 Python 标记步骤"
+    script = _extract_embedded_python_script(str(mark_step.get("run", "")))
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir(parents=True, exist_ok=True)
+    events_log = tmp_path / "events.jsonl"
+    events_log.write_text("", encoding="utf-8")
+    state_file = tmp_path / "mock_state.json"
+    state_file.write_text(
+        json.dumps(
+            {
+                "release": release_payload,
+                "patch_response_tag": patch_response_tag,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    fake_gh = fake_bin / "gh"
+    fake_gh.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        f"state = json.loads(pathlib.Path({str(state_file)!r}).read_text(encoding='utf-8'))\n"
+        f"log_path = pathlib.Path({str(events_log)!r})\n"
+        "args = sys.argv[1:]\n"
+        "method = 'GET'\n"
+        "if '--method' in args:\n"
+        "    method = args[args.index('--method') + 1]\n"
+        "endpoint = next((a for a in args if a.startswith('/repos/')), '')\n"
+        "stdin_body = sys.stdin.read() if '--input' in args else ''\n"
+        "payload = json.loads(stdin_body) if stdin_body.strip() else None\n"
+        "with log_path.open('a', encoding='utf-8') as f:\n"
+        "    f.write(json.dumps({'method': method, 'endpoint': endpoint, 'payload': payload}) + '\\n')\n"
+        "if method == 'GET':\n"
+        "    print(json.dumps(state['release']))\n"
+        "elif method == 'PATCH':\n"
+        "    resp = dict(payload or {})\n"
+        "    if state['patch_response_tag'] is not None:\n"
+        "        resp['tag_name'] = state['patch_response_tag']\n"
+        "    print(json.dumps(resp))\n",
+        encoding="utf-8",
+    )
+    fake_gh.chmod(fake_gh.stat().st_mode | stat.S_IXUSR)
+
+    env = os.environ.copy()
+    env.update(
+        {
+            "PATH": f"{fake_bin}{os.pathsep}{env.get('PATH', '')}",
+            "GH_TOKEN": "fake-token",
+            "REPO": "e7h4nw4n9/weread-cli",
+            "RELEASE_ID": "999",
+            "TARGET_TAG": "v0.2.0",
+            "TARGET_SHA": "deadbeef1234",
+            "RUN_URL": run_url,
+            "BUILD_RESULT": "failure",
+            "UPLOAD_RESULT": "skipped",
+        }
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    events = [
+        json.loads(line)
+        for line in events_log.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    return result, events
+
+
+def test_release_mark_draft_failed_job_contract_and_idempotent_behavior(tmp_path: Path) -> None:
+    """mark-draft-failed 必须具备严格触发条件与权限，并能幂等写入失败前缀与警示块且保护 draft 与 tag_name。"""
+    workflow = _load_workflow("release.yml")
+    jobs = _workflow_jobs(workflow)
+    assert "mark-draft-failed" in jobs, "release.yml 缺少 mark-draft-failed 作业"
+    mark_job = jobs["mark-draft-failed"]
+
+    needs = mark_job.get("needs")
+    assert isinstance(needs, list)
+    assert set(needs) == {"resolve-target", "build-and-verify", "upload-draft-assets"}
+    mark_if = str(mark_job.get("if", ""))
+    assert "!cancelled()" in mark_if
+    assert "needs.resolve-target.result == 'success'" in mark_if
+    assert "needs.build-and-verify.result == 'failure'" in mark_if
+    assert "needs.upload-draft-assets.result == 'failure'" in mark_if
+    assert mark_job.get("runs-on") == "ubuntu-latest"
+    assert mark_job.get("permissions") == {"contents": "write"}
+
+    # 1. 首次失败标注：添加单次前缀，在正文顶部插入带运行链接的警示锚点块，保留原正文与 tag_name
+    clean_draft = {
+        "id": 999,
+        "draft": True,
+        "tag_name": "v0.2.0",
+        "name": "weread-cli v0.2.0",
+        "body": "## [0.2.0]\n\n正式发布说明。",
+    }
+    first_result, first_events = _run_mark_draft_failed_script(
+        tmp_path / "first",
+        release_payload=clean_draft,
+        run_url="https://github.com/e7h4nw4n9/weread-cli/actions/runs/1001",
+    )
+    assert first_result.returncode == 0, first_result.stderr
+    assert [ev["method"] for ev in first_events] == ["GET", "PATCH"]
+    first_patch = first_events[1]["payload"]
+    assert first_patch["tag_name"] == "v0.2.0"
+    assert first_patch["target_commitish"] == "deadbeef1234"
+    assert first_patch["name"] == "[BUILD FAILED - DO NOT PUBLISH] weread-cli v0.2.0"
+    assert first_patch["body"].startswith("<!-- release-build-status:start -->")
+    assert "<!-- release-build-status:end -->" in first_patch["body"]
+    assert "https://github.com/e7h4nw4n9/weread-cli/actions/runs/1001" in first_patch["body"]
+    assert "## [0.2.0]\n\n正式发布说明。" in first_patch["body"]
+
+    # 2. 二次连续失败标注：前缀不得重复叠加，顶部警示块幂等替换为最新运行链接
+    second_draft = {
+        **clean_draft,
+        "name": first_patch["name"],
+        "body": first_patch["body"],
+    }
+    second_result, second_events = _run_mark_draft_failed_script(
+        tmp_path / "second",
+        release_payload=second_draft,
+        run_url="https://github.com/e7h4nw4n9/weread-cli/actions/runs/1002",
+    )
+    assert second_result.returncode == 0, second_result.stderr
+    second_patch = second_events[1]["payload"]
+    assert second_patch["name"] == "[BUILD FAILED - DO NOT PUBLISH] weread-cli v0.2.0"
+    assert second_patch["body"].count("<!-- release-build-status:start -->") == 1
+    assert second_patch["body"].count("<!-- release-build-status:end -->") == 1
+    assert "runs/1002" in second_patch["body"]
+    assert "runs/1001" not in second_patch["body"]
+    assert "## [0.2.0]\n\n正式发布说明。" in second_patch["body"]
+
+    # 3. 非草稿态强校验：draft != True 必须直接失败且严禁 PATCH
+    non_draft_result, non_draft_events = _run_mark_draft_failed_script(
+        tmp_path / "non_draft",
+        release_payload={**clean_draft, "draft": False},
+    )
+    assert non_draft_result.returncode != 0
+    assert [ev["method"] for ev in non_draft_events] == ["GET"]
+
+    # 4. tag_name 漂移校验：返回 tag_name 不一致必须报错
+    drift_result, _ = _run_mark_draft_failed_script(
+        tmp_path / "drift",
+        release_payload=clean_draft,
+        patch_response_tag="untagged-abc",
+    )
+    assert drift_result.returncode != 0
+
+
+def test_release_workflow_embedded_python_scripts_have_valid_syntax() -> None:
+    """release.yml 中全部内嵌 Python heredoc 脚本必须均能通过 AST 语法解析。"""
+    workflow = _load_workflow("release.yml")
+    script_count = 0
+    for job_id, job in _workflow_jobs(workflow).items():
+        for step in _job_steps(job):
+            run_cmd = str(step.get("run", ""))
+            if "<<'PY'" not in run_cmd:
+                continue
+            script = _extract_embedded_python_script(run_cmd)
+            ast.parse(script, filename=f"release.yml:{job_id}")
+            script_count += 1
+    assert script_count == 4
