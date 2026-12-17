@@ -8,6 +8,7 @@ import pytest
 from support.ui_harness import RecoveryServer, open_page, sync_app
 from textual.screen import Screen
 
+from weread_cli.account.credentials import Credentials
 from weread_cli.ui.app import WereadApp
 from weread_cli.ui.graphics_screen import GraphicsScreen
 from weread_cli.ui.library import LibraryScreen
@@ -199,6 +200,7 @@ async def test_app_shutdown_during_finish_login_does_not_fail_with_no_matches(
     """登录收尾恰逢应用开始关闭且默认屏幕节点已卸载时，不应抛出 NoMatches。"""
     apikey_entered = asyncio.Event()
     shutdown_started = asyncio.Event()
+    finish_login_done = asyncio.Event()
     default_screen_holder: list[Screen[object]] = []
 
     class ShutdownRaceServer(RecoveryServer):
@@ -218,10 +220,31 @@ async def test_app_shutdown_during_finish_login_does_not_fail_with_no_matches(
     server = ShutdownRaceServer("reader", repeat=True)
     async with sync_app(tmp_path, monkeypatch, server) as (app, pilot, _store):
         default_screen_holder.append(app.screen_stack[0])
+        original_finish_login = app.finish_login
+
+        async def tracked_finish_login(credentials: Credentials) -> None:
+            """在 finish_login 结束时发出信号，确保关闭流程不会提前取消该任务。"""
+            try:
+                await original_finish_login(credentials)
+            finally:
+                finish_login_done.set()
+
+        monkeypatch.setattr(app, "finish_login", tracked_finish_login)
         screen = await open_page(app, pilot)
         _trigger_session_expiry(server, screen)
         async with asyncio.timeout(5):
             await apikey_entered.wait()
+        original_close_messages = app._close_messages
+
+        # _close_all 卸载完默认屏幕节点后，等待 finish_login 跑完 accept_login 与关闭态守卫，
+        # 再放行 _close_messages 触发 workers.cancel_all，消除线程池调度导致的亚毫秒级取消竞态。
+        async def synchronized_close_messages(wait: bool = True) -> None:
+            """等待 finish_login 收口后再关闭消息循环，保留真实 _close_all 关闭顺序。"""
+            async with asyncio.timeout(5):
+                await finish_login_done.wait()
+            await original_close_messages(wait=wait)
+
+        monkeypatch.setattr(app, "_close_messages", synchronized_close_messages)
         shutdown_started.set()
     # 确认 accept_login 已完整保存新会话并真正经过 finish_login 的关闭态守卫，而非中途被取消。
     assert app.account.credentials.skey == "fresh-session"
