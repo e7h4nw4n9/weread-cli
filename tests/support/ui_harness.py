@@ -465,13 +465,15 @@ async def wait_for_library(
     wait_workers: bool = True,
     timeout: float = 5.0,
 ) -> LibraryScreen:
-    """等待 app/pilot 返回书架屏幕；wait_workers 为真时同步等待后台任务完成。"""
+    """等待 app/pilot 返回书架屏幕；wait_workers 为真时等待初始书单就绪并同步等待后台任务完成。"""
     await wait_until(
         pilot,
-        lambda: isinstance(app.screen, LibraryScreen),
+        (lambda: _is_library_loaded(app))
+        if wait_workers
+        else (lambda: isinstance(app.screen, LibraryScreen)),
         timeout=timeout,
         interval=0.02,
-        description="返回书架屏幕",
+        description="书架初始加载完成" if wait_workers else "返回书架屏幕",
     )
     library = app.screen
     assert isinstance(library, LibraryScreen)
