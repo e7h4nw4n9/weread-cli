@@ -219,32 +219,8 @@ def _select_target_pages(
         return fallback
 
     page = int(matched["page"])
-    if columns == 2:
-        return spread_pages_for_index(page, page_count, columns)
-    line_id = int(matched.get("line", -1))
-    if line_id >= 0:
-        line_top = min(
-            float(span.get("top", 0.0))
-            for span in spans
-            if int(span["page"]) == page and int(span.get("line", -1)) == line_id
-        )
-    else:
-        line_top = float(matched.get("top", 0.0))
-
-    cell_height = job.get("cell_height")
-    height = int(job["height"])
-    if type(cell_height) is int and cell_height > 0 and height >= cell_height:
-        page_rows = height // cell_height
-        row = max(
-            0, min(page * page_rows + int(line_top // cell_height), (page_count - 1) * page_rows)
-        )
-        first = min(row // page_rows, page_count - 1)
-        last = min((row + page_rows - 1) // page_rows, page_count - 1)
-        return list(range(first, last + 1))
-
-    if line_top > 0 and page + 1 < page_count:
-        return [page, page + 1]
-    return [page]
+    # 单页与双页均按整页/整对开对齐展示，首帧只需栅格化目标页（或目标对开两页）。
+    return spread_pages_for_index(page, page_count, columns)
 
 
 def _require_cached_document(directory: Path, doc_token: str | None) -> _RenderedDocument:

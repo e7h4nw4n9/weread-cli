@@ -630,13 +630,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 failure("render.locate", error)
                 self.position_notice = f"无法准确恢复本地位置：{error}旧记录已保留，从章首显示。"
                 index, anchor = 0, None
-            line_top = pending.page_map.line_for(anchor).top if anchor is not None else 0.0
-            row = layout.page_to_row(
-                index,
-                line_top,
-                page_rows=area.height,
-                cell_height=self.capabilities.cell_height,
-            )
+            # 单页与双页均按包含目标锚点的整页/整对开对齐，避免窗口缩放或非页首进度恢复时跨页错位。
+            row = layout.page_to_row(index, page_rows=area.height)
             max_row = max(0, layout.spread_count(pending.page_count) - 1) * area.height
             row = max(0, min(row, max_row))
             paths = await self.pages.load_visible(pending, row, area.height, columns=layout.columns)

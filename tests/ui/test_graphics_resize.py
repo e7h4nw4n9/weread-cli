@@ -15,11 +15,16 @@ from textual.app import App
 from textual.pilot import Pilot
 
 from weread_cli.account.credentials import Credentials
+from weread_cli.core.config import ReaderConfig
 from weread_cli.core.models import Book, Chapter, ChapterDocument
+from weread_cli.reading.reading_resume import ResumePoint
+from weread_cli.reading.source_positions import prepare_document
+from weread_cli.storage.progress import ProgressStore
 from weread_cli.terminal import terminal
 from weread_cli.terminal.terminal import TerminalCapabilities
 from weread_cli.ui.app import WereadApp
 from weread_cli.ui.graphics_screen import (
+    GraphicsCallbacks,
     GraphicsRenderOptions,
     GraphicsScreen,
     GraphicsSessionOptions,
@@ -436,3 +441,160 @@ async def test_unchanged_resize_event_is_ignored_while_real_resize_preserves_let
     await _wait_workers(app, 15)
     assert screen.render_version > version_before
     assert screen.letter_spacing_scale == expected_spacing
+
+
+def _assert_whole_page_aligned(screen: GraphicsScreen) -> None:
+    """断言单页/双页视口严格对齐整页起始行，不出现跨页截断与中间空白缝。"""
+    pages = screen.pages
+    assert pages.page_rows > 0
+    assert pages.displayed_row % pages.page_rows == 0
+    assert pages.scroll_offset.y == pages.displayed_row
+    visible = list(
+        pages.visible_pages(pages.displayed_row, pages.page_rows, screen.session.page_count)
+    )
+    assert len(visible) <= pages.page_columns
+    if pages.page_columns == 1:
+        assert visible == [screen.current_page]
+
+
+async def test_resize_and_font_reflow_align_single_page_without_cross_page_split(
+    tmp_path: Path,
+) -> None:
+    """单页缩放、字号重排及双页缩窄回单页后均对齐整页，不截断跨页且保留原锚点与阅读时间。"""
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json={}))
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="session"), transport, tmp_path / "resources"
+    )
+    paragraphs = [
+        f"<p>第 {index} 段：Harry looked quickly around and spotted a large black cabinet to his "
+        "left; he shot inside it and pulled the doors to, leaving a small crack to peer through.</p>"
+        for index in range(45)
+    ]
+    document = ChapterDocument(
+        Book("reader", "1", "书"),
+        Chapter("4", "CHAPTER FOUR At Flourish and Blotts"),
+        f"<html><body>{''.join(paragraphs)}</body></html>",
+        "xhtml",
+    )
+    store = ProgressStore(tmp_path / "progress.sqlite3")
+    app = App[None]()
+    caps = TerminalCapabilities(10, 20, True)
+    async with app.run_test(size=(80, 24)) as pilot:
+        screen = GraphicsScreen(
+            provider,
+            document,
+            caps,
+            session=GraphicsSessionOptions(progress=store, reader_config=ReaderConfig()),
+            render=GraphicsRenderOptions(reflow_debounce=0.01, size_poll_interval=60.0),
+        )
+        await app.push_screen(screen)
+        await pilot.pause()
+        await _wait_workers(app, 15)
+
+        await pilot.press("l", "l")
+        await _wait_workers(app, 15)
+        expected_anchor = screen.reading_anchor
+        saved_before = store.load("reader", "1")
+        assert expected_anchor is not None and saved_before is not None
+        _assert_whole_page_aligned(screen)
+
+        # 依次放大、缩小、调整字号、拉宽至双页再缩窄回单页，每次重排后都必须整页对齐。
+        for width, height in ((100, 32), (76, 18)):
+            await pilot.resize_terminal(width, height)
+            await _wait_workers(app, 15)
+            assert screen.pages.page_columns == 1
+            _assert_whole_page_aligned(screen)
+            assert screen.reading_anchor == expected_anchor
+            assert screen.session.page_map is not None
+            assert screen.session.page_map.locate(expected_anchor) == screen.current_page
+            assert store.load("reader", "1") == saved_before
+
+        await pilot.press("plus")
+        await _wait_workers(app, 15)
+        assert screen.pages.page_columns == 1
+        _assert_whole_page_aligned(screen)
+        assert screen.reading_anchor == expected_anchor
+        assert store.load("reader", "1") == saved_before
+
+        await pilot.resize_terminal(200, 24)
+        await _wait_workers(app, 15)
+        _assert_whole_page_aligned(screen)
+        await pilot.resize_terminal(80, 20)
+        await _wait_workers(app, 15)
+        assert screen.pages.page_columns == 1
+        _assert_whole_page_aligned(screen)
+        assert screen.reading_anchor == expected_anchor
+        assert screen.session.page_map is not None
+        assert screen.session.page_map.locate(expected_anchor) == screen.current_page
+        assert store.load("reader", "1") == saved_before
+
+
+@pytest.mark.parametrize("resume_source", ["local", "cloud"])
+async def test_mid_page_resume_progress_aligns_whole_page_and_only_rasterizes_target_page(
+    tmp_path: Path,
+    resume_source: str,
+) -> None:
+    """加载落在页中的本地或云端阅读进度时，首帧应整页对齐、保留精确锚点且仅栅格化目标单页。"""
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json={}))
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="session"), transport, tmp_path / "resources"
+    )
+    paragraphs = [
+        f"<p>Paragraph {index}: Harry looked quickly around and spotted a large black cabinet to "
+        "his left; he shot inside it and pulled the doors to, leaving a small crack to peer through.</p>"
+        for index in range(45)
+    ]
+    html = f"<html><body>{''.join(paragraphs)}</body></html>"
+    document = ChapterDocument(
+        Book("reader", "1", "书"),
+        Chapter("4", "CHAPTER FOUR At Flourish and Blotts"),
+        html,
+        "xhtml",
+    )
+    prepared = prepare_document(html, "xhtml")
+    mid_anchor = prepared.anchor_from_source(html.index("Paragraph 15:"))
+    store = ProgressStore(tmp_path / "progress.sqlite3")
+    store.save(document, mid_anchor, updated_at=1000.0)
+    resume = (
+        ResumePoint(mid_anchor, 1000.0, "cloud", "已恢复云端阅读位置。")
+        if resume_source == "cloud"
+        else None
+    )
+
+    first_frame: dict[str, Any] = {}
+    app = App[None]()
+    caps = TerminalCapabilities(10, 20, True)
+    async with app.run_test(size=(80, 24)) as pilot:
+
+        def on_ready() -> None:
+            """在首帧完成上屏且邻页尚未预热前采样目标页及下一页位图存在状态。"""
+            page = screen.current_page
+            first_frame["page"] = page
+            first_frame["has_target"] = (screen.session.directory / f"page-{page}.png").is_file()
+            first_frame["has_next"] = (screen.session.directory / f"page-{page + 1}.png").exists()
+
+        screen = GraphicsScreen(
+            provider,
+            document,
+            caps,
+            session=GraphicsSessionOptions(
+                progress=store,
+                resume=resume,
+                reader_config=ReaderConfig(),
+            ),
+            callbacks=GraphicsCallbacks(reading_ready=on_ready),
+            render=GraphicsRenderOptions(reflow_debounce=0.01, size_poll_interval=60.0),
+        )
+        await app.push_screen(screen)
+        await pilot.pause()
+        await _wait_workers(app, 15)
+
+        assert screen.pages.page_columns == 1
+        assert screen.session.page_map is not None
+        # 确认锚点确实落在目标页中下部，确保本回归测试真正覆盖非页首场景。
+        assert screen.session.page_map.line_for(mid_anchor).top >= caps.cell_height
+        assert screen.session.page_map.locate(mid_anchor) == screen.current_page
+        assert screen.reading_anchor == mid_anchor
+        _assert_whole_page_aligned(screen)
+        assert first_frame["has_target"] is True
+        assert first_frame["has_next"] is False
