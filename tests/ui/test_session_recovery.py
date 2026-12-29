@@ -5,7 +5,13 @@ from pathlib import Path
 
 import httpx
 import pytest
-from support.ui_harness import RecoveryServer, open_page, sync_app
+from support.ui_harness import (
+    RecoveryServer,
+    open_page,
+    sync_app,
+    wait_for_workers,
+    wait_until,
+)
 from textual.screen import Screen
 
 from weread_cli.account.credentials import Credentials
@@ -47,44 +53,64 @@ async def test_session_recovery_preserves_position_and_has_no_login_loop(
     async with sync_app(tmp_path, monkeypatch, server) as (app, pilot, store):
         screen = await open_page(app, pilot)
         await pilot.press("l")
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         await pilot.press("shift+right")
-        await app.workers.wait_for_complete()
+        await wait_for_workers(app)
         assert screen.letter_spacing_scale == 1.2
         saved = store.load("reader", "1")
         assert saved is not None
         _trigger_session_expiry(server, screen)
-        async with asyncio.timeout(20):
-            while server.scans == 0:
-                await pilot.pause(0.02)
-            if mode == "cancel":
-                while not isinstance(app.screen, LoginScreen):
-                    await pilot.pause(0.02)
-                await pilot.press("escape")
-                await pilot.pause()
-                assert app.is_running and app.recovery is not None
-                server.cancel = False
-                await pilot.click("#login")
-            if mode == "repeat":
-                while not _repeat_recovery_settled(app):
-                    await pilot.pause(0.02)
-                assert app.account.credentials.skey == "fresh-session"
-                assert app.account.web_status == "已失效"
-                assert app.recovery is not None and server.scans == 1
-            elif mode == "different":
-                while not isinstance(app.screen, LibraryScreen) or app.recovery is not None:
-                    await pilot.pause(0.02)
-                assert app.account.credentials.vid == "other"
-            else:
-                while not (
+        await wait_until(pilot, lambda: server.scans > 0, timeout=20.0, description="触发扫码恢复")
+        if mode == "cancel":
+            await wait_until(
+                pilot,
+                lambda: isinstance(app.screen, LoginScreen),
+                timeout=20.0,
+                description="弹出扫码登录页",
+            )
+            await pilot.press("escape")
+            await wait_until(
+                pilot,
+                lambda: not isinstance(app.screen, LoginScreen),
+                timeout=5.0,
+                description="取消并关闭扫码登录页",
+            )
+            assert app.is_running and app.recovery is not None
+            server.cancel = False
+            await pilot.click("#login")
+        if mode == "repeat":
+            await wait_until(
+                pilot,
+                lambda: _repeat_recovery_settled(app),
+                timeout=20.0,
+                description="持续失效恢复收口回默认登录入口",
+            )
+            assert app.account.credentials.skey == "fresh-session"
+            assert app.account.web_status == "已失效"
+            assert app.recovery is not None and server.scans == 1
+        elif mode == "different":
+            await wait_until(
+                pilot,
+                lambda: isinstance(app.screen, LibraryScreen) and app.recovery is None,
+                timeout=20.0,
+                description="换账号恢复至书架",
+            )
+            assert app.account.credentials.vid == "other"
+        else:
+            await wait_until(
+                pilot,
+                lambda: (
                     isinstance(app.screen, GraphicsScreen)
                     and app.screen is not screen
                     and app.recovery is None
-                ):
-                    await pilot.pause(0.02)
-                assert app.screen.reading_anchor == saved.anchor
-                assert app.screen.letter_spacing_scale == 1.2
-                assert app.account.credentials.api_key == "key"
+                ),
+                timeout=20.0,
+                description="同账号恢复至原图形书页",
+            )
+            assert isinstance(app.screen, GraphicsScreen)
+            assert app.screen.reading_anchor == saved.anchor
+            assert app.screen.letter_spacing_scale == 1.2
+            assert app.account.credentials.api_key == "key"
         assert store.load("reader", "1") == saved
         assert server.scans == (2 if mode == "cancel" else 1)
 
@@ -98,14 +124,18 @@ async def test_first_load_expiry_restores_original_target(
     server.expired = True
     async with sync_app(tmp_path, monkeypatch, server) as (app, pilot, _store):
         await pilot.press("enter")
-        async with asyncio.timeout(20):
-            while not (
+        await wait_until(
+            pilot,
+            lambda: (
                 server.scans == 1
                 and isinstance(app.screen, GraphicsScreen)
                 and not app.screen.rendering
                 and app.recovery is None
-            ):
-                await pilot.pause(0.02)
+            ),
+            timeout=20.0,
+            description="首次加载失效恢复至目标章",
+        )
+        assert isinstance(app.screen, GraphicsScreen)
         assert app.screen.document.chapter.uid == "2"
         assert app.screen.resources is not None and not app.screen.resources.missing
         assert app.account.credentials.skey == "fresh-session"
@@ -146,19 +176,23 @@ async def test_normal_sync_cookie_rotation_does_not_reopen_qr(
     async with sync_app(tmp_path, monkeypatch, server) as (app, pilot, _store):
         screen = await open_page(app, pilot)
         await pilot.press("l", "s")
-        async with asyncio.timeout(15):
-            while not server.writes or any(
-                getattr(node, "syncing", False) for node in app.screen_stack
-            ):
-                await pilot.pause(0.02)
+        await wait_until(
+            pilot,
+            lambda: (
+                bool(server.writes)
+                and not any(getattr(node, "syncing", False) for node in app.screen_stack)
+            ),
+            timeout=15.0,
+            description="等待手动同步与 Cookie 轮换完成",
+        )
         assert screen.resources is not None
         for path in screen.resources.paths.values():
             path.unlink()
         screen.resources = None
         screen.start_render()
-        async with asyncio.timeout(15):
-            while screen.rendering:
-                await pilot.pause(0.02)
+        await wait_until(
+            pilot, lambda: not screen.rendering, timeout=15.0, description="等待图片重拉与重排完成"
+        )
         assert server.scans == 0 and server.renewals == 1
         assert screen.resources is not None and not screen.resources.missing
         saved = app.account.store.load().session.cookies
@@ -181,11 +215,13 @@ async def test_repeat_session_expiry_not_dropped_before_refresh(
 
         monkeypatch.setattr(app, "call_after_refresh", defer_refresh)
         _trigger_session_expiry(server, screen)
-        async with asyncio.timeout(5):
-            while server.scans == 0:
-                await pilot.pause(0.02)
-            while not _repeat_recovery_settled(app):
-                await pilot.pause(0.02)
+        await wait_until(pilot, lambda: server.scans > 0, timeout=5.0, description="触发扫码恢复")
+        await wait_until(
+            pilot,
+            lambda: _repeat_recovery_settled(app),
+            timeout=5.0,
+            description="二次失效收口回默认登录入口",
+        )
         assert len(app.screen_stack) == 1
         assert not app.recovery_loading
         assert app.account.credentials.skey == "fresh-session"

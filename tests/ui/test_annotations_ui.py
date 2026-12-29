@@ -1,6 +1,5 @@
 """图形书页下的注释端到端冒烟、跳转进度不变量接线与 Ghostty 图像释放测试。"""
 
-import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -8,8 +7,8 @@ from typing import Any
 import httpx
 import pytest
 from PIL import Image, ImageChops, ImageFont
+from support.ui_harness import wait_for_render_settled, wait_until
 from textual.app import App
-from textual.pilot import Pilot
 from textual.widgets import Static
 
 from weread_cli.account.account import AccountService
@@ -46,32 +45,6 @@ def _make_provider(tmp_path: Path) -> WereadProvider:
     return WereadProvider(Credentials(vid="reader", skey="session"), account.transport, tmp_path)
 
 
-async def _wait_for_ready(screen: GraphicsScreen, pilot: Pilot[None]) -> None:
-    """等待图形书页完成排版并显示当前帧。"""
-
-    async def ready() -> None:
-        while screen.rendering or screen.picture.image is None or screen.displayed_frame is None:
-            await pilot.pause(0.02)
-
-    await asyncio.wait_for(ready(), timeout=15)
-
-
-async def _wait_for_page_index(
-    screen: GraphicsScreen, pilot: Pilot[None], expected_page: int
-) -> None:
-    """等待图形书页完成异步视口更新并落到 expected_page。"""
-
-    async def reached() -> None:
-        while (
-            screen.rendering
-            or screen.current_page != expected_page
-            or screen.displayed_frame is None
-        ):
-            await pilot.pause(0.02)
-
-    await asyncio.wait_for(reached(), timeout=15)
-
-
 @pytest.mark.macos_native
 async def test_c_key_hint_mode_escape_cancels_and_opens_scrollable_popup_modal(
     tmp_path: Path,
@@ -90,16 +63,17 @@ async def test_c_key_hint_mode_escape_cancels_and_opens_scrollable_popup_modal(
     document = ChapterDocument(
         Book("reader", "1", "测试书"), Chapter("2", "第一章"), source, "epub"
     )
+    now = [100.0]
     app = App[None]()
     async with app.run_test(size=(90, 26)) as pilot:
         screen = GraphicsScreen(
             provider,
             document,
             TerminalCapabilities(8, 16, True),
-            session=GraphicsSessionOptions(reading_clock=ReadingClock()),
+            session=GraphicsSessionOptions(reading_clock=ReadingClock(lambda: now[0])),
         )
         await app.push_screen(screen)
-        await _wait_for_ready(screen, pilot)
+        await wait_for_render_settled(screen, pilot, timeout=15.0, require_frame=True)
 
         await pilot.press("c")
         await pilot.pause()
@@ -142,7 +116,7 @@ async def test_c_key_hint_mode_escape_cancels_and_opens_scrollable_popup_modal(
         assert "第 1 行详细注释内容" in str(modal.query_one("#annotation-content", Static).render())
         assert body.scroll_offset.y == 0
         before_activity = clock.active_at
-        await pilot.pause(0.02)
+        now[0] += 1.0
         await pilot.press("j")
         await pilot.pause()
         assert body.scroll_offset.y > 0
@@ -193,7 +167,7 @@ async def test_jump_annotation_wiring_preserves_progress_and_returns_to_origin(
             ),
         )
         await app.push_screen(screen)
-        await _wait_for_ready(screen, pilot)
+        await wait_for_render_settled(screen, pilot, timeout=15.0, require_frame=True)
         assert screen.current_page == 0
         initial_saved = store.load("reader", "1", "2")
         initial_pending = store.pending_position("reader", "1")
@@ -203,7 +177,16 @@ async def test_jump_annotation_wiring_preserves_progress_and_returns_to_origin(
         await pilot.press("c")
         await pilot.pause()
         await pilot.press("1")
-        await _wait_for_page_index(screen, pilot, 2)
+        await wait_until(
+            pilot,
+            lambda: (
+                not screen.rendering
+                and screen.current_page == 2
+                and screen.displayed_frame is not None
+            ),
+            timeout=15.0,
+            description="注释跳转至第 3 页尾注并完成展示",
+        )
         assert "可按 Ctrl+o 返回" in str(screen.query_one("#graphics-mode-status", Static).render())
         assert "可按 Ctrl+o 返回" not in str(screen.query_one("#graphics-status", Static).render())
         assert store.load("reader", "1", "2") == initial_saved
@@ -211,7 +194,16 @@ async def test_jump_annotation_wiring_preserves_progress_and_returns_to_origin(
 
         # Ctrl+o 返回原始阅读页后清空栈，且持久进度未被尾注污染。
         await pilot.press("ctrl+o")
-        await _wait_for_page_index(screen, pilot, 0)
+        await wait_until(
+            pilot,
+            lambda: (
+                not screen.rendering
+                and screen.current_page == 0
+                and screen.displayed_frame is not None
+            ),
+            timeout=15.0,
+            description="按 Ctrl+o 返回原始第 1 页并完成展示",
+        )
         assert screen.jump_stack == ()
         assert "可按 Ctrl+o 返回" not in str(
             screen.query_one("#graphics-mode-status", Static).render()
@@ -270,7 +262,7 @@ async def test_repeated_annotation_popups_do_not_leak_kitty_storage_or_evict_boo
             provider, document, TerminalCapabilities(8, 16, True, "#ffffff", "#1e1e2e")
         )
         await app.push_screen(screen)
-        await _wait_for_ready(screen, pilot)
+        await wait_for_render_settled(screen, pilot, timeout=15.0, require_frame=True)
 
         page_widget = screen.pages.images[0]
         page_image_id = getattr(
@@ -283,7 +275,11 @@ async def test_repeated_annotation_popups_do_not_leak_kitty_storage_or_evict_boo
         for cycle in range(1, 8):
             second = chr(ord("a") + (cycle - 1))
             await pilot.press("c")
-            await pilot.pause(0.03)
+            await wait_until(
+                pilot,
+                lambda: screen.hint_active and screen.pages.hint_overlay.active,
+                description=f"第 {cycle} 轮进入双字母注释选取模式",
+            )
             # 核实双字母模式按第 1 键 a 不触发删图或整页重传（零闪烁）。
             tgp_during_prefix: list[dict[str, Any]] = []
 
@@ -299,16 +295,33 @@ async def test_repeated_annotation_popups_do_not_leak_kitty_storage_or_evict_boo
 
             monkeypatch.setattr(tgp_mod, "_send_tgp_message", spy_prefix)
             await pilot.press("a")
-            await pilot.pause(0.03)
+            await wait_until(
+                pilot,
+                lambda: "a" in str(screen.query_one("#graphics-mode-status", Static).render()),
+                description=f"第 {cycle} 轮显示双字母首键前缀",
+            )
+            await pilot.pause()
             monkeypatch.setattr(tgp_mod, "_send_tgp_message", orig_receive)
             assert tgp_during_prefix == [], (
                 f"第 {cycle} 轮双字母首按触发了图像删改/重传：{tgp_during_prefix}"
             )
             await pilot.press(second)
-            await pilot.pause(0.03)
+            await wait_until(
+                pilot,
+                lambda: isinstance(app.screen, AnnotationModal),
+                description=f"第 {cycle} 轮打开注释弹窗",
+            )
             assert isinstance(app.screen, AnnotationModal)
             await pilot.press("escape")
-            await pilot.pause(0.03)
+            await wait_until(
+                pilot,
+                lambda: (
+                    app.screen_stack[-1] is screen
+                    and not screen.pages.hint_overlay.active
+                    and len(live_store) <= 3
+                ),
+                description=f"第 {cycle} 轮关闭注释弹窗并释放角标图像",
+            )
             assert app.screen_stack[-1] is screen
             assert page_image_id in live_store, (
                 f"第 {cycle} 轮关闭弹窗后当前书页图像 {page_image_id} 被终端缓存淘汰"
@@ -344,7 +357,7 @@ async def test_hint_badge_size_matches_body_font_size_and_scales_with_zoom(
             session=GraphicsSessionOptions(reading_clock=ReadingClock()),
         )
         await app.push_screen(screen)
-        await _wait_for_ready(screen, pilot)
+        await wait_for_render_settled(screen, pilot, timeout=15.0, require_frame=True)
 
         page_path = screen.session.directory / "page-0.png"
         base_font_px = round(screen.font_size)
@@ -374,7 +387,7 @@ async def test_hint_badge_size_matches_body_font_size_and_scales_with_zoom(
         # 通过 + 放大阅读字号倍率（1.0 -> 1.4），角标尺寸应随之同步放大。
         for _ in range(4):
             await pilot.press("plus")
-            await _wait_for_ready(screen, pilot)
+            await wait_for_render_settled(screen, pilot, timeout=15.0, require_frame=True)
         zoomed_in_font_px = round(screen.font_size)
         assert zoomed_in_font_px > base_font_px
 
@@ -395,7 +408,7 @@ async def test_hint_badge_size_matches_body_font_size_and_scales_with_zoom(
         # 通过 - 缩小阅读字号倍率（1.4 -> 0.8），角标尺寸应随之缩小至小于初始 1.0 倍尺寸。
         for _ in range(6):
             await pilot.press("minus")
-            await _wait_for_ready(screen, pilot)
+            await wait_for_render_settled(screen, pilot, timeout=15.0, require_frame=True)
         assert round(screen.font_size) < base_font_px
 
         await pilot.press("c")
@@ -479,7 +492,11 @@ async def test_annotation_overlay_tgp_defers_delete_until_after_refresh_and_supp
             page_width_cols=20,
             page_offsets={0: (0, 0)},
         )
-        await pilot.pause(0.05)
+        await wait_until(
+            pilot,
+            lambda: any(action == "p" for action, _ in events),
+            description="等待首次角标图像放置事件",
+        )
         first_bitmap = overlay.bitmaps[0]
         first_id = next(img_id for action, img_id in events if action == "p")
         events.clear()
@@ -497,7 +514,11 @@ async def test_annotation_overlay_tgp_defers_delete_until_after_refresh_and_supp
         )
         assert overlay.slots[0].display is True
         assert not any(action == "d" for action, _ in events)
-        await pilot.pause(0.05)
+        await wait_until(
+            pilot,
+            lambda: any(action == "d" and img_id == first_id for action, img_id in events),
+            description="等待重绘后旧角标延迟删除事件",
+        )
         placed_idx = next(idx for idx, (action, _) in enumerate(events) if action == "p")
         deleted_idx = next(
             idx
@@ -515,7 +536,11 @@ async def test_annotation_overlay_tgp_defers_delete_until_after_refresh_and_supp
         assert not overlay.active
         assert overlay.bitmaps == []
         assert not any(action == "d" for action, _ in events)
-        await pilot.pause(0.05)
+        await wait_until(
+            pilot,
+            lambda: ("d", second_id) in events,
+            description="等待退出 clear 后延迟删除角标图像",
+        )
         assert ("d", second_id) in events
 
         # 重新绘制后 clear(immediate=True)：同步立即删图（卸载收口路径）。
@@ -530,7 +555,11 @@ async def test_annotation_overlay_tgp_defers_delete_until_after_refresh_and_supp
             page_width_cols=20,
             page_offsets={0: (0, 0)},
         )
-        await pilot.pause(0.05)
+        await wait_until(
+            pilot,
+            lambda: any(action == "p" for action, _ in events),
+            description="等待重新绘制角标图像放置事件",
+        )
         third_id = next(img_id for action, img_id in events if action == "p")
         events.clear()
         overlay.clear(immediate=True)

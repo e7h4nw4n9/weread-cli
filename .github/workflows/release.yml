@@ -26,6 +26,8 @@ jobs:
       tag_name: ${{ steps.release.outputs.tag_name }}
       version: ${{ steps.release.outputs.version }}
       release_id: ${{ steps.release.outputs.id }}
+      pr_exists: ${{ steps.check_pr.outputs.exists }}
+      pr_branch: ${{ steps.check_pr.outputs.branch }}
     steps:
       - name: 运行 release-please
         id: release
@@ -140,6 +142,9 @@ jobs:
       - name: 安装 uv
         if: steps.check_pr.outputs.exists == 'true'
         uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.12.18"
+          enable-cache: true
 
       - name: 同步并校验 Release PR 中的 uv.lock 版本
         if: steps.check_pr.outputs.exists == 'true'
@@ -156,6 +161,42 @@ jobs:
             git push origin "HEAD:${PR_BRANCH}"
           fi
           uv lock --check
+
+  verify-release-pr:
+    name: 只读校验 Release PR（静态检查与跨平台单测）
+    needs: release-please
+    if: >-
+      needs.release-please.result == 'success' &&
+      needs.release-please.outputs.pr_exists == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: 检出 Release PR 分支
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release-please.outputs.pr_branch }}
+
+      - name: 安装 uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.12.18"
+          enable-cache: true
+
+      - name: 同步开发依赖（Python 3.13）
+        run: uv sync --locked --dev --python 3.13
+
+      - name: 运行 Ruff 检查与格式检查
+        run: |
+          .venv/bin/ruff check .
+          .venv/bin/ruff format --check .
+
+      - name: 运行全量 Mypy 类型检查
+        run: .venv/bin/mypy
+
+      - name: 运行跨平台单元测试
+        run: .venv/bin/pytest -q -m "not macos_native"
 
   resolve-target:
     name: 解析发布目标并校验草稿状态
@@ -188,6 +229,12 @@ jobs:
         with:
           ref: ${{ github.sha }}
 
+      - name: 安装 uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.12.18"
+          enable-cache: true
+
       - name: 定位或创建 Draft Release 并保护已公开资产
         id: target
         env:
@@ -199,7 +246,7 @@ jobs:
           RP_TAG: ${{ needs.release-please.outputs.tag_name }}
           RP_RELEASE_ID: ${{ needs.release-please.outputs.release_id }}
         run: |
-          python3 - <<'PY'
+          uv run --no-project --python 3.13 python - <<'PY'
           import json
           import os
           import re
@@ -310,9 +357,12 @@ jobs:
       - name: 安装 uv
         uses: astral-sh/setup-uv@v5
         with:
+          version: "0.12.18"
           enable-cache: true
 
       - name: 安装 Pango 与 Python 3.13 并预热字体缓存
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
         run: |
           brew install pango python@3.13
           fc-cache -f || true
@@ -409,62 +459,10 @@ jobs:
                   ["gh", "api", f"/repos/{repo}/releases/{release_id}"], text=True
               )
           )
-          if not release.get("draft"):
-              sys.exit(f"错误：Release #{release_id} 已被公开，拒绝上传或覆盖资产。")
+          if release.get("draft") is not True:
+              sys.exit(f"错误：Release #{release_id} 非草稿态（draft={release.get('draft')!r}），拒绝上传或覆盖资产。")
 
-          # 更新草稿正文中的提交 SHA 与归档校验块（支持失败重跑幂等更新）
-          marker_start = "<!-- release-bundle-metadata:start -->"
-          marker_end = "<!-- release-bundle-metadata:end -->"
-          metadata_block = (
-              f"{marker_start}\n"
-              "### 构建与校验信息\n\n"
-              f"- **提交 SHA**：`{commit_sha}`\n"
-              f"- **平台**：macOS 15+ Apple Silicon (arm64) / Python 3.13\n"
-              f"- **归档文件**：`{archive_name}`\n"
-              f"- **SHA-256**：`{sha_digest}`\n"
-              f"{marker_end}"
-          )
-          current_body = (release.get("body") or "").strip()
-          pattern = re.compile(
-              rf"{re.escape(marker_start)}.*?{re.escape(marker_end)}", re.DOTALL
-          )
-          if pattern.search(current_body):
-              updated_body = pattern.sub(metadata_block, current_body)
-          elif current_body:
-              updated_body = f"{current_body}\n\n{metadata_block}"
-          else:
-              updated_body = metadata_block
-
-          target_tag = os.environ["TARGET_TAG"]
-          patch_payload = json.dumps(
-              {
-                  "tag_name": target_tag,
-                  "target_commitish": commit_sha,
-                  "body": updated_body,
-              },
-              ensure_ascii=False,
-          )
-          patched = json.loads(
-              subprocess.check_output(
-                  [
-                      "gh",
-                      "api",
-                      "--method",
-                      "PATCH",
-                      f"/repos/{repo}/releases/{release_id}",
-                      "--input",
-                      "-",
-                  ],
-                  input=patch_payload,
-                  text=True,
-              )
-          )
-          if patched.get("tag_name") != target_tag:
-              sys.exit(
-                  f"错误：更新 Draft Release 后 tag_name 异常（期望 {target_tag}，实际 {patched.get('tag_name')}）。"
-              )
-
-          # 删除草稿内同名旧资产，保证失败重跑时安全续传
+          # 先删除草稿内同名旧资产并完成全部上传校验，确保失败时不会误改草稿标题与正文
           existing_assets = json.loads(
               subprocess.check_output(
                   ["gh", "api", f"/repos/{repo}/releases/{release_id}/assets?per_page=100"],
@@ -508,5 +506,192 @@ jobs:
                       f"@dist/{filename}",
                       f"{upload_base}?name={filename}",
                   ]
+              )
+
+          # 全部资产上传成功后，最后一步 PATCH：幂等清除失败前缀与警示块并更新构建校验元数据
+          target_tag = os.environ["TARGET_TAG"]
+          failed_prefix = "[BUILD FAILED - DO NOT PUBLISH] "
+          failed_prefix_core = failed_prefix.strip()
+          cleaned_name = (release.get("name") or "").strip()
+          while cleaned_name.startswith(failed_prefix_core):
+              cleaned_name = cleaned_name.removeprefix(failed_prefix_core).lstrip()
+          if not cleaned_name:
+              cleaned_name = f"weread-cli {target_tag}"
+
+          status_start = "<!-- release-build-status:start -->"
+          status_end = "<!-- release-build-status:end -->"
+          status_pattern = re.compile(
+              rf"{re.escape(status_start)}.*?{re.escape(status_end)}\s*",
+              re.DOTALL,
+          )
+          cleaned_body = status_pattern.sub("", release.get("body") or "").strip()
+
+          marker_start = "<!-- release-bundle-metadata:start -->"
+          marker_end = "<!-- release-bundle-metadata:end -->"
+          metadata_block = (
+              f"{marker_start}\n"
+              "### 构建与校验信息\n\n"
+              f"- **提交 SHA**：`{commit_sha}`\n"
+              f"- **平台**：macOS 15+ Apple Silicon (arm64) / Python 3.13\n"
+              f"- **归档文件**：`{archive_name}`\n"
+              f"- **SHA-256**：`{sha_digest}`\n"
+              f"{marker_end}"
+          )
+          metadata_pattern = re.compile(
+              rf"{re.escape(marker_start)}.*?{re.escape(marker_end)}", re.DOTALL
+          )
+          if metadata_pattern.search(cleaned_body):
+              updated_body = metadata_pattern.sub(lambda _: metadata_block, cleaned_body)
+          elif cleaned_body:
+              updated_body = f"{cleaned_body}\n\n{metadata_block}"
+          else:
+              updated_body = metadata_block
+
+          patch_payload = json.dumps(
+              {
+                  "tag_name": target_tag,
+                  "target_commitish": commit_sha,
+                  "name": cleaned_name,
+                  "body": updated_body,
+              },
+              ensure_ascii=False,
+          )
+          patched = json.loads(
+              subprocess.check_output(
+                  [
+                      "gh",
+                      "api",
+                      "--method",
+                      "PATCH",
+                      f"/repos/{repo}/releases/{release_id}",
+                      "--input",
+                      "-",
+                  ],
+                  input=patch_payload,
+                  text=True,
+              )
+          )
+          if patched.get("tag_name") != target_tag:
+              sys.exit(
+                  f"错误：更新 Draft Release 后 tag_name 异常（期望 {target_tag}，实际 {patched.get('tag_name')}）。"
+              )
+          if patched.get("draft") is not True:
+              sys.exit(
+                  f"错误：更新 Draft Release 后状态非草稿态（draft={patched.get('draft')!r}）。"
+              )
+          PY
+
+  mark-draft-failed:
+    name: 标记构建失败的 Draft Release（防空资产误发）
+    needs:
+      - resolve-target
+      - build-and-verify
+      - upload-draft-assets
+    if: >-
+      !cancelled() &&
+      needs.resolve-target.result == 'success' &&
+      (needs.build-and-verify.result == 'failure' || needs.upload-draft-assets.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: 幂等标注 Draft Release 构建失败状态
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RELEASE_ID: ${{ needs.resolve-target.outputs.release_id }}
+          TARGET_TAG: ${{ needs.resolve-target.outputs.tag_name }}
+          TARGET_SHA: ${{ needs.resolve-target.outputs.commit_sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          BUILD_RESULT: ${{ needs.build-and-verify.result }}
+          UPLOAD_RESULT: ${{ needs.upload-draft-assets.result }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          repo = os.environ["REPO"]
+          release_id = os.environ["RELEASE_ID"]
+          target_tag = os.environ["TARGET_TAG"]
+          commit_sha = os.environ["TARGET_SHA"]
+          run_url = os.environ["RUN_URL"]
+          build_result = os.environ.get("BUILD_RESULT", "unknown")
+          upload_result = os.environ.get("UPLOAD_RESULT", "unknown")
+
+          release = json.loads(
+              subprocess.check_output(
+                  ["gh", "api", f"/repos/{repo}/releases/{release_id}"], text=True
+              )
+          )
+          if release.get("draft") is not True:
+              sys.exit(
+                  f"错误：Release #{release_id} 非草稿态（draft={release.get('draft')!r}），拒绝写入失败标记。"
+              )
+
+          failed_prefix = "[BUILD FAILED - DO NOT PUBLISH] "
+          failed_prefix_core = failed_prefix.strip()
+          base_name = (release.get("name") or "").strip()
+          while base_name.startswith(failed_prefix_core):
+              base_name = base_name.removeprefix(failed_prefix_core).lstrip()
+          if not base_name:
+              base_name = f"weread-cli {target_tag}"
+          failed_name = f"{failed_prefix}{base_name}"
+
+          status_start = "<!-- release-build-status:start -->"
+          status_end = "<!-- release-build-status:end -->"
+          status_block = (
+              f"{status_start}\n"
+              "> [!CAUTION]\n"
+              "> **构建或资产上传失败，禁止发布此 Draft Release！**\n"
+              ">\n"
+              f"> - **失败运行链接**：{run_url}\n"
+              f"> - **目标提交 SHA**：`{commit_sha}`\n"
+              f"> - **构建验证状态**：`{build_result}` / **资产上传状态**：`{upload_result}`\n"
+              "> - 请先排查失败原因并重跑工作流；当后续构建与资产上传全部成功后，本警示块与标题失败前缀将自动清除。\n"
+              f"{status_end}"
+          )
+          status_pattern = re.compile(
+              rf"{re.escape(status_start)}.*?{re.escape(status_end)}\s*",
+              re.DOTALL,
+          )
+          cleaned_body = status_pattern.sub("", release.get("body") or "").strip()
+          updated_body = f"{status_block}\n\n{cleaned_body}" if cleaned_body else status_block
+
+          patch_payload = json.dumps(
+              {
+                  "tag_name": target_tag,
+                  "target_commitish": commit_sha,
+                  "name": failed_name,
+                  "body": updated_body,
+              },
+              ensure_ascii=False,
+          )
+          patched = json.loads(
+              subprocess.check_output(
+                  [
+                      "gh",
+                      "api",
+                      "--method",
+                      "PATCH",
+                      f"/repos/{repo}/releases/{release_id}",
+                      "--input",
+                      "-",
+                  ],
+                  input=patch_payload,
+                  text=True,
+              )
+          )
+          if patched.get("tag_name") != target_tag:
+              sys.exit(
+                  f"错误：标记失败 Draft Release 后 tag_name 异常（期望 {target_tag}，实际 {patched.get('tag_name')}）。"
+              )
+          if patched.get("draft") is not True:
+              sys.exit(
+                  f"错误：标记失败 Draft Release 后状态非草稿态（draft={patched.get('draft')!r}）。"
               )
           PY

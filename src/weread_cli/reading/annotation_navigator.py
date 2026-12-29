@@ -151,10 +151,8 @@ class AnnotationNavigator:
         self._jump_stack.append(JumpOrigin(origin_anchor, displayed_row, generation))
         target_row = page_to_row_for_columns(
             annotation.target_page,
-            annotation.target_top,
             columns=columns,
             page_rows=page_rows,
-            cell_height=cell_height,
         )
         return JumpResult(target_row=target_row)
 
@@ -180,7 +178,6 @@ class AnnotationNavigator:
                 )
             try:
                 page = page_map.locate(origin.anchor)
-                line = page_map.line_for(origin.anchor)
             except PositionError as error:
                 return JumpBackResult(
                     target_row=None,
@@ -189,10 +186,8 @@ class AnnotationNavigator:
                 )
             target_row = page_to_row_for_columns(
                 page,
-                line.top,
                 columns=columns,
                 page_rows=page_rows,
-                cell_height=cell_height,
             )
             return JumpBackResult(target_row=target_row, return_anchor=origin.anchor)
         return JumpBackResult(target_row=origin.row, return_anchor=None)

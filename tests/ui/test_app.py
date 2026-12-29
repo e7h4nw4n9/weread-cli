@@ -8,6 +8,8 @@ from pathlib import Path
 import httpx
 import pytest
 from PIL import Image
+from support.ui_harness import wait_for_library, wait_for_page, wait_for_workers, wait_until
+from textual.widgets import ListView
 from textual_image.renderable.tgp import Image as TGPRenderable
 
 from weread_cli.account.account import AccountService
@@ -143,42 +145,54 @@ async def test_app_closes_provider_http_pools_on_quit_logout_and_session_expiry(
     )
 
     async with app.run_test(size=(100, 40)) as pilot:
-        await pilot.pause()
-        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        await wait_until(
+            pilot,
+            lambda: (
+                isinstance(app.screen, LibraryScreen)
+                and not app.screen.loading_books
+                and app.screen.query_one("#books", ListView).display
+            ),
+            timeout=10.0,
+            description="书架完成初始加载",
+        )
+        await wait_for_workers(app, 5)
         library = app.screen
         assert isinstance(library, LibraryScreen)
         provider = library.provider
 
         await pilot.press("enter")
-        async with asyncio.timeout(15):
-            while not (
-                isinstance(app.screen, GraphicsScreen)
-                and app.screen.picture.image is not None
-                and not app.screen.rendering
-            ):
-                await pilot.pause(0.02)
+        await wait_for_page(app, pilot)
 
         before_close = transport.aclose_calls
         if lifecycle_event == "quit":
             await app.action_quit()
-            async with asyncio.timeout(5):
-                while app.is_running:
-                    await pilot.pause(0.02)
+            await wait_until(
+                pilot,
+                lambda: not app.is_running,
+                timeout=5.0,
+                description="应用退出停止运行",
+            )
         elif lifecycle_event == "library_exit":
             await pilot.press("escape")
-            async with asyncio.timeout(5):
-                while not isinstance(app.screen, LibraryScreen):
-                    await pilot.pause(0.02)
+            await wait_for_library(app, pilot, wait_workers=False, timeout=5.0)
             await pilot.press("q")
-            async with asyncio.timeout(5):
-                while app.is_running:
-                    await pilot.pause(0.02)
+            await wait_until(
+                pilot,
+                lambda: not app.is_running,
+                timeout=5.0,
+                description="书架退出停止运行",
+            )
         elif lifecycle_event == "logout":
             await app.logout()
-            async with asyncio.timeout(5):
-                while not isinstance(app.screen, LoginScreen):
-                    await pilot.pause(0.02)
-            await pilot.pause(0.05)
+            await wait_until(
+                pilot,
+                lambda: (
+                    isinstance(app.screen, LoginScreen)
+                    and transport.aclose_calls >= before_close + 2
+                ),
+                timeout=5.0,
+                description="退出登录切回登录屏并释放连接池",
+            )
         else:
             expired = True
             graphic = app.screen
@@ -186,10 +200,15 @@ async def test_app_closes_provider_http_pools_on_quit_logout_and_session_expiry(
             graphic.stylesheet = None
             graphic.prefer_cache = False
             graphic.start_render()
-            async with asyncio.timeout(10):
-                while not isinstance(app.screen, LoginScreen):
-                    await pilot.pause(0.02)
-            await pilot.pause(0.05)
+            await wait_until(
+                pilot,
+                lambda: (
+                    isinstance(app.screen, LoginScreen)
+                    and transport.aclose_calls >= before_close + 2
+                ),
+                timeout=10.0,
+                description="会话失效切回登录屏并释放连接池",
+            )
 
         after_event = transport.aclose_calls
         # 网关连接池与网页会话连接池在事件触发时已关闭释放。
@@ -274,16 +293,19 @@ async def test_app_resume_reading_closes_standalone_provider_on_leaving_book(
     )
 
     async with app.run_test(size=(100, 40)) as pilot:
-        await pilot.pause()
-        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        await wait_until(
+            pilot,
+            lambda: (
+                isinstance(app.screen, LibraryScreen)
+                and not app.screen.loading_books
+                and app.screen.query_one("#books", ListView).display
+            ),
+            timeout=10.0,
+            description="书架完成初始加载",
+        )
+        await wait_for_workers(app, 5)
         await pilot.press("enter")
-        async with asyncio.timeout(15):
-            while not (
-                isinstance(app.screen, GraphicsScreen)
-                and app.screen.picture.image is not None
-                and not app.screen.rendering
-            ):
-                await pilot.pause(0.02)
+        await wait_for_page(app, pilot)
 
         # 触发网页会话失效并进入扫码界面。
         expired = True
@@ -292,21 +314,27 @@ async def test_app_resume_reading_closes_standalone_provider_on_leaving_book(
         graphic.stylesheet = None
         graphic.prefer_cache = False
         graphic.start_render()
-        async with asyncio.timeout(10):
-            while not isinstance(app.screen, LoginScreen):
-                await pilot.pause(0.02)
+        await wait_until(
+            pilot,
+            lambda: isinstance(app.screen, LoginScreen),
+            timeout=10.0,
+            description="触发网页会话失效进入扫码界面",
+        )
 
         # 模拟扫码恢复同一账号，由 resume_reading 创建独立 provider 打开阅读页。
         expired = False
         app.screen.dismiss(Credentials(vid="reader", skey="fresh-session", api_key="wrk-test"))
-        async with asyncio.timeout(15):
-            while not (
+        await wait_until(
+            pilot,
+            lambda: (
                 isinstance(app.screen, GraphicsScreen)
                 and app.screen.picture.image is not None
                 and not app.screen.rendering
                 and app.recovery is None
-            ):
-                await pilot.pause(0.02)
+            ),
+            timeout=15.0,
+            description="扫码恢复后重新进入图形阅读页",
+        )
 
         from weread_cli.ui.reader import ReaderScreen
 
@@ -317,10 +345,13 @@ async def test_app_resume_reading_closes_standalone_provider_on_leaving_book(
 
         before_escape = transport.aclose_calls
         await pilot.press("escape")
-        async with asyncio.timeout(5):
-            while not isinstance(app.screen, LibraryScreen):
-                await pilot.pause(0.02)
-        await pilot.pause(0.05)
+        await wait_for_library(app, pilot, wait_workers=False, timeout=5.0)
+        await wait_until(
+            pilot,
+            lambda: transport.aclose_calls >= before_escape + 2,
+            timeout=5.0,
+            description="离书返回书架后释放独立 provider 连接池",
+        )
 
         after_escape = transport.aclose_calls
         assert after_escape >= before_escape + 2

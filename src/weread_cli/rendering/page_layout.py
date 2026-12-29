@@ -68,19 +68,16 @@ def row_to_page_for_columns(row: int, page_rows: int, page_count: int, columns: 
 
 def page_to_row_for_columns(
     page_index: int,
-    top_px: float,
     *,
     columns: int,
     page_rows: int,
-    cell_height: int,
 ) -> int:
-    """将逻辑页 page_index 与页内纵坐标 top_px 换算为虚拟画布目标行号；双页模式整对开对齐。"""
-    if page_rows <= 0:
+    """将逻辑页 page_index 换算为虚拟画布整页/整对开起始行号，避免单页与双页出现跨页截断。"""
+    if page_rows <= 0 or page_index < 0:
         return 0
     if columns == 2:
         return (page_index // 2) * page_rows
-    offset = int(top_px // cell_height) if cell_height > 0 else 0
-    return page_index * page_rows + offset
+    return page_index * page_rows
 
 
 @dataclass(frozen=True)
@@ -108,18 +105,14 @@ class PageLayoutGeometry:
     def page_to_row(
         self,
         page_index: int,
-        top_px: float,
         *,
         page_rows: int,
-        cell_height: int,
     ) -> int:
-        """返回逻辑页 page_index 在当前布局下的定位起始行号。"""
+        """返回逻辑页 page_index 在当前布局下的整页/整对开定位起始行号。"""
         return page_to_row_for_columns(
             page_index,
-            top_px,
             columns=self.columns,
             page_rows=page_rows,
-            cell_height=cell_height,
         )
 
 

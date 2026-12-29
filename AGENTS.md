@@ -4,8 +4,9 @@
 
 - **代码检查与格式**：`.venv/bin/ruff check .`、`.venv/bin/ruff format --check .`（配置见 `pyproject.toml`，提交前由 `.pre-commit-config.yaml` 校验）。
 - **类型检查**：开发迭代可定向运行 `.venv/bin/mypy <path>`，收尾运行全量 `.venv/bin/mypy`（配置见 `pyproject.toml`）。
-- **测试分层**：开发迭代运行目标文件 `.venv/bin/pytest tests/<path>.py`（默认 `--tb=short`）；全量 `.venv/bin/pytest -q` 耗时约 5 分钟，仅在最终收尾执行一次。
-- **开发分支**：所有代码修改均在 `dev` 分支进行；修改前若当前位于 `main`，先切换到 `dev` 再编辑，禁止直接在 `main` 修改代码。
+- **测试分层**：开发迭代运行目标文件 `.venv/bin/pytest tests/<path>.py`（默认 `--tb=short`）；按平台与原生依赖分层可执行跨平台集 `.venv/bin/pytest -q -m "not macos_native"` 或原生专项 `.venv/bin/pytest -q -m macos_native`；全量 `.venv/bin/pytest -q` 仅在最终收尾执行一次（本机实测 1023 条用例约 3 分 42 秒）。
+- **慢调度压测**：修改异步或 UI 代码后，使用 `WEREAD_TEST_STRESS_THREAD_DELAY_MS=2 .venv/bin/pytest -q tests/ui/`（或核心异步套件 `tests/ui/test_session_recovery.py tests/ui/test_exit_sync_queue_ui.py tests/ui/test_login_ui.py tests/ui/test_home.py`）注入 2ms 线程池调度延迟以复现 CI 竞态。
+- **开发分支与本地分支守卫**：所有代码修改均在 `dev` 分支进行；修改前若当前位于 `main`，先切换到 `dev` 再编辑，禁止直接在 `main` 修改代码。`.pre-commit-config.yaml` 已挂载 `no-direct-commit-to-main` 钩子（`python3 scripts/check_branch_guard.py`，无文件过滤，兼容 git worktree 与沙盒 Git），自动拦截非合并态直接向 `main` 提交；正常合并（`MERGE_HEAD` 存在）自动放行，极端 `revert`/`cherry-pick` 场景可显式使用 `WEREAD_ALLOW_MAIN_COMMIT=1`。
 - **沙盒 Git**：沙盒内使用 `/Library/Developer/CommandLineTools/usr/bin/git`（避免 `/usr/bin/git` 触发 `xcode-select` 错）。
 - **独立渲染脚本**：脱离应用直接调用 WeasyPrint 时需带 `DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib:/usr/local/lib`。
 - **运行日志**：本机运行与耗时诊断日志位于 `~/.local/state/weread-cli/weread.log`；排查大体积日志时优先派发只读 `research` 子代理提取根因摘要，避免整段原始日志灌入主上下文。

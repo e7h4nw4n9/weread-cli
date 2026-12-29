@@ -237,7 +237,7 @@ def test_geometry_helpers_map_spread_offsets_visible_pages_and_rows() -> None:
     assert spread_pages_for_index(1, 5, 2) == [0, 1]
     assert spread_pages_for_index(4, 5, 2) == [4]
     # 双页定位至包含目标页的整对开起始行，不产生半截切页。
-    assert spread.page_to_row(3, 250.0, page_rows=40, cell_height=20) == 40
+    assert spread.page_to_row(3, page_rows=40) == 40
 
     single = PageLayoutGeometry(
         columns=1,
@@ -251,4 +251,5 @@ def test_geometry_helpers_map_spread_offsets_visible_pages_and_rows() -> None:
     assert single.page_offset(2, 40) == (19, 80)
     assert visible_pages_for_columns(80, 40, 40, 5, 1) == range(2, 3)
     assert row_to_page_for_columns(80, 40, 5, 1) == 2
-    assert single.page_to_row(2, 250.0, page_rows=40, cell_height=20) == 92
+    # 单页同样对齐至包含目标页的整页起始行，避免重排或非页首进度恢复时跨页错位。
+    assert single.page_to_row(2, page_rows=40) == 80

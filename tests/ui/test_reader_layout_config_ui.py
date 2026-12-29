@@ -1,18 +1,26 @@
 """通过 Textual Pilot 与 FakeRenderWorker 验证本地整体配置、单书排版覆写与 Shift+R 一键还原。"""
 
-import asyncio
 import json
 import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
 from support.fake_render_worker import FakeRenderWorker
-from support.ui_harness import wait_for_page as _wait_for_page
+from support.ui_harness import (
+    wait_for_library,
+    wait_for_render_settled,
+    wait_for_workers,
+    wait_until,
+)
+from support.ui_harness import (
+    wait_for_page as _wait_for_page,
+)
 from textual.pilot import Pilot
+from textual.widgets import ListView
 from textual_image.renderable.tgp import Image as TGPRenderable
 
 from weread_cli.account.account import AccountService
@@ -24,20 +32,8 @@ from weread_cli.terminal import terminal
 from weread_cli.ui.app import WereadApp
 from weread_cli.ui.graphics_screen import GraphicsScreen
 from weread_cli.ui.keybindings import build_help_sections
+from weread_cli.ui.library import LibraryScreen
 from weread_cli.weread.chapter_protocol import encode_id
-
-
-async def _wait_for_render_settled(screen: GraphicsScreen, pilot: Pilot[None]) -> None:
-    """等待当前图形书页完成防抖重排与渲染收口。"""
-    for _ in range(40):
-        await pilot.pause(0.05)
-        if (
-            not screen.rendering
-            and not screen._pipeline_busy
-            and screen.session.page_map is not None
-        ):
-            return
-    raise AssertionError("图形书页重排未在超时内收口")
 
 
 @asynccontextmanager
@@ -119,7 +115,16 @@ async def _configured_app(
         config=config,
     )
     async with app.run_test(size=(100, 40)) as pilot:
-        await pilot.pause()
+        await wait_until(
+            pilot,
+            lambda: (
+                isinstance(app.screen, LibraryScreen)
+                and not app.screen.loading_books
+                and app.screen.query_one("#books", ListView).display
+            ),
+            timeout=10.0,
+            description="两本书书架完成初始加载",
+        )
         yield app, pilot, progress_store, active_worker
 
 
@@ -177,7 +182,7 @@ async def test_config_precedence_and_static_layout_passthrough(
 
         # 退回书架，打开乙书（有单书覆写）：单书覆写优先于本地整体配置，静态边距/字体仍取整体配置。
         await pilot.press("escape")
-        await pilot.pause(0.1)
+        await wait_for_library(app, pilot, timeout=5.0)
         await pilot.press("j")
         await pilot.press("enter")
         screen_b = await _wait_for_page(app, pilot)
@@ -211,14 +216,14 @@ async def test_adjust_layout_persists_after_render_and_auto_clears_when_back_to_
         assert store.book_layout("reader", "1") is None
 
         await pilot.press("+")
-        await _wait_for_render_settled(screen, pilot)
+        await wait_for_render_settled(screen, pilot)
         saved = store.book_layout("reader", "1")
         assert saved is not None
         assert (saved.font_scale, saved.line_height, saved.letter_spacing_scale) == (1.3, 1.8, 0.6)
 
         # 离书重进仍保留单书覆写。
         await pilot.press("escape")
-        await pilot.pause(0.1)
+        await wait_for_library(app, pilot, timeout=5.0)
         await pilot.press("enter")
         reopened = await _wait_for_page(app, pilot)
         assert (reopened.font_scale, reopened.line_height, reopened.letter_spacing_scale) == (
@@ -229,7 +234,7 @@ async def test_adjust_layout_persists_after_render_and_auto_clears_when_back_to_
 
         # 手动调回与本地整体配置一致：自动清除单书覆写行。
         await pilot.press("-")
-        await _wait_for_render_settled(reopened, pilot)
+        await wait_for_render_settled(reopened, pilot)
         assert (reopened.font_scale, reopened.line_height, reopened.letter_spacing_scale) == (
             1.2,
             1.8,
@@ -261,7 +266,7 @@ async def test_failed_reflow_rolls_back_without_persisting_book_layout(
         should_fail = True
 
         await pilot.press("+")
-        await _wait_for_render_settled(screen, pilot)
+        await wait_for_render_settled(screen, pilot)
         assert (screen.font_scale, screen.line_height, screen.letter_spacing_scale) == (
             1.2,
             1.8,
@@ -302,13 +307,13 @@ async def test_shift_r_resets_layout_clears_override_and_preserves_reading_time(
 
         await pilot.press("+")
         await pilot.press("shift+up")
-        await _wait_for_render_settled(screen, pilot)
+        await wait_for_render_settled(screen, pilot)
         assert store.book_layout("reader", "1") is not None
         assert (screen.font_scale, screen.line_height) == (1.3, 2.0)
 
         notices.clear()
         await pilot.press("R")
-        await _wait_for_render_settled(screen, pilot)
+        await wait_for_render_settled(screen, pilot)
 
         assert (screen.font_scale, screen.line_height, screen.letter_spacing_scale) == (
             1.2,
@@ -324,8 +329,13 @@ async def test_shift_r_resets_layout_clears_override_and_preserves_reading_time(
         notices.clear()
         paginate_count_before = sum(1 for job in worker.jobs if job["action"] == "paginate")
         await pilot.press("R")
-        await asyncio.sleep(0.16)
-        await pilot.pause()
+        await wait_until(
+            pilot,
+            lambda: any("当前已是默认排版配置" in msg for msg in notices),
+            description="等待已默认排版提示通知",
+        )
+        await wait_for_workers(app, 5.0)
+        assert not screen.rendering and not screen._pipeline_busy and screen.pending is None
         paginate_count_after = sum(1 for job in worker.jobs if job["action"] == "paginate")
         assert paginate_count_after == paginate_count_before
         assert any("当前已是默认排版配置" in msg for msg in notices)
@@ -354,7 +364,7 @@ async def test_sqlite_error_during_book_layout_save_degrades_without_interruptin
         monkeypatch.setattr(store, "save_book_layout", fail_save)
 
         await pilot.press("+")
-        await _wait_for_render_settled(screen, pilot)
+        await wait_for_render_settled(screen, pilot)
 
         assert screen.font_scale == 1.1
         assert screen.rendered_settings[0] == 1.1
@@ -381,10 +391,12 @@ async def test_first_render_failure_keeps_initial_config_settings_instead_of_har
         _worker,
     ):
         await pilot.press("enter")
-        for _ in range(40):
-            await pilot.pause(0.05)
-            if isinstance(app.screen, GraphicsScreen) and not app.screen.rendering:
-                break
+        await wait_until(
+            pilot,
+            lambda: isinstance(app.screen, GraphicsScreen) and not app.screen.rendering,
+            timeout=10.0,
+            description="首帧渲染失败后保持在图形阅读页并结束渲染",
+        )
         assert isinstance(app.screen, GraphicsScreen)
         assert (
             app.screen.font_scale,
@@ -446,19 +458,23 @@ async def test_shift_r_does_not_reset_layout_during_annotation_select_mode(
             ),
         )
         await app.push_screen(screen)
-        await _wait_for_render_settled(screen, pilot)
+        await wait_for_render_settled(screen, pilot)
         await pilot.press("+")
-        await _wait_for_render_settled(screen, pilot)
+        await wait_for_render_settled(screen, pilot)
         assert store.book_layout("reader", "1") is not None
         assert screen.font_scale == 1.3
 
         await pilot.press("c")
-        await pilot.pause(0.05)
+        await wait_until(
+            pilot,
+            lambda: screen.annotations.hint_active,
+            description="进入注释选取模式",
+        )
         assert screen.annotations.hint_active is True
 
         await pilot.press("R")
-        await asyncio.sleep(0.16)
-        await pilot.pause()
+        await wait_for_workers(cast(WereadApp, app), 5.0)
+        await wait_for_render_settled(screen, pilot)
 
         assert screen.font_scale == 1.3
         assert store.book_layout("reader", "1") is not None

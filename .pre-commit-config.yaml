@@ -3,6 +3,12 @@
 repos:
   - repo: local
     hooks:
+      - id: no-direct-commit-to-main
+        name: 禁止直接提交至 main 分支
+        entry: python3 scripts/check_branch_guard.py
+        language: system
+        always_run: true
+        pass_filenames: false
       - id: ruff-check
         name: ruff check（失败请运行 .venv/bin/ruff check --fix <files>）
         entry: .venv/bin/ruff check

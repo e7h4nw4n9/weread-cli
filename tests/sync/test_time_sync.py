@@ -2023,3 +2023,70 @@ async def test_auth_rejection_does_not_write_block_and_relogin_auto_sync_succeed
     assert pure_recovered.time_status == "accepted"
     assert pure_recovered.status == "同步成功"
     await relogin_provider2.aclose()
+
+
+async def test_unread_book_first_time_settlement_writes_with_zero_percentage(
+    tmp_path: Path,
+) -> None:
+    """未读新书（chapterUid=0, progress=0）首次在线时长结算以 pr=0 上报并核实为 accepted。"""
+    book = Book("reader", "1", "新书")
+    document = ChapterDocument(book, Chapter("2", "第一章"), "甲😀乙", "txt")
+    stamp = time() - 30
+    cloud: dict[str, int | float] = {
+        "chapterUid": 0,
+        "chapterOffset": 0,
+        "progress": 0,
+        "isStartReading": 0,
+        "updateTime": 0,
+    }
+    writes: list[dict[str, object]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/agent/gateway":
+            return httpx.Response(200, json={"bookId": "1", "book": dict(cloud)})
+        if request.url.path == "/api/skills/apikeyGet":
+            return httpx.Response(200, json={"apikey": "key"})
+        if request.url.path == "/web/login/renewal":
+            return httpx.Response(200, json={"succ": 1})
+        if request.url.path == "/web/getConfig":
+            return httpx.Response(200, json={"token": "real-page-config-token"})
+        if request.method == "GET":
+            state = {
+                "reader": {
+                    "psvts": "state",
+                    "bookInfo": {"bookId": "1", "version": 3},
+                    "currentChapter": {"chapterUid": 2, "chapterIdx": 1},
+                }
+            }
+            return httpx.Response(
+                200, text=f"<script>window.__INITIAL_STATE__={json.dumps(state)};</script>"
+            )
+        body = json.loads(request.content)
+        writes.append(body)
+        cloud.update(
+            chapterUid=2,
+            chapterOffset=int(body["co"]),
+            progress=int(body["pr"]),
+            updateTime=int(body["ct"]),
+        )
+        return httpx.Response(200, json={"succ": 1, "synckey": int(body["ct"])})
+
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="test", api_key="key"), httpx.MockTransport(respond)
+    )
+    store = ProgressStore(tmp_path / "progress.sqlite3")
+    sync = PositionSync(provider, store, book)
+    anchor = prepare_document(document.source, "txt").anchor_from_source(2)
+    sync.record(document, anchor, updated_at=stamp)
+    store.time_checkpoint(
+        "session", TimeInterval("unread-60", "reader", "1", "2", 60.0, json.dumps(asdict(anchor)))
+    )
+
+    outcome = await sync.settle_time("unread-60", lambda: True)
+    assert outcome.time_status == "accepted"
+    assert outcome.status == "同步成功"
+    assert len(writes) == 1
+    assert writes[0]["pr"] == 0
+    assert writes[0]["rt"] == 60
+    assert store.time_intervals("reader", "1")[0].status == "accepted"
+    await provider.aclose()

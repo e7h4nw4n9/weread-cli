@@ -177,7 +177,7 @@ def test_jump_stack_validates_target_pushes_nested_origins_and_returns_same_gene
     assert invalid.notice == "该注释目标位置不可用。"
     assert navigator.jump_stack == ()
 
-    # 第 1 次跳转：page=2, target_top=35, cell_height=16 -> 2*20 + 2 = 42。
+    # 第 1 次跳转：page=2, page_rows=20 -> 按整页起始行对齐为 2*20 = 40。
     anchor_1 = ContentAnchor("r0", 5, "rev-1")
     first_jump = navigator.activate_jump(
         _jump(1, 2, 35.0),
@@ -187,22 +187,22 @@ def test_jump_stack_validates_target_pushes_nested_origins_and_returns_same_gene
         page_rows=20,
         cell_height=16,
     )
-    assert first_jump.target_row == 42
+    assert first_jump.target_row == 40
     assert first_jump.notice is None
     assert len(navigator.jump_stack) == 1
     assert navigator.status_text() == "可按 Ctrl+o 返回"
 
-    # 第 2 次嵌套跳转：page=3, target_top=16 -> 3*20 + 1 = 61。
+    # 第 2 次嵌套跳转：page=3, page_rows=20 -> 按整页起始行对齐为 3*20 = 60。
     anchor_2 = ContentAnchor("r1", 2, "rev-1")
     second_jump = navigator.activate_jump(
         _jump(2, 3, 16.0),
         origin_anchor=anchor_2,
-        displayed_row=42,
+        displayed_row=40,
         generation=1,
         page_rows=20,
         cell_height=16,
     )
-    assert second_jump.target_row == 61
+    assert second_jump.target_row == 60
     assert len(navigator.jump_stack) == 2
     assert navigator.status_text() == "可按 Ctrl+o 返回(2)"
 
@@ -213,7 +213,7 @@ def test_jump_stack_validates_target_pushes_nested_origins_and_returns_same_gene
 
     # 同代次逐级返回直跳原行号并携带原锚点。
     back_1 = navigator.jump_back(current_generation=1, page_map=None, page_rows=20, cell_height=16)
-    assert back_1.target_row == 42
+    assert back_1.target_row == 40
     assert back_1.return_anchor == anchor_2
     assert navigator.status_text() == "可按 Ctrl+o 返回"
 
@@ -280,11 +280,11 @@ def test_jump_back_across_reflow_locates_by_anchor_handles_fallback_errors_and_r
     assert isinstance(failed.error, PositionError)
     assert failed.notice is not None and "重排后无法精确定位原阅读位置" in failed.notice
 
-    # 中层有效锚点 -> 跨代次通过 PageMap 定位到 page=1, top=48 -> 1*25 + 48//16 = 28。
+    # 中层有效锚点 -> 跨代次通过 PageMap 定位到 page=1, page_rows=25 -> 按整页起始行对齐为 1*25 = 25。
     relocated = navigator.jump_back(
         current_generation=2, page_map=reflowed_map, page_rows=25, cell_height=16
     )
-    assert relocated.target_row == 28
+    assert relocated.target_row == 25
     assert relocated.return_anchor == origin_anchor
     assert relocated.error is None
 

@@ -508,8 +508,14 @@ class LibraryScreen(Screen[None]):
         queue = getattr(self.app, "exit_sync_queue", None)
         return queue if isinstance(queue, BookExitSyncQueue) else None
 
+    def _is_active(self) -> bool:
+        """返回书架页是否仍挂载于运行中的应用且位于当前屏幕栈内。"""
+        return self.is_attached and self.app.is_running and self in self.app.screen_stack
+
     async def load_chapters(self, book: Book) -> None:
         """并发获取 book 目录与续读决策后直接阅读；同书在途离书任务先有界衔接，后一次选书取消前次请求。"""
+        if not self._is_active():
+            return
         self.chapters = []
         self.selected_book = None
         version = self.notice_version
@@ -530,6 +536,8 @@ class LibraryScreen(Screen[None]):
                     """先有界等待本书在途离书回传完成，再拉取云端进度与续读决策。"""
                     if queue is not None:
                         await queue.wait_for_book(book.account_id, book.book_id)
+                    if not self._is_active():
+                        return None
                     return await select_resume(self.provider, progress, book)
 
                 chapters_result, resume_result = await asyncio.gather(
@@ -537,11 +545,18 @@ class LibraryScreen(Screen[None]):
                     _select_after_exit_sync(),
                     return_exceptions=True,
                 )
+                for result in (chapters_result, resume_result):
+                    if isinstance(result, BaseException) and not isinstance(result, Exception):
+                        raise result
+                if version != self.notice_version or not self._is_active():
+                    return
                 if isinstance(chapters_result, BaseException):
                     raise chapters_result
                 self.chapters = chapters_result
             else:
                 self.chapters = await self.provider.get_chapters(book)
+                if version != self.notice_version or not self._is_active():
+                    return
             self.selected_book = book
             if not self.chapters:
                 report(
@@ -644,6 +659,8 @@ class LibraryScreen(Screen[None]):
                 )
             )
         except sqlite3.Error as error:
+            if version != self.notice_version or not self._is_active():
+                return
             failure("library.open", error)
             report(
                 self,
@@ -654,9 +671,11 @@ class LibraryScreen(Screen[None]):
                 level="error",
             )
         except ProviderError as error:
+            if version != self.notice_version or not self._is_active():
+                return
             self.show_error(error, task="open")
         finally:
-            if version == self.notice_version and self.is_attached:
+            if version == self.notice_version and self._is_active():
                 self.hide_catalogue_loading()
 
     def on_unmount(self) -> None:

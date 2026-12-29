@@ -419,7 +419,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
 
     def _can_render(self) -> bool:
         """返回当前书页与核心排版节点是否均仍存活且未进入关闭卸载阶段。"""
-        if self.closing or not self.is_attached or not self.is_mounted:
+        if self.closing or not self.is_attached or not self.is_mounted or not self.app.is_running:
             return False
         return (
             self in self.app.screen_stack
@@ -505,7 +505,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             task for task in (images_task, stylesheet_task) if task is not None
         ]
         if not tasks:
-            return True
+            return version == self.render_version and self._can_render()
         try:
             await asyncio.gather(*tasks, return_exceptions=True)
         except BaseException:
@@ -520,7 +520,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             error = task.exception()
             if isinstance(error, BaseException) and not isinstance(error, Exception):
                 raise error
-        if version != self.render_version or self.closing:
+        if version != self.render_version or not self._can_render():
             return False
         for task in tasks:
             error = task.exception()
@@ -607,7 +607,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 book_id=self.document.book.book_id,
                 chapter_uid=self.document.chapter.uid,
             )
-            if version != self.render_version or self.closing:
+            if version != self.render_version or not self._can_render():
                 return
             assert pending.page_map is not None
             try:
@@ -630,17 +630,12 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 failure("render.locate", error)
                 self.position_notice = f"无法准确恢复本地位置：{error}旧记录已保留，从章首显示。"
                 index, anchor = 0, None
-            line_top = pending.page_map.line_for(anchor).top if anchor is not None else 0.0
-            row = layout.page_to_row(
-                index,
-                line_top,
-                page_rows=area.height,
-                cell_height=self.capabilities.cell_height,
-            )
+            # 单页与双页均按包含目标锚点的整页/整对开对齐，避免窗口缩放或非页首进度恢复时跨页错位。
+            row = layout.page_to_row(index, page_rows=area.height)
             max_row = max(0, layout.spread_count(pending.page_count) - 1) * area.height
             row = max(0, min(row, max_row))
             paths = await self.pages.load_visible(pending, row, area.height, columns=layout.columns)
-            if version != self.render_version or self.closing:
+            if version != self.render_version or not self._can_render():
                 return
             previous = self.session
             self.session = pending
@@ -713,6 +708,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 if previous is not None:
                     await previous.close()
                     previous = None
+                if version != self.render_version or not self._can_render():
+                    return
                 if self.pending is pending:
                     self.pending = None
                 self.rendering = False
@@ -721,13 +718,13 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 await self._archive_session_pdf(pending, version)
                 if (
                     version == self.render_version
-                    and not self.closing
+                    and self._can_render()
                     and pending is self.session
                     and view_version == self.pages.view_version
                 ):
                     await self.pages.warm_neighbors(pending, resident, version, view_version)
         except WebSessionExpired as error:
-            if version == self.render_version and not self.closing:
+            if version == self.render_version and self._can_render():
                 for loading in self.query("#graphics-loading").results(LoadingState):
                     loading.hide()
                 failure("render.session", error)
@@ -735,7 +732,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 if self.session_expired is not None:
                     self.session_expired()
         except (ContentError, ProviderError, RenderError, PositionError) as error:
-            if version != self.render_version or self.closing:
+            if version != self.render_version or not self._can_render():
                 return
             for loading in self.query("#graphics-loading").results(LoadingState):
                 loading.hide()
@@ -753,14 +750,14 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             if version == self.render_version:
                 self._pipeline_busy = False
                 self._settled_event.set()
-                if not self.closing and self.rendering:
+                if self._can_render() and self.rendering:
                     self.rendering = False
                     self.pages.activate()
 
     async def _archive_session_pdf(self, session: RenderSession, version: int) -> None:
         """首帧上屏后在后台将当前已排版文档归档为会话临时 chapter.pdf，保障后续翻页稳定可用。"""
         if (
-            self.closing
+            not self._can_render()
             or version != self.render_version
             or session is not self.session
             or session.has_pdf
@@ -769,7 +766,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         try:
             await session.export_pdf()
         except RenderError as error:
-            if version == self.render_version and not self.closing and session is self.session:
+            if version == self.render_version and self._can_render() and session is self.session:
                 failure("render.export_pdf", error)
 
     def update_status(self) -> None:

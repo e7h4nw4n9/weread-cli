@@ -89,7 +89,7 @@ async def test_explicit_refusal_waits_for_s_instead_of_automatic_resend(
 async def test_first_reading_creates_pending_but_reopening_does_not(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """首次显示正文属于阅读事件；已有本地位置的自动恢复不产生新事件。"""
+    """首次显示正文属于阅读事件并在离书时完成首次同步；已有本地位置的自动恢复不产生新事件。"""
     server = CloudServer()
     server.cloud = {}
     async with sync_app(tmp_path, monkeypatch, server) as (app, pilot, store):
@@ -98,5 +98,8 @@ async def test_first_reading_creates_pending_but_reopening_does_not(
         assert pending is not None
         await pilot.press("escape")
         await asyncio.wait_for(app.workers.wait_for_complete(), 10)
+        assert len(server.writes) == 1
+        assert store.pending_position("reader", "1") is None
         await open_page(app, pilot)
-        assert store.pending_position("reader", "1") == pending
+        assert store.pending_position("reader", "1") is None
+        assert len(server.writes) == 1
