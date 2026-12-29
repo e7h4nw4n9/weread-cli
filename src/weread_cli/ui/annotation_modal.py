@@ -33,7 +33,9 @@ class AnnotationModal(ModalScreen[None]):
         background: $surface;
         padding: 1 2;
     }
+    /* 标题须 dock: top 占位，否则父容器触发 max-height 时 #annotation-body 的 max-height: 1fr 会按整块内容高度计算，导致末两行溢出裁剪且无法滚动。 */
     AnnotationModal #annotation-title {
+        dock: top;
         width: 100%;
         height: auto;
         text-style: bold;
