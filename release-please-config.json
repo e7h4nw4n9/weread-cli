@@ -3,6 +3,7 @@
   "bootstrap-sha": "219f405c4edb5cbd64d8ca269a4f740aee72dde6",
   "include-component-in-tag": false,
   "draft": true,
+  "force-tag-creation": true,
   "draft-pull-request": false,
   "bump-minor-pre-major": true,
   "bump-patch-for-minor-pre-major": false,
@@ -22,7 +23,14 @@
       "release-type": "python",
       "package-name": "weread-cli",
       "initial-version": "0.1.0",
-      "changelog-path": "CHANGELOG.md"
+      "changelog-path": "CHANGELOG.md",
+      "extra-files": [
+        {
+          "type": "toml",
+          "path": "uv.lock",
+          "jsonpath": "$.package[?(@.name.value=='weread-cli')].version"
+        }
+      ]
     }
   }
 }

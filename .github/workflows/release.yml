@@ -118,7 +118,7 @@ jobs:
               branches = query_open_release_pr_branches(os.environ["REPO"])
 
           if len(branches) > 1:
-              sys.exit(f"错误：检测到多个待同步的 Release PR 分支：{branches}")
+              sys.exit(f"错误：检测到多个待校验的 Release PR 分支：{branches}")
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               if not branches:
@@ -127,43 +127,13 @@ jobs:
                   branch = branches[0]
                   if "\n" in branch or "\r" in branch:
                       sys.exit(f"错误：检测到非法 Release PR 分支名：{branch!r}")
-                  print(f"检测到待同步的 Release PR 分支：{branch}")
+                  print(f"检测到待校验的 Release PR 分支：{branch}")
                   output.write("exists=true\n")
                   output.write(f"branch={branch}\n")
           PY
 
-      - name: 检出 Release PR 分支同步 uv.lock
-        if: steps.check_pr.outputs.exists == 'true'
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ steps.check_pr.outputs.branch }}
-          fetch-depth: 0
-
-      - name: 安装 uv
-        if: steps.check_pr.outputs.exists == 'true'
-        uses: astral-sh/setup-uv@v5
-        with:
-          version: "0.12.18"
-          enable-cache: true
-
-      - name: 同步并校验 Release PR 中的 uv.lock 版本
-        if: steps.check_pr.outputs.exists == 'true'
-        env:
-          PR_BRANCH: ${{ steps.check_pr.outputs.branch }}
-        run: |
-          set -euo pipefail
-          uv lock
-          if ! git diff --quiet uv.lock; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add uv.lock
-            git commit -m "chore: 同步 uv.lock 项目版本号"
-            git push origin "HEAD:${PR_BRANCH}"
-          fi
-          uv lock --check
-
   verify-release-pr:
-    name: 只读校验 Release PR（静态检查与跨平台单测）
+    name: 只读校验 Release PR（锁文件、静态检查与跨平台单测）
     needs: release-please
     if: >-
       needs.release-please.result == 'success' &&
@@ -183,6 +153,9 @@ jobs:
         with:
           version: "0.12.18"
           enable-cache: true
+
+      - name: 校验 Release PR 中的 uv.lock 一致性
+        run: uv lock --check
 
       - name: 同步开发依赖（Python 3.13）
         run: uv sync --locked --dev --python 3.13

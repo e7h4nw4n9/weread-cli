@@ -52,42 +52,6 @@ jobs:
             tests/ui/test_login_ui.py \
             tests/ui/test_home.py
 
-  verify-macos-native:
-    name: 原生排版与平台专项测试 (macOS 15 ARM64)
-    runs-on: macos-15
-    timeout-minutes: 20
-    steps:
-      - name: 检出源码
-        uses: actions/checkout@v4
-
-      - name: 安装 uv
-        uses: astral-sh/setup-uv@v5
-        with:
-          version: "0.12.18"
-          enable-cache: true
-
-      - name: 安装 Pango 与 Python 3.13 并预热字体缓存
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-        run: |
-          brew install pango python@3.13
-          fc-cache -f || true
-
-      - name: 同步开发依赖（Python 3.13）
-        run: uv sync --locked --dev --python /opt/homebrew/opt/python@3.13/bin/python3.13
-
-      - name: 运行全量单元测试（main 推送与 Release PR）
-        if: >-
-          (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-          (github.event_name == 'pull_request' && startsWith(github.head_ref, 'release-please--branches--main'))
-        run: .venv/bin/pytest -q
-
-      - name: 运行 macOS 原生专项测试（普通 PR）
-        if: >-
-          !((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-            (github.event_name == 'pull_request' && startsWith(github.head_ref, 'release-please--branches--main')))
-        run: .venv/bin/pytest -q -m macos_native
-
   detect-bundle-changes:
     name: 检测离线归档验证触发条件
     runs-on: ubuntu-latest
@@ -121,10 +85,9 @@ jobs:
             echo "run_bundle=false" >> "${GITHUB_OUTPUT}"
           fi
 
-  verify-macos-bundle:
-    name: 离线归档构建与端到端验证 (macOS 15 ARM64)
+  verify-macos-native:
+    name: 原生排版、平台测试与离线归档验证 (macOS 15 ARM64)
     needs: detect-bundle-changes
-    if: needs.detect-bundle-changes.outputs.run_bundle == 'true'
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -147,7 +110,20 @@ jobs:
       - name: 同步开发依赖（Python 3.13）
         run: uv sync --locked --dev --python /opt/homebrew/opt/python@3.13/bin/python3.13
 
+      - name: 运行全量单元测试（main 推送与 Release PR）
+        if: >-
+          (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+          (github.event_name == 'pull_request' && startsWith(github.head_ref, 'release-please--branches--main'))
+        run: .venv/bin/pytest -q
+
+      - name: 运行 macOS 原生专项测试（普通 PR）
+        if: >-
+          !((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+            (github.event_name == 'pull_request' && startsWith(github.head_ref, 'release-please--branches--main')))
+        run: .venv/bin/pytest -q -m macos_native
+
       - name: 试打包离线锁定归档并端到端验证安装与卸载
+        if: needs.detect-bundle-changes.outputs.run_bundle == 'true'
         env:
           COMMIT_SHA: ${{ github.sha }}
         run: |
