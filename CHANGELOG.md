@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.2.1](https://github.com/e7h4nw4n9/weread-cli/compare/v0.2.0...v0.2.1) (2026-12-29)
+
+
+### 问题修复
+
+* **sync:** 为 WriteContext 增设 25 分钟 TTL、读回失配失效缓存并支持未读新书首次同步 ([7cced40](https://github.com/e7h4nw4n9/weread-cli/commit/7cced40e0213b2dc316beac3d8363cd0b38b8e1d))
+* **ui,rendering:** 统一单页与双页整页对齐修复缩放重排及非页首进度跨页错位 ([b3ce5f9](https://github.com/e7h4nw4n9/weread-cli/commit/b3ce5f9cbdfcb5167e5c180822ba922bc64b8fc1))
+* **ui:** 补齐登录、书架目录与图形阅读页异步关闭态守卫及回归测试 ([6978025](https://github.com/e7h4nw4n9/weread-cli/commit/6978025ccd5db01d59c648b01f2c490c32355e85))
+
+
+### 重构优化
+
+* 补强发版草稿 PATCH 返回态校验并收口重复测试脚手架 ([33193ca](https://github.com/e7h4nw4n9/weread-cli/commit/33193cad949b15c6c41c38138ec5cfef34e669af))
+
+
+### 杂项
+
+* 合并 dev 分支至 main 准备发布 0.2.1 ([ec21d78](https://github.com/e7h4nw4n9/weread-cli/commit/ec21d7860eae06ccd3cf70336d899aec054e67f6))
+
 ## [0.2.0](https://github.com/e7h4nw4n9/weread-cli/compare/v0.1.0...v0.2.0) (2026-12-16)
 
 
