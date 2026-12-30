@@ -12,6 +12,7 @@ from PIL import Image
 from weread_cli.reading.source_positions import prepare_document
 from weread_cli.rendering.color_contrast import TARGET_ANNOTATION_CONTRAST, contrast_ratio
 from weread_cli.rendering.graphics_render import RenderSession, RenderWorkerProcess
+from weread_cli.rendering.render_spec import PageRenderSpec
 
 pytestmark = pytest.mark.macos_native
 
@@ -88,14 +89,16 @@ async def test_book_annotations_render_with_mapped_fonts_relative_sizes_and_anno
     try:
         count = await session.paginate(
             prepared,
+            spec=PageRenderSpec(
+                width=480,
+                height=400,
+                font_size=20,
+                line_height=1.6,
+                foreground="#c0caf5",
+                background="#24283b",
+            ),
             stylesheet=stylesheet,
             images={},
-            width=480,
-            height=400,
-            font_size=20,
-            line_height=1.6,
-            foreground="#c0caf5",
-            background="#24283b",
         )
         assert count == 1
         mapping = session.page_map
@@ -163,14 +166,16 @@ async def test_book_annotations_render_with_mapped_fonts_relative_sizes_and_anno
         # 纯黑背景下 #268E47 原对比度已达标，应严格保留原始像素 (38, 142, 71)。
         await session.paginate(
             prepared,
+            spec=PageRenderSpec(
+                width=480,
+                height=400,
+                font_size=20,
+                line_height=1.6,
+                foreground="#c0caf5",
+                background="#000000",
+            ),
             stylesheet=stylesheet,
             images={},
-            width=480,
-            height=400,
-            font_size=20,
-            line_height=1.6,
-            foreground="#c0caf5",
-            background="#000000",
         )
         with Image.open(await session.page(0)) as black_page:
             black_data = black_page.convert("RGB").tobytes()
@@ -206,10 +211,16 @@ async def test_inline_styles_follow_font_zoom_and_user_line_height(
     session_loose = RenderSession(tmp_path / "loose", worker=native_render_worker)
     try:
         await session_tight.paginate(
-            prepared, stylesheet="", images={}, width=240, height=600, font_size=20, line_height=1.2
+            prepared,
+            spec=PageRenderSpec(width=240, height=600, font_size=20, line_height=1.2),
+            stylesheet="",
+            images={},
         )
         await session_loose.paginate(
-            prepared, stylesheet="", images={}, width=240, height=600, font_size=30, line_height=2.0
+            prepared,
+            spec=PageRenderSpec(width=240, height=600, font_size=30, line_height=2.0),
+            stylesheet="",
+            images={},
         )
 
         assert session_tight.page_map is not None and session_loose.page_map is not None
@@ -277,7 +288,10 @@ async def test_kaiti_and_fangsong_fallback_to_songti_when_mobile_assets_missing(
     session = RenderSession(tmp_path / "render")
     try:
         count = await session.paginate(
-            prepared, stylesheet="", images={}, width=360, height=400, font_size=20, line_height=1.5
+            prepared,
+            spec=PageRenderSpec(width=360, height=400, font_size=20, line_height=1.5),
+            stylesheet="",
+            images={},
         )
         assert count == 1
         char_fonts = _pdf_char_fonts(await session.export_pdf())
@@ -312,15 +326,17 @@ async def test_pagination_allows_single_line_orphans_and_widows_without_large_bo
     try:
         count = await session.paginate(
             prepared,
+            spec=PageRenderSpec(
+                width=1248,
+                height=height,
+                font_size=font_size,
+                line_height=line_height,
+                letter_spacing_scale=0.0,
+                margin_x=32,
+                margin_y=margin_y,
+            ),
             stylesheet=stylesheet,
             images={},
-            width=1248,
-            height=height,
-            font_size=font_size,
-            line_height=line_height,
-            letter_spacing_scale=0.0,
-            margin_x=32,
-            margin_y=margin_y,
         )
         assert count == 2
         assert session.page_map is not None

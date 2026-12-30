@@ -173,7 +173,7 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
         mounted: list[AutoImage | SixelImage] = []
         width_cols = self.page_cols
         for index in resident:
-            path = paths.get(index, self.session.directory / f"page-{index}.png")
+            path = paths.get(index, self.session.page_path(index))
             if Image is SixelImage and path.is_file():
                 cell = get_cell_size()
                 path = prepare_sixel(
@@ -257,7 +257,7 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
         renders = [
             PageSelectionRender(
                 page=page_index,
-                path=self.session.directory / f"page-{page_index}.png",
+                path=self.session.page_path(page_index),
                 cursor=cursor if cursor is not None and cursor.page == page_index else None,
                 selected_glyphs=tuple(selected_by_page.get(page_index, ())),
                 lines=tuple(lines_by_page.get(page_index, ())),
@@ -292,7 +292,7 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
         for label, annotation in hints:
             hints_by_page.setdefault(annotation.page, []).append((label, annotation))
             if annotation.page not in page_paths:
-                page_paths[annotation.page] = self.session.directory / f"page-{annotation.page}.png"
+                page_paths[annotation.page] = self.session.page_path(annotation.page)
         self.hint_overlay.paint(
             hints_by_page,
             page_paths,

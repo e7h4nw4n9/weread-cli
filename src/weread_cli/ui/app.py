@@ -411,15 +411,15 @@ class WereadApp(App[None]):
         automatic = self.recovery is None
         graphic = reader.graphic_screen
         point = reader.recovery_point
-        settings = reader.recovery_settings
+        layout = reader.recovery_layout
         if graphic is not None:
-            settings = (graphic.font_scale, graphic.line_height, graphic.letter_spacing_scale)
+            layout = graphic.dynamic_layout
             point = graphic.resume_position
             anchor = graphic.recovery_anchor()
             if anchor is not None:
                 stamp = graphic.saved_progress.updated_at if graphic.saved_progress else None
                 point = ResumePoint(anchor, stamp, "local", "恢复重新登录前的位置。")
-        self.recovery = ReadingRecovery(reader, point, *settings)
+        self.recovery = ReadingRecovery(reader, point, layout)
         self.account.web_status = "已失效"
         self.recovery_loading = True
         try:
@@ -471,11 +471,7 @@ class WereadApp(App[None]):
                 reader_config=self.config.reader,
             )
             reader.recovery_point = recovery.point
-            reader.recovery_settings = (
-                recovery.font_scale,
-                recovery.line_height,
-                recovery.letter_spacing_scale,
-            )
+            reader.recovery_layout = recovery.layout
             reader.record_start = False
             recovery.reader = reader
             await self.push_screen(reader)

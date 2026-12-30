@@ -27,6 +27,7 @@ from weread_cli.account.account import AccountService
 from weread_cli.account.credentials import Credentials, CredentialStore
 from weread_cli.core.config import AppConfig, ReaderConfig
 from weread_cli.rendering.graphics_render import RenderError
+from weread_cli.rendering.render_spec import DynamicLayout
 from weread_cli.storage.progress import ProgressStore
 from weread_cli.terminal import terminal
 from weread_cli.ui.app import WereadApp
@@ -174,7 +175,7 @@ async def test_config_precedence_and_static_layout_passthrough(
             1.8,
             0.6,
         )
-        assert screen_a.rendered_settings == (1.2, 1.8, 0.6)
+        assert screen_a.rendered_layout == DynamicLayout(1.2, 1.8, 0.6)
         paginate_a = next(job for job in reversed(worker.jobs) if job["action"] == "paginate")
         assert paginate_a["margin_y"] == 36
         assert paginate_a["margin_x"] == 48
@@ -191,7 +192,7 @@ async def test_config_precedence_and_static_layout_passthrough(
             2.0,
             0.4,
         )
-        assert screen_b.rendered_settings == (1.5, 2.0, 0.4)
+        assert screen_b.rendered_layout == DynamicLayout(1.5, 2.0, 0.4)
         paginate_b = next(job for job in reversed(worker.jobs) if job["action"] == "paginate")
         assert paginate_b["margin_y"] == 36
         assert paginate_b["margin_x"] == 48
@@ -367,7 +368,7 @@ async def test_sqlite_error_during_book_layout_save_degrades_without_interruptin
         await wait_for_render_settled(screen, pilot)
 
         assert screen.font_scale == 1.1
-        assert screen.rendered_settings[0] == 1.1
+        assert screen.rendered_layout.font_scale == 1.1
         assert any("排版保存失败" in msg for msg in notices)
 
 
@@ -403,7 +404,7 @@ async def test_first_render_failure_keeps_initial_config_settings_instead_of_har
             app.screen.line_height,
             app.screen.letter_spacing_scale,
         ) == (1.3, 1.9, 0.6)
-        assert app.screen.rendered_settings == (1.3, 1.9, 0.6)
+        assert app.screen.rendered_layout == DynamicLayout(1.3, 1.9, 0.6)
 
 
 async def test_shift_r_does_not_reset_layout_during_annotation_select_mode(

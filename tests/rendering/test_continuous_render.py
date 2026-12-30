@@ -8,6 +8,7 @@ from PIL import Image
 from weread_cli.reading.source_positions import prepare_document
 from weread_cli.rendering.color_contrast import TARGET_ANNOTATION_CONTRAST, contrast_ratio
 from weread_cli.rendering.graphics_render import RenderSession, RenderWorkerProcess
+from weread_cli.rendering.render_spec import PageRenderSpec
 
 pytestmark = [pytest.mark.macos_native, pytest.mark.asyncio(loop_scope="module")]
 
@@ -43,12 +44,11 @@ async def test_page_uses_terminal_colors_and_keeps_images_unchanged(
                 '<span style="color:#f0e040">亮黄批注</span></p>'
                 '<img src="red.png">'
             ),
+            spec=PageRenderSpec(
+                width=320, height=400, foreground=foreground, background=background
+            ),
             stylesheet="",
             images={"red.png": picture},
-            width=320,
-            height=400,
-            foreground=foreground,
-            background=background,
         )
         with Image.open(await session.page(0)) as page:
             assert page.getchannel("A").getextrema()[0] == 0
@@ -86,7 +86,9 @@ async def test_visible_lines_match_final_layout_and_count_only_nonblank_characte
     prepared = prepare_document(source)
     session = RenderSession(tmp_path, worker=native_render_worker)
     try:
-        await session.paginate(prepared, stylesheet="", images={}, width=320, height=400)
+        await session.paginate(
+            prepared, spec=PageRenderSpec(width=320, height=400), stylesheet="", images={}
+        )
         mapping = session.page_map
         assert mapping is not None
         lines = mapping.visible_lines(0, 0, 400)
@@ -120,10 +122,9 @@ async def test_viewport_showing_only_inline_image_does_not_count_text_below_it(
     try:
         await session.paginate(
             prepare_document('<p><img src="tall.png">甲乙</p>'),
+            spec=PageRenderSpec(width=320, height=400),
             stylesheet="",
             images={"tall.png": picture},
-            width=320,
-            height=400,
         )
         mapping = session.page_map
         assert mapping is not None
@@ -150,12 +151,11 @@ async def test_inline_svg_keeps_its_original_current_color(
     try:
         await session.paginate(
             '<svg width="32" height="32" style="color:red"><rect width="32" height="32" fill="currentColor"/></svg>',
+            spec=PageRenderSpec(
+                width=320, height=400, foreground=foreground, background=background
+            ),
             stylesheet="",
             images={},
-            width=320,
-            height=400,
-            foreground=foreground,
-            background=background,
         )
         with Image.open(await session.page(0)) as page:
             assert page.convert("RGB").getpixel((50, 50)) == (255, 0, 0)
@@ -171,7 +171,9 @@ async def test_character_cells_follow_native_graphemes_and_original_source(
     prepared = prepare_document("<p>甲乙 e\u0301 😀 &amp;甲</p>")
     session = RenderSession(tmp_path, worker=native_render_worker)
     try:
-        await session.paginate(prepared, stylesheet="", images={}, width=320, height=400)
+        await session.paginate(
+            prepared, spec=PageRenderSpec(width=320, height=400), stylesheet="", images={}
+        )
         mapping = session.page_map
         assert mapping is not None
         cells = mapping.characters
@@ -200,7 +202,10 @@ async def test_native_cursor_rectangles_contain_the_actual_pdf_characters(
     session = RenderSession(tmp_path, worker=native_render_worker)
     try:
         await session.paginate(
-            prepare_document("<p>甲乙</p>"), stylesheet="", images={}, width=320, height=400
+            prepare_document("<p>甲乙</p>"),
+            spec=PageRenderSpec(width=320, height=400),
+            stylesheet="",
+            images={},
         )
         assert session.page_map is not None
         with pdfium.PdfDocument(await session.export_pdf()) as pdf:
@@ -233,12 +238,11 @@ async def test_cjk_size_matches_terminal_grid(
     try:
         await session.paginate(
             prepare_document("<p>甲乙丙丁</p>"),
+            spec=PageRenderSpec(
+                width=600, height=400, font_size=font_size, letter_spacing_scale=0.0
+            ),
             stylesheet="",
             images={},
-            width=600,
-            height=400,
-            font_size=font_size,
-            letter_spacing_scale=0.0,
         )
         assert session.page_map is not None
         for cell in session.page_map.characters:
@@ -246,11 +250,9 @@ async def test_cjk_size_matches_terminal_grid(
 
         await session.paginate(
             prepare_document("<p>甲乙丙丁</p>"),
+            spec=PageRenderSpec(width=600, height=400, font_size=font_size),
             stylesheet="",
             images={},
-            width=600,
-            height=400,
-            font_size=font_size,
         )
         assert session.page_map is not None
         # 默认 1.0 倍阅读字间距下，中间汉字「丙」字素宽度应包含完整 0.16em 中文基准字间距。

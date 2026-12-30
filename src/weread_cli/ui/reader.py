@@ -30,6 +30,7 @@ from weread_cli.reading.session_coordinator import (
 )
 from weread_cli.reading.source_positions import prepare_document
 from weread_cli.rendering.graphics_render import RenderWorkerFactory
+from weread_cli.rendering.render_spec import DynamicLayout
 from weread_cli.rendering.session_render_cache import SessionRenderWorkspace
 from weread_cli.storage.progress import ProgressStore
 from weread_cli.sync.exit_queue import BookExitSyncQueue
@@ -99,7 +100,7 @@ class ReaderScreen(Screen[None]):
         self.progress = progress
         self.resume_plan = resume_plan
         self.recovery_point: ResumePoint | None = None
-        self.recovery_settings, self.has_book_layout_override = self._resolve_initial_layout()
+        self.recovery_layout, self.has_book_layout_override = self._resolve_initial_layout()
         self.load_notice = load_notice
         self.load_version = 0
         self.prefetch_timer: Timer | None = None
@@ -128,8 +129,8 @@ class ReaderScreen(Screen[None]):
             ),
         )
 
-    def _resolve_initial_layout(self) -> tuple[tuple[float, float, float], bool]:
-        """按 单书排版覆写 > 本地整体配置 解析本书初始排版三元组及是否存在单书覆写。"""
+    def _resolve_initial_layout(self) -> tuple[DynamicLayout, bool]:
+        """按 单书排版覆写 > 本地整体配置 解析本书初始动态排版及是否存在单书覆写。"""
         if self.progress is not None and self.book.account_id:
             try:
                 saved = self.progress.book_layout(self.book.account_id, self.book.book_id)
@@ -137,20 +138,19 @@ class ReaderScreen(Screen[None]):
                 failure("progress.book_layout.load", error, book_id=self.book.book_id)
                 saved = None
             if saved is not None:
-                return (saved.font_scale, saved.line_height, saved.letter_spacing_scale), True
-        return (
-            self.reader_config.font_scale,
-            self.reader_config.line_height,
-            self.reader_config.letter_spacing_scale,
-        ), False
+                return (
+                    DynamicLayout(
+                        font_scale=saved.font_scale,
+                        line_height=saved.line_height,
+                        letter_spacing_scale=saved.letter_spacing_scale,
+                    ),
+                    True,
+                )
+        return DynamicLayout.from_reader_config(self.reader_config), False
 
     def _snapshot_graphic_layout(self, graphic: GraphicsScreen) -> None:
-        """从活跃图形书页同步当前排版三元组与单书覆写状态，供切章与重载复用。"""
-        self.recovery_settings = (
-            graphic.font_scale,
-            graphic.line_height,
-            graphic.letter_spacing_scale,
-        )
+        """从活跃图形书页同步当前动态排版与单书覆写状态，供切章与重载复用。"""
+        self.recovery_layout = graphic.dynamic_layout
         self.has_book_layout_override = graphic.has_book_layout_override
 
     @property
@@ -398,8 +398,8 @@ class ReaderScreen(Screen[None]):
             or self.graphic_screen is not graphic
         ):
             return
-        viewport = graphic.prerender_viewport()
-        if viewport is None:
+        spec = graphic.prerender_spec()
+        if spec is None:
             return
         try:
             bundle = self.provider.load_cached_chapter_bundle(self.book, chapter)
@@ -423,31 +423,13 @@ class ReaderScreen(Screen[None]):
             or not graphic.is_idle_for_prerender()
         ):
             return
-        (
-            width,
-            height,
-            font_size,
-            line_height,
-            letter_spacing_scale,
-            foreground,
-            background,
-        ) = viewport
         await self._render_workspace.prerender_chapter(
             prepared,
+            spec=spec,
             book_id=self.book.book_id,
             chapter_uid=chapter.uid,
             stylesheet=stylesheet,
             images=images,
-            width=width,
-            height=height,
-            font_size=font_size,
-            line_height=line_height,
-            letter_spacing_scale=letter_spacing_scale,
-            foreground=foreground,
-            background=background,
-            margin_y=self.reader_config.margin_y,
-            margin_x=self.reader_config.margin_x,
-            font_family=self.reader_config.font_family,
         )
 
     def start_load(
@@ -546,6 +528,7 @@ class ReaderScreen(Screen[None]):
                     load_notice=self.load_notice,
                     prefer_cache=prefer_cache,
                     reader_config=self.reader_config,
+                    initial_layout=self.recovery_layout,
                     has_book_layout_override=self.has_book_layout_override,
                 ),
                 callbacks=GraphicsCallbacks(
@@ -558,12 +541,6 @@ class ReaderScreen(Screen[None]):
                 ),
                 render=GraphicsRenderOptions(workspace=self.render_workspace),
             )
-            (
-                self.graphic_screen.font_scale,
-                self.graphic_screen.line_height,
-                self.graphic_screen.letter_spacing_scale,
-            ) = self.recovery_settings
-            self.graphic_screen.rendered_settings = self.recovery_settings
             self.record_start = False
             self.recovery_point = None
             self.app.push_screen(

@@ -17,6 +17,7 @@ from weread_cli.rendering.graphics_render import (
     RenderWorkerProcess,
     render_environment,
 )
+from weread_cli.rendering.render_spec import PageRenderSpec
 
 pytestmark = pytest.mark.macos_native
 
@@ -143,7 +144,6 @@ async def test_persistent_paginate_slices_target_anchor_page_without_writing_ful
             "height": 400,
             "foreground": "#000000",
             "target_anchor": {"run_id": anchor.run_id, "text_offset": anchor.text_offset},
-            "cell_height": 16,
         }
         process.stdin.write((json.dumps(paginate_job) + "\n").encode())
         await process.stdin.drain()
@@ -307,7 +307,8 @@ async def test_render_session_reuses_persistent_worker_across_paginate_rasterize
             '<p style="break-before:page">末页</p>'
             "</body></html>"
         )
-        assert await first.paginate(source, stylesheet="", images={}, width=320, height=400) == 3
+        spec = PageRenderSpec(width=320, height=400)
+        assert await first.paginate(source, spec=spec, stylesheet="", images={}) == 3
         first_pid = worker.pid
         assert first_pid is not None
         assert len(spawned) == 1
@@ -322,10 +323,7 @@ async def test_render_session_reuses_persistent_worker_across_paginate_rasterize
 
         # 共享同一 worker 的第二个会话同样复用该进程，关闭单会话不终止共享 worker。
         assert (
-            await second.paginate(
-                source, stylesheet="", images={}, width=320, height=400, landing="end"
-            )
-            == 3
+            await second.paginate(source, spec=spec, stylesheet="", images={}, landing="end") == 3
         )
         assert worker.pid == first_pid
         assert len(spawned) == 1
@@ -377,9 +375,10 @@ async def test_render_worker_recovers_after_cancellation_and_unexpected_crash(
     worker = RenderWorkerProcess()
     session = RenderSession(tmp_path, worker=worker)
     try:
+        spec = PageRenderSpec(width=320, height=400)
         # 1. 任务取消：立即终止并回收旧进程。
         task = asyncio.create_task(
-            session.paginate("<p>甲</p>", stylesheet="", images={}, width=320, height=400)
+            session.paginate("<p>甲</p>", spec=spec, stylesheet="", images={})
         )
         await asyncio.wait_for(slow_started.wait(), timeout=5)
         task.cancel()
@@ -391,16 +390,13 @@ async def test_render_worker_recovers_after_cancellation_and_unexpected_crash(
         # 2. 进程异常退出：抛出 RenderError 并回收旧进程。
         mode = "crash"
         with pytest.raises(RenderError):
-            await session.paginate("<p>乙</p>", stylesheet="", images={}, width=320, height=400)
+            await session.paginate("<p>乙</p>", spec=spec, stylesheet="", images={})
         assert children[1].returncode == 2
         assert worker.pid is None
 
         # 3. 后续任务透明拉起新进程并正常完成排版与出图。
         mode = "real"
-        assert (
-            await session.paginate("<p>丙</p>", stylesheet="", images={}, width=320, height=400)
-            == 1
-        )
+        assert await session.paginate("<p>丙</p>", spec=spec, stylesheet="", images={}) == 1
         assert worker.pid == children[2].pid
         assert (await session.page(0)).is_file()
     finally:
@@ -426,20 +422,19 @@ async def test_render_session_paginate_slices_target_anchor_and_landing_end(tmp_
     anchored = RenderSession(tmp_path / "anchored", worker=worker)
     ended = RenderSession(tmp_path / "ended", worker=worker)
     try:
+        spec = PageRenderSpec(width=320, height=400)
         count = await anchored.paginate(
             prepared,
+            spec=spec,
             stylesheet="",
             images={},
-            width=320,
-            height=400,
             target_anchor=anchor,
-            cell_height=16,
         )
         assert count == 4
         assert not (anchored.directory / "chapter.pdf").exists()
         assert (anchored.directory / "page-2.png").is_file()
         assert not (anchored.directory / "page-0.png").exists()
-        assert (await anchored.page(2)) == anchored.directory / "page-2.png"
+        assert (await anchored.page(2)) == anchored.page_path(2)
 
         pdf_path = await anchored.export_pdf()
         assert pdf_path.is_file()
@@ -448,10 +443,9 @@ async def test_render_session_paginate_slices_target_anchor_and_landing_end(tmp_
 
         end_count = await ended.paginate(
             prepared,
+            spec=spec,
             stylesheet="",
             images={},
-            width=320,
-            height=400,
             landing="end",
         )
         assert end_count == 4

@@ -1,7 +1,6 @@
 """以整页图像显示 XHTML/CSS 排版结果。"""
 
 import asyncio
-import math
 import sqlite3
 from collections.abc import Callable, Sequence
 from contextlib import suppress
@@ -22,7 +21,7 @@ from textual.worker import WorkType
 from textual_image.widget import AutoImage, Image, SixelImage
 
 from weread_cli.core.annotations import Annotation
-from weread_cli.core.config import ReaderConfig, has_sufficient_viewport
+from weread_cli.core.config import ReaderConfig
 from weread_cli.core.diagnostics import debug, failure, info, warning
 from weread_cli.core.models import Chapter, ChapterDocument
 from weread_cli.core.positions import ContentAnchor, PositionError, VisibleLine
@@ -36,7 +35,7 @@ from weread_cli.reading.text_selection import (
     TextSelectionSession,
     build_selection_snapshot,
 )
-from weread_cli.rendering import graphics_render
+from weread_cli.rendering import render_process
 from weread_cli.rendering.graphics_render import (
     RenderError,
     RenderSession,
@@ -49,6 +48,7 @@ from weread_cli.rendering.page_layout import (
     row_to_page_for_columns,
     spread_pages_for_index,
 )
+from weread_cli.rendering.render_spec import DynamicLayout, PageRenderSpec
 from weread_cli.rendering.session_render_cache import SessionRenderWorkspace
 from weread_cli.storage.progress import ProgressStore
 from weread_cli.sync.position_sync import PositionSync
@@ -88,6 +88,7 @@ class GraphicsSessionOptions:
     load_notice: tuple[str, int] | None = None
     prefer_cache: bool = True
     reader_config: ReaderConfig = field(default_factory=ReaderConfig)
+    initial_layout: DynamicLayout | None = None
     has_book_layout_override: bool = False
 
 
@@ -165,7 +166,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         self.prefer_cache = session_opts.prefer_cache
         self.reading_ready = callback_opts.reading_ready
         self._reading_ready_notified = False
-        self._last_ready_viewport: tuple[int, int, float, float, float, str, str] | None = None
+        self._last_ready_spec: PageRenderSpec | None = None
         self.chapter_requested = False
         self.displayed_frame: tuple[int, int, int] | None = None
         self.session_expired = callback_opts.session_expired
@@ -189,7 +190,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             self.render_worker = (
                 render_opts.worker_factory()
                 if render_opts.worker_factory is not None
-                else graphics_render.create_render_worker()
+                else render_process.create_render_worker()
             )
             self._owns_render_worker = True
         self.session = RenderSession(
@@ -207,10 +208,12 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         self.reader_config = session_opts.reader_config
         self.has_book_layout_override = session_opts.has_book_layout_override
         self._pending_layout_sync: Literal["none", "save", "reset"] = "none"
-        self.font_scale = self.reader_config.font_scale
-        self.line_height = self.reader_config.line_height
-        self.letter_spacing_scale = self.reader_config.letter_spacing_scale
-        self.rendered_settings = (self.font_scale, self.line_height, self.letter_spacing_scale)
+        self.dynamic_layout: DynamicLayout = (
+            session_opts.initial_layout
+            if session_opts.initial_layout is not None
+            else DynamicLayout.from_reader_config(self.reader_config)
+        )
+        self.rendered_layout: DynamicLayout = self.dynamic_layout
         self.pages = ContinuousPages()
         self._blank_picture = Image()
         self.visible_lines: list[VisibleLine] = []
@@ -381,28 +384,32 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             page_layout=self.reader_config.page_layout,
         )
 
-    def prerender_viewport(self) -> tuple[int, int, float, float, float, str, str] | None:
-        """当前书页空闲且单页像素视口有效时，返回下一章预渲染所需的 (单页宽, 单页高, 字号, 行距, 字间距倍率, 前景色, 背景色)。"""
+    def _build_render_spec(
+        self, layout: PageLayoutGeometry, dynamic_layout: DynamicLayout | None = None
+    ) -> PageRenderSpec:
+        """按当前单页几何 layout 与动态排版设置构造不可变的单页渲染规格。"""
+        active_layout = self.dynamic_layout if dynamic_layout is None else dynamic_layout
+        return PageRenderSpec(
+            width=layout.page_width,
+            height=layout.page_height,
+            font_size=active_layout.font_size_px(self.capabilities.cell_width),
+            line_height=active_layout.line_height,
+            letter_spacing_scale=active_layout.letter_spacing_scale,
+            foreground=self.capabilities.foreground,
+            background=self.capabilities.background,
+            margin_y=self.reader_config.margin_y,
+            margin_x=self.reader_config.margin_x,
+            font_family=self.reader_config.font_family,
+        )
+
+    def prerender_spec(self) -> PageRenderSpec | None:
+        """当前书页空闲且单页像素视口有效时，返回下一章预渲染所需的单页渲染规格。"""
         if not self.is_idle_for_prerender():
             return None
         area = self.query_one("#graphics-page").content_size
         layout = self._resolve_page_layout(area)
-        if not has_sufficient_viewport(
-            layout.page_width,
-            layout.page_height,
-            margin_x=self.reader_config.margin_x,
-            margin_y=self.reader_config.margin_y,
-        ):
-            return None
-        return (
-            layout.page_width,
-            layout.page_height,
-            self.font_size,
-            self.line_height,
-            self.letter_spacing_scale,
-            self.capabilities.foreground,
-            self.capabilities.background,
-        )
+        spec = self._build_render_spec(layout)
+        return spec if spec.has_sufficient_viewport() else None
 
     async def wait_until_settled(self) -> None:
         """若当前书页已完成首帧展示并正在归档临时 PDF，则等待本次归档收口后再判断空闲态。"""
@@ -570,13 +577,10 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 return
             started = monotonic()
             area = self.query_one("#graphics-page").content_size
-            font_scale, line_height, letter_spacing_scale = (
-                self.font_scale,
-                self.line_height,
-                self.letter_spacing_scale,
-            )
-            font_size = self.font_size
+            dynamic_layout = self.dynamic_layout
+            font_size = dynamic_layout.font_size_px(self.capabilities.cell_width)
             layout = self._resolve_page_layout(area, font_size=font_size)
+            spec = self._build_render_spec(layout, dynamic_layout)
             pending = RenderSession(
                 self.provider.cache_root.parent / "render",
                 worker=self.render_worker,
@@ -588,21 +592,11 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             assert self.resources is not None and self.stylesheet is not None
             await pending.paginate(
                 self.prepared,
+                spec=spec,
                 stylesheet=self.stylesheet,
                 images=self.resources.paths,
-                width=layout.page_width,
-                height=layout.page_height,
-                font_size=font_size,
-                line_height=line_height,
-                letter_spacing_scale=letter_spacing_scale,
-                foreground=self.capabilities.foreground,
-                background=self.capabilities.background,
-                margin_y=self.reader_config.margin_y,
-                margin_x=self.reader_config.margin_x,
-                font_family=self.reader_config.font_family,
                 target_anchor=anchor,
                 landing=self.landing,
-                cell_height=self.capabilities.cell_height,
                 columns=layout.columns,
                 book_id=self.document.book.book_id,
                 chapter_uid=self.document.chapter.uid,
@@ -659,24 +653,14 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 for loading in self.query("#graphics-loading").results(LoadingState):
                     loading.hide()
                 self.post_message(ReadingReady(self))
-                current_viewport = (
-                    layout.page_width,
-                    layout.page_height,
-                    font_size,
-                    line_height,
-                    letter_spacing_scale,
-                    self.capabilities.foreground,
-                    self.capabilities.background,
-                )
                 if self.reading_ready is not None and (
-                    not self._reading_ready_notified
-                    or current_viewport != self._last_ready_viewport
+                    not self._reading_ready_notified or spec != self._last_ready_spec
                 ):
                     self._reading_ready_notified = True
-                    self._last_ready_viewport = current_viewport
+                    self._last_ready_spec = spec
                     self.reading_ready()
-                self.rendered_settings = font_scale, line_height, letter_spacing_scale
-                self._commit_pending_layout_sync(font_scale, line_height, letter_spacing_scale)
+                self.rendered_layout = dynamic_layout
+                self._commit_pending_layout_sync(dynamic_layout)
                 for error_bar in self.query("#graphics-error").results(Static):
                     error_bar.display = False
                 self.update_status()
@@ -688,9 +672,9 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                     page_count=pending.page_count,
                     columns=layout.columns,
                     page_width=layout.page_width,
-                    font_scale=font_scale,
-                    line_height=line_height,
-                    letter_spacing_scale=letter_spacing_scale,
+                    font_scale=dynamic_layout.font_scale,
+                    line_height=dynamic_layout.line_height,
+                    letter_spacing_scale=dynamic_layout.letter_spacing_scale,
                     cache_hit=pending.cache_hit,
                     elapsed_ms=round((monotonic() - started) * 1000),
                 )
@@ -738,7 +722,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 loading.hide()
             failure("render", error)
             self._pending_layout_sync = "none"
-            self.font_scale, self.line_height, self.letter_spacing_scale = self.rendered_settings
+            self.dynamic_layout = self.rendered_layout
             report(self, "render", version, str(error), finished=True, level="error")
         finally:
             if previous is not None:
@@ -819,22 +803,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 )
                 self.notify(f"本地阅读位置保存失败：{error}", severity="error")
 
-    def _layout_matches_default(
-        self, font_scale: float, line_height: float, letter_spacing_scale: float
-    ) -> bool:
-        """判断给定排版三元组是否与当前本地整体配置完全一致。"""
-        return (
-            math.isclose(font_scale, self.reader_config.font_scale, abs_tol=1e-6)
-            and math.isclose(line_height, self.reader_config.line_height, abs_tol=1e-6)
-            and math.isclose(
-                letter_spacing_scale, self.reader_config.letter_spacing_scale, abs_tol=1e-6
-            )
-        )
-
-    def _save_book_layout_override(
-        self, font_scale: float, line_height: float, letter_spacing_scale: float
-    ) -> bool:
-        """持久化当前账号下本书的单书排版覆写；遇 SQLite 错误降级提示不阻断阅读。"""
+    def _save_book_layout_override(self, layout: DynamicLayout) -> bool:
+        """持久化当前账号下本书的单书排版覆写 layout；遇 SQLite 错误降级提示不阻断阅读。"""
         if self.progress is None or not self.document.book.account_id:
             self.has_book_layout_override = True
             return True
@@ -842,9 +812,9 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             self.progress.save_book_layout(
                 self.document.book.account_id,
                 self.document.book.book_id,
-                font_scale=font_scale,
-                line_height=line_height,
-                letter_spacing_scale=letter_spacing_scale,
+                font_scale=layout.font_scale,
+                line_height=layout.line_height,
+                letter_spacing_scale=layout.letter_spacing_scale,
             )
         except sqlite3.Error as error:
             failure("progress.book_layout.save", error, book_id=self.document.book.book_id)
@@ -870,21 +840,19 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         self.has_book_layout_override = False
         return True, deleted
 
-    def _commit_pending_layout_sync(
-        self, font_scale: float, line_height: float, letter_spacing_scale: float
-    ) -> None:
-        """重排成功渲染后按挂起意图写入或清除单书排版覆写。"""
+    def _commit_pending_layout_sync(self, layout: DynamicLayout) -> None:
+        """重排成功渲染后按挂起意图写入或清除单书排版覆写 layout。"""
         mode = self._pending_layout_sync
         if mode == "none":
             return
         self._pending_layout_sync = "none"
         if mode == "save":
-            if self._layout_matches_default(font_scale, line_height, letter_spacing_scale):
+            if layout.matches(self.reader_config):
                 self._clear_book_layout_override(
                     notify_error="本书排版状态更新失败，已仅在本次阅读生效。"
                 )
             else:
-                self._save_book_layout_override(font_scale, line_height, letter_spacing_scale)
+                self._save_book_layout_override(layout)
             return
         ok, _ = self._clear_book_layout_override(
             notify_error="还原记录清除失败，已仅在本次阅读生效。"
@@ -917,65 +885,61 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         return True
 
     @property
+    def font_scale(self) -> float:
+        """当前生效或待重排的阅读字号倍率。"""
+        return self.dynamic_layout.font_scale
+
+    @property
+    def line_height(self) -> float:
+        """当前生效或待重排的行距倍数。"""
+        return self.dynamic_layout.line_height
+
+    @property
+    def letter_spacing_scale(self) -> float:
+        """当前生效或待重排的阅读字间距倍率。"""
+        return self.dynamic_layout.letter_spacing_scale
+
+    @property
     def font_size(self) -> float:
-        """按终端网格及本机视觉验收确认的0.9校准系数计算像素字号。"""
-        return 1.8 * self.capabilities.cell_width * self.font_scale
+        """按终端网格与动态排版值对象换算正文像素字号。"""
+        return self.dynamic_layout.font_size_px(self.capabilities.cell_width)
+
+    def _apply_layout_adjustment(self, adjust: Callable[[DynamicLayout], DynamicLayout]) -> None:
+        """应用动态排版步进调整并在重排未启动时自动回退内存状态。"""
+        if self.session.page_map is None:
+            self.notify("正在完成首次排版，请稍候。")
+            return
+        try:
+            target = adjust(self.dynamic_layout)
+        except ValueError as error:
+            self.notify(str(error))
+            return
+        previous = self.dynamic_layout
+        self.dynamic_layout = target
+        if not self.reflow(layout_sync="save"):
+            self.dynamic_layout = previous
 
     def action_font(self, offset: float) -> None:
         """按 offset 调整相对于终端网格的字号倍率。"""
-        if self.session.page_map is None:
-            self.notify("正在完成首次排版，请稍候。")
-            return
-        target = round(self.font_scale + offset, 1)
-        if target <= 0:
-            self.notify("字号倍率必须大于零。")
-            return
-        previous = self.font_scale
-        self.font_scale = target
-        if not self.reflow(layout_sync="save"):
-            self.font_scale = previous
+        self._apply_layout_adjustment(lambda layout: layout.adjust_font_scale(offset))
 
     def action_spacing(self, offset: float) -> None:
         """按 offset 调整正数行高倍数。"""
-        if self.session.page_map is None:
-            self.notify("正在完成首次排版，请稍候。")
-            return
-        target = round(self.line_height + offset, 1)
-        if target <= 0:
-            self.notify("行距必须大于零。")
-            return
-        previous = self.line_height
-        self.line_height = target
-        if not self.reflow(layout_sync="save"):
-            self.line_height = previous
+        self._apply_layout_adjustment(lambda layout: layout.adjust_line_height(offset))
 
     def action_letter_spacing(self, offset: float) -> None:
         """按 offset 调整非负阅读字间距倍率。"""
-        if self.session.page_map is None:
-            self.notify("正在完成首次排版，请稍候。")
-            return
-        target = round(self.letter_spacing_scale + offset, 1)
-        if target < 0:
-            self.notify("字间距倍率不能小于零。")
-            return
-        previous = self.letter_spacing_scale
-        self.letter_spacing_scale = target
-        if not self.reflow(layout_sync="save"):
-            self.letter_spacing_scale = previous
+        self._apply_layout_adjustment(lambda layout: layout.adjust_letter_spacing(offset))
 
     def action_reset_layout(self) -> None:
         """按 Shift+R 清除本书排版覆写并还原为本地整体配置，不改写阅读更新时间。"""
         if self.session.page_map is None:
             self.notify("正在完成首次排版，请稍候。")
             return
-        default_settings = (
-            self.reader_config.font_scale,
-            self.reader_config.line_height,
-            self.reader_config.letter_spacing_scale,
-        )
-        if self._layout_matches_default(
-            self.font_scale, self.line_height, self.letter_spacing_scale
-        ) and self._layout_matches_default(*self.rendered_settings):
+        default_layout = DynamicLayout.from_reader_config(self.reader_config)
+        if self.dynamic_layout.matches(default_layout) and self.rendered_layout.matches(
+            default_layout
+        ):
             if not self.has_book_layout_override:
                 self._pending_layout_sync = "none"
                 self.notify("当前已是默认排版配置。")
@@ -986,10 +950,10 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             self._pending_layout_sync = "none"
             self.notify("已还原为默认排版配置。")
             return
-        previous = (self.font_scale, self.line_height, self.letter_spacing_scale)
-        self.font_scale, self.line_height, self.letter_spacing_scale = default_settings
+        previous = self.dynamic_layout
+        self.dynamic_layout = default_layout
         if not self.reflow(layout_sync="reset"):
-            self.font_scale, self.line_height, self.letter_spacing_scale = previous
+            self.dynamic_layout = previous
 
     @property
     def picture(self) -> AutoImage | SixelImage:

@@ -378,7 +378,7 @@ def test_prepare_document_records_paragraph_break_whitespace_and_pre_metadata_wi
     """源文档解析记录段落、显式硬换行、行内折叠空白与保留换行上下文，且不改变正文版本、HTML 输出与渲染缓存指纹。"""
     from hashlib import sha256
 
-    from weread_cli.rendering.session_render_cache import build_render_fingerprint
+    from weread_cli.rendering.render_spec import PageRenderSpec
 
     source = (
         "<p><span>hello</span> <span>world</span><br/>第二行"
@@ -397,16 +397,17 @@ def test_prepare_document_records_paragraph_break_whitespace_and_pre_metadata_wi
         '<weread-text data-weread-run="t4">续</weread-text></p>'
         '<pre><weread-text data-weread-run="t5">a\nb</weread-text></pre>'
     )
-    fingerprint = build_render_fingerprint(
-        revision=prepared.revision,
-        stylesheet="",
-        images={},
+    fingerprint = PageRenderSpec(
         width=800,
         height=600,
         font_size=20.0,
         line_height=1.6,
         foreground="#ffffff",
         background="#000000",
+    ).fingerprint(
+        revision=prepared.revision,
+        stylesheet="",
+        images={},
     )
     assert fingerprint.revision == prepared.revision
 

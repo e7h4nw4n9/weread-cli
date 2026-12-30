@@ -1,12 +1,12 @@
 """阅读授权失效事件及仅在内存保留的恢复目标。"""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from textual.message import Message
 
 from weread_cli.reading.reading_resume import ResumePoint
-from weread_cli.rendering.letter_spacing import DEFAULT_LETTER_SPACING_SCALE
+from weread_cli.rendering.render_spec import DynamicLayout
 
 if TYPE_CHECKING:
     from weread_cli.ui.graphics_screen import GraphicsScreen
@@ -33,10 +33,8 @@ class ReadingReady(Message):
 
 @dataclass
 class ReadingRecovery:
-    """保留原 reader、位置与排版设置，取消扫码后仍可手动恢复。"""
+    """保留原 reader、位置与动态排版设置，取消扫码后仍可手动恢复。"""
 
     reader: "ReaderScreen"
     point: ResumePoint | None
-    font_scale: float
-    line_height: float
-    letter_spacing_scale: float = DEFAULT_LETTER_SPACING_SCALE
+    layout: DynamicLayout = field(default_factory=DynamicLayout)

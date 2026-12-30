@@ -12,6 +12,7 @@ from weread_cli.reading.text_selection import (
     extract_text,
 )
 from weread_cli.rendering.graphics_render import RenderSession, RenderWorkerProcess
+from weread_cli.rendering.render_spec import PageRenderSpec
 
 pytestmark = [pytest.mark.macos_native, pytest.mark.asyncio(loop_scope="module")]
 
@@ -33,12 +34,11 @@ async def test_long_paragraph_anchor_matches_actual_pdf_page(
     try:
         count = await session.paginate(
             prepared,
+            spec=PageRenderSpec(
+                width=320, height=400, font_size=font_size, line_height=line_height
+            ),
             stylesheet="",
             images={},
-            width=320,
-            height=400,
-            font_size=font_size,
-            line_height=line_height,
         )
         assert count >= 3
         assert session.page_map is not None
@@ -76,13 +76,15 @@ async def test_long_paragraph_anchor_matches_pdf_page_across_letter_spacing(
     try:
         count = await session.paginate(
             prepared,
+            spec=PageRenderSpec(
+                width=320,
+                height=400,
+                font_size=20,
+                line_height=1.6,
+                letter_spacing_scale=letter_spacing_scale,
+            ),
             stylesheet="",
             images={},
-            width=320,
-            height=400,
-            font_size=20,
-            line_height=1.6,
-            letter_spacing_scale=letter_spacing_scale,
         )
         assert count >= 2
         assert session.page_map is not None
@@ -115,7 +117,9 @@ async def test_preserved_txt_spaces_remain_addressable(
     assert prepared.source_offset(anchor) == 0
     session = RenderSession(tmp_path, worker=native_render_worker)
     try:
-        await session.paginate(prepared, stylesheet="", images={}, width=320, height=400)
+        await session.paginate(
+            prepared, spec=PageRenderSpec(width=320, height=400), stylesheet="", images={}
+        )
         assert session.page_map is not None
         assert session.page_map.locate(anchor) == 0
     finally:
@@ -132,7 +136,9 @@ async def test_missing_image_alternative_preserves_object_anchor(
     prepared = prepare_document(f'<img src="missing.png" alt="{alternative}"><p>正文</p>')
     session = RenderSession(tmp_path, worker=native_render_worker)
     try:
-        await session.paginate(prepared, stylesheet="", images={}, width=320, height=400)
+        await session.paginate(
+            prepared, spec=PageRenderSpec(width=320, height=400), stylesheet="", images={}
+        )
         assert session.page_map is not None
         images = [span for span in session.page_map.spans if span.run_id.startswith("i")]
         assert images and all(span.start == 0 and span.end == 1 for span in images)
@@ -163,7 +169,9 @@ async def test_hidden_image_does_not_match_alt_as_body(
     anchor = prepared.anchor_from_source(source.index("后续正文"))
     session = RenderSession(tmp_path, worker=native_render_worker)
     try:
-        await session.paginate(prepared, stylesheet="", images=images, width=320, height=400)
+        await session.paginate(
+            prepared, spec=PageRenderSpec(width=320, height=400), stylesheet="", images=images
+        )
         assert session.page_map is not None
         assert session.page_map.locate(anchor) == 0
         assert not any(span.run_id.startswith("i") for span in session.page_map.spans)
@@ -184,7 +192,12 @@ async def test_missing_image_has_short_placeholder_and_stable_following_anchor(
     try:
         for width in (320, 400):
             assert (
-                await session.paginate(prepared, stylesheet="", images={}, width=width, height=400)
+                await session.paginate(
+                    prepared,
+                    spec=PageRenderSpec(width=width, height=400),
+                    stylesheet="",
+                    images={},
+                )
                 == 1
             )
             assert session.page_map is not None
@@ -222,7 +235,10 @@ async def test_loaded_image_is_readable_only_in_its_actual_viewport(
     session = RenderSession(tmp_path, worker=native_render_worker)
     try:
         await session.paginate(
-            prepared, stylesheet="", images={"image.png": path}, width=320, height=400
+            prepared,
+            spec=PageRenderSpec(width=320, height=400),
+            stylesheet="",
+            images={"image.png": path},
         )
         assert session.page_map is not None
         images = session.page_map.readable_images(0, 0, 400)
@@ -253,7 +269,9 @@ async def test_xhtml_self_closing_title_does_not_swallow_body(
     anchor = prepared.anchor_from_source(source.index("正文首句"))
     session = RenderSession(tmp_path, worker=native_render_worker)
     try:
-        count = await session.paginate(prepared, stylesheet="", images={}, width=320, height=400)
+        count = await session.paginate(
+            prepared, spec=PageRenderSpec(width=320, height=400), stylesheet="", images={}
+        )
         assert count == 1
         assert session.page_map is not None
         assert session.page_map.locate(anchor) == 0
@@ -275,7 +293,10 @@ async def test_nonempty_source_producing_zero_spans_fails_explicitly(
     try:
         with pytest.raises(RenderError, match="图形排版失败"):
             await session.paginate(
-                prepared, stylesheet="body { display: none; }", images={}, width=320, height=400
+                prepared,
+                spec=PageRenderSpec(width=320, height=400),
+                stylesheet="body { display: none; }",
+                images={},
             )
     finally:
         await session.close()
@@ -301,12 +322,9 @@ async def test_native_glyph_boxes_restore_mixed_cjk_english_br_and_footnote_sele
     try:
         count = await session.paginate(
             prepared,
+            spec=PageRenderSpec(width=260, height=520, font_size=18, line_height=1.5),
             stylesheet="",
             images={},
-            width=260,
-            height=520,
-            font_size=18,
-            line_height=1.5,
         )
         assert count == 1
         assert session.page_map is not None
