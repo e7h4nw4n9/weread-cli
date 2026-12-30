@@ -1455,9 +1455,22 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         if self.reading_clock is not None:
             self.reading_clock.activity()
         if annotation.kind == "popup":
+            popup_annotations = [
+                item
+                for item in self.pages.annotations_at(self.pages.displayed_row)
+                if item.kind == "popup"
+            ]
+            try:
+                current_index = popup_annotations.index(annotation)
+                popup_texts = [item.text for item in popup_annotations]
+            except ValueError:
+                current_index = 0
+                popup_texts = [annotation.text]
             self.app.push_screen(
                 AnnotationModal(
                     annotation.text,
+                    items=popup_texts,
+                    index=current_index,
                     activity=self.reading_clock.activity if self.reading_clock else None,
                 ),
                 self._modal_closed,
