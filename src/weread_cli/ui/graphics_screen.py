@@ -26,6 +26,12 @@ from weread_cli.core.diagnostics import debug, failure, info, warning
 from weread_cli.core.models import Chapter, ChapterDocument
 from weread_cli.core.positions import ContentAnchor, PositionError, VisibleLine
 from weread_cli.reading.annotation_navigator import AnnotationNavigator
+from weread_cli.reading.book_layout import (
+    BookLayoutController,
+    LayoutChangeResult,
+    LayoutNotice,
+    bind_progress_layout_store,
+)
 from weread_cli.reading.navigation import ChapterTarget, JumpOrigin
 from weread_cli.reading.reading_clock import ReadingClock
 from weread_cli.reading.reading_resume import ResumePoint
@@ -88,6 +94,7 @@ class GraphicsSessionOptions:
     load_notice: tuple[str, int] | None = None
     prefer_cache: bool = True
     reader_config: ReaderConfig = field(default_factory=ReaderConfig)
+    book_layout: BookLayoutController | None = None
     initial_layout: DynamicLayout | None = None
     has_book_layout_override: bool = False
 
@@ -206,14 +213,21 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         self.stylesheet: str | None = None
         self.stylesheet_failed = False
         self.reader_config = session_opts.reader_config
-        self.has_book_layout_override = session_opts.has_book_layout_override
-        self._pending_layout_sync: Literal["none", "save", "reset"] = "none"
-        self.dynamic_layout: DynamicLayout = (
-            session_opts.initial_layout
-            if session_opts.initial_layout is not None
-            else DynamicLayout.from_reader_config(self.reader_config)
+        self.book_layout = (
+            session_opts.book_layout
+            if session_opts.book_layout is not None
+            else BookLayoutController(
+                self.reader_config,
+                store=bind_progress_layout_store(
+                    session_opts.progress,
+                    document.book.account_id,
+                    document.book.book_id,
+                ),
+                book_id=document.book.book_id,
+                initial_layout=session_opts.initial_layout,
+                has_override=session_opts.has_book_layout_override,
+            )
         )
-        self.rendered_layout: DynamicLayout = self.dynamic_layout
         self.pages = ContinuousPages()
         self._blank_picture = Image()
         self.visible_lines: list[VisibleLine] = []
@@ -659,8 +673,9 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                     self._reading_ready_notified = True
                     self._last_ready_spec = spec
                     self.reading_ready()
-                self.rendered_layout = dynamic_layout
-                self._commit_pending_layout_sync(dynamic_layout)
+                commit = self.book_layout.confirm_render(dynamic_layout)
+                if commit.notice is not None:
+                    self._notify_layout(commit.notice)
                 for error_bar in self.query("#graphics-error").results(Static):
                     error_bar.display = False
                 self.update_status()
@@ -721,8 +736,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             for loading in self.query("#graphics-loading").results(LoadingState):
                 loading.hide()
             failure("render", error)
-            self._pending_layout_sync = "none"
-            self.dynamic_layout = self.rendered_layout
+            self.book_layout.rollback()
             report(self, "render", version, str(error), finished=True, level="error")
         finally:
             if previous is not None:
@@ -803,65 +817,23 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 )
                 self.notify(f"本地阅读位置保存失败：{error}", severity="error")
 
-    def _save_book_layout_override(self, layout: DynamicLayout) -> bool:
-        """持久化当前账号下本书的单书排版覆写 layout；遇 SQLite 错误降级提示不阻断阅读。"""
-        if self.progress is None or not self.document.book.account_id:
-            self.has_book_layout_override = True
-            return True
-        try:
-            self.progress.save_book_layout(
-                self.document.book.account_id,
-                self.document.book.book_id,
-                font_scale=layout.font_scale,
-                line_height=layout.line_height,
-                letter_spacing_scale=layout.letter_spacing_scale,
-            )
-        except sqlite3.Error as error:
-            failure("progress.book_layout.save", error, book_id=self.document.book.book_id)
-            self.notify("本书排版保存失败，已仅在本次阅读生效。", severity="warning")
-            return False
-        self.has_book_layout_override = True
-        return True
+    def _notify_layout(self, notice: LayoutNotice) -> None:
+        """将单书排版控制器返回的提示按对应级别投递到界面通知。"""
+        self.notify(notice.message, severity=notice.severity)
 
-    def _clear_book_layout_override(self, *, notify_error: str) -> tuple[bool, bool]:
-        """清除当前账号下本书的单书排版覆写，返回 (操作是否成功, 是否实际删掉记录)。"""
-        if self.progress is None or not self.document.book.account_id:
-            had_override = self.has_book_layout_override
-            self.has_book_layout_override = False
-            return True, had_override
-        try:
-            deleted = self.progress.delete_book_layout(
-                self.document.book.account_id, self.document.book.book_id
-            )
-        except sqlite3.Error as error:
-            failure("progress.book_layout.delete", error, book_id=self.document.book.book_id)
-            self.notify(notify_error, severity="warning")
-            return False, False
-        self.has_book_layout_override = False
-        return True, deleted
-
-    def _commit_pending_layout_sync(self, layout: DynamicLayout) -> None:
-        """重排成功渲染后按挂起意图写入或清除单书排版覆写 layout。"""
-        mode = self._pending_layout_sync
-        if mode == "none":
+    def _apply_layout_change(self, action: Callable[[], LayoutChangeResult]) -> None:
+        """首次排版就绪后委托单书排版控制器执行调节或还原，无法启动重排时自动回滚未提交态。"""
+        if self.session.page_map is None:
+            self.notify("正在完成首次排版，请稍候。")
             return
-        self._pending_layout_sync = "none"
-        if mode == "save":
-            if layout.matches(self.reader_config):
-                self._clear_book_layout_override(
-                    notify_error="本书排版状态更新失败，已仅在本次阅读生效。"
-                )
-            else:
-                self._save_book_layout_override(layout)
-            return
-        ok, _ = self._clear_book_layout_override(
-            notify_error="还原记录清除失败，已仅在本次阅读生效。"
-        )
-        if ok:
-            self.notify("已还原为默认排版配置。")
+        change = action()
+        if change.notice is not None:
+            self._notify_layout(change.notice)
+        if change.needs_reflow and not self.reflow():
+            self.book_layout.rollback()
 
-    def reflow(self, *, layout_sync: Literal["none", "save", "reset"] = "none") -> bool:
-        """沿用当前阅读锚点连续重排；layout_sync 非 none 时登记渲染成功后的持久化意图。"""
+    def reflow(self) -> bool:
+        """沿用当前阅读锚点连续重排。"""
         page_map = self.session.page_map
         if page_map is None:
             return False
@@ -869,8 +841,6 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         if anchor is None:
             self.notify("当前页没有可定位的正文，无法保留位置。")
             return False
-        if layout_sync != "none":
-            self._pending_layout_sync = layout_sync
         if self.reading_clock is not None:
             self.reading_clock.activity()
         info(
@@ -885,75 +855,55 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         return True
 
     @property
+    def dynamic_layout(self) -> DynamicLayout:
+        """当前生效或待重排的动态排版三元组。"""
+        return self.book_layout.current
+
+    @property
+    def rendered_layout(self) -> DynamicLayout:
+        """最近一次确认渲染成功的动态排版三元组。"""
+        return self.book_layout.rendered
+
+    @property
+    def has_book_layout_override(self) -> bool:
+        """本书当前是否处于单书排版覆写状态。"""
+        return self.book_layout.has_override
+
+    @property
     def font_scale(self) -> float:
         """当前生效或待重排的阅读字号倍率。"""
-        return self.dynamic_layout.font_scale
+        return self.book_layout.current.font_scale
 
     @property
     def line_height(self) -> float:
         """当前生效或待重排的行距倍数。"""
-        return self.dynamic_layout.line_height
+        return self.book_layout.current.line_height
 
     @property
     def letter_spacing_scale(self) -> float:
         """当前生效或待重排的阅读字间距倍率。"""
-        return self.dynamic_layout.letter_spacing_scale
+        return self.book_layout.current.letter_spacing_scale
 
     @property
     def font_size(self) -> float:
         """按终端网格与动态排版值对象换算正文像素字号。"""
-        return self.dynamic_layout.font_size_px(self.capabilities.cell_width)
-
-    def _apply_layout_adjustment(self, adjust: Callable[[DynamicLayout], DynamicLayout]) -> None:
-        """应用动态排版步进调整并在重排未启动时自动回退内存状态。"""
-        if self.session.page_map is None:
-            self.notify("正在完成首次排版，请稍候。")
-            return
-        try:
-            target = adjust(self.dynamic_layout)
-        except ValueError as error:
-            self.notify(str(error))
-            return
-        previous = self.dynamic_layout
-        self.dynamic_layout = target
-        if not self.reflow(layout_sync="save"):
-            self.dynamic_layout = previous
+        return self.book_layout.current.font_size_px(self.capabilities.cell_width)
 
     def action_font(self, offset: float) -> None:
         """按 offset 调整相对于终端网格的字号倍率。"""
-        self._apply_layout_adjustment(lambda layout: layout.adjust_font_scale(offset))
+        self._apply_layout_change(lambda: self.book_layout.adjust_font_scale(offset))
 
     def action_spacing(self, offset: float) -> None:
         """按 offset 调整正数行高倍数。"""
-        self._apply_layout_adjustment(lambda layout: layout.adjust_line_height(offset))
+        self._apply_layout_change(lambda: self.book_layout.adjust_line_height(offset))
 
     def action_letter_spacing(self, offset: float) -> None:
         """按 offset 调整非负阅读字间距倍率。"""
-        self._apply_layout_adjustment(lambda layout: layout.adjust_letter_spacing(offset))
+        self._apply_layout_change(lambda: self.book_layout.adjust_letter_spacing(offset))
 
     def action_reset_layout(self) -> None:
         """按 Shift+R 清除本书排版覆写并还原为本地整体配置，不改写阅读更新时间。"""
-        if self.session.page_map is None:
-            self.notify("正在完成首次排版，请稍候。")
-            return
-        default_layout = DynamicLayout.from_reader_config(self.reader_config)
-        if self.dynamic_layout.matches(default_layout) and self.rendered_layout.matches(
-            default_layout
-        ):
-            if not self.has_book_layout_override:
-                self._pending_layout_sync = "none"
-                self.notify("当前已是默认排版配置。")
-                return
-            ok, _ = self._clear_book_layout_override(notify_error="还原记录清除失败，请稍后重试。")
-            if not ok:
-                return
-            self._pending_layout_sync = "none"
-            self.notify("已还原为默认排版配置。")
-            return
-        previous = self.dynamic_layout
-        self.dynamic_layout = default_layout
-        if not self.reflow(layout_sync="reset"):
-            self.dynamic_layout = previous
+        self._apply_layout_change(self.book_layout.request_reset)
 
     @property
     def picture(self) -> AutoImage | SixelImage:

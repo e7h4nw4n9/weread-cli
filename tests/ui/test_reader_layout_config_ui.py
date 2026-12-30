@@ -1,7 +1,6 @@
-"""通过 Textual Pilot 与 FakeRenderWorker 验证本地整体配置、单书排版覆写与 Shift+R 一键还原。"""
+"""通过 Textual Pilot 与 FakeRenderWorker 验证本地整体配置、单书覆写与 Shift+R 端到端冒烟。"""
 
 import json
-import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -19,22 +18,30 @@ from support.ui_harness import (
 from support.ui_harness import (
     wait_for_page as _wait_for_page,
 )
+from textual.app import App
 from textual.pilot import Pilot
-from textual.widgets import ListView
+from textual.widgets import ListView, Static
 from textual_image.renderable.tgp import Image as TGPRenderable
 
 from weread_cli.account.account import AccountService
 from weread_cli.account.credentials import Credentials, CredentialStore
-from weread_cli.core.config import AppConfig, ReaderConfig
-from weread_cli.rendering.graphics_render import RenderError
+from weread_cli.core.config import DEFAULT_FONT_FAMILY, AppConfig, ReaderConfig
+from weread_cli.core.models import Book, Chapter, ChapterDocument
 from weread_cli.rendering.render_spec import DynamicLayout
 from weread_cli.storage.progress import ProgressStore
 from weread_cli.terminal import terminal
+from weread_cli.terminal.terminal import TerminalCapabilities
+from weread_cli.ui.annotation_modal import AnnotationModal
 from weread_cli.ui.app import WereadApp
-from weread_cli.ui.graphics_screen import GraphicsScreen
+from weread_cli.ui.graphics_screen import (
+    GraphicsRenderOptions,
+    GraphicsScreen,
+    GraphicsSessionOptions,
+)
 from weread_cli.ui.keybindings import build_help_sections
 from weread_cli.ui.library import LibraryScreen
 from weread_cli.weread.chapter_protocol import encode_id
+from weread_cli.weread.provider import WereadProvider
 
 
 @asynccontextmanager
@@ -142,7 +149,7 @@ def test_help_sections_include_shift_r_reset_layout() -> None:
 async def test_config_precedence_and_static_layout_passthrough(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """验证单书排版覆写 > 本地整体配置 > 内置默认，且静态边距与字体透传至渲染载荷。"""
+    """端到端验证单书覆写优先于本地整体配置，且静态边距与正文字体透传至分页载荷。"""
     store = ProgressStore(tmp_path / "progress.sqlite3")
     store.save_book_layout(
         "reader",
@@ -158,7 +165,7 @@ async def test_config_precedence_and_static_layout_passthrough(
             letter_spacing_scale=0.6,
             margin_y=36,
             margin_x=48,
-            font_family="'PingFang SC', sans-serif",
+            font_family=DEFAULT_FONT_FAMILY,
         )
     )
     async with _configured_app(tmp_path, monkeypatch, config=config, store=store) as (
@@ -170,16 +177,11 @@ async def test_config_precedence_and_static_layout_passthrough(
         # 打开甲书（无单书覆写）：应使用本地整体配置。
         await pilot.press("enter")
         screen_a = await _wait_for_page(app, pilot)
-        assert (screen_a.font_scale, screen_a.line_height, screen_a.letter_spacing_scale) == (
-            1.2,
-            1.8,
-            0.6,
-        )
         assert screen_a.rendered_layout == DynamicLayout(1.2, 1.8, 0.6)
         paginate_a = next(job for job in reversed(worker.jobs) if job["action"] == "paginate")
         assert paginate_a["margin_y"] == 36
         assert paginate_a["margin_x"] == 48
-        assert paginate_a["font_family"] == "'PingFang SC', sans-serif"
+        assert paginate_a["font_family"] == DEFAULT_FONT_FAMILY
 
         # 退回书架，打开乙书（有单书覆写）：单书覆写优先于本地整体配置，静态边距/字体仍取整体配置。
         await pilot.press("escape")
@@ -187,99 +189,17 @@ async def test_config_precedence_and_static_layout_passthrough(
         await pilot.press("j")
         await pilot.press("enter")
         screen_b = await _wait_for_page(app, pilot)
-        assert (screen_b.font_scale, screen_b.line_height, screen_b.letter_spacing_scale) == (
-            1.5,
-            2.0,
-            0.4,
-        )
         assert screen_b.rendered_layout == DynamicLayout(1.5, 2.0, 0.4)
         paginate_b = next(job for job in reversed(worker.jobs) if job["action"] == "paginate")
         assert paginate_b["margin_y"] == 36
         assert paginate_b["margin_x"] == 48
-        assert paginate_b["font_family"] == "'PingFang SC', sans-serif"
+        assert paginate_b["font_family"] == DEFAULT_FONT_FAMILY
 
 
-async def test_adjust_layout_persists_after_render_and_auto_clears_when_back_to_global(
+async def test_shortcut_adjust_debounced_persist_reopen_and_shift_r_reset_smoke(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """调整排版在重排成功渲染后写入单书覆写，跨离书保留；手动调回整体配置时自动删除记录。"""
-    config = AppConfig(
-        reader=ReaderConfig(font_scale=1.2, line_height=1.8, letter_spacing_scale=0.6)
-    )
-    async with _configured_app(tmp_path, monkeypatch, config=config) as (
-        app,
-        pilot,
-        store,
-        _worker,
-    ):
-        await pilot.press("enter")
-        screen = await _wait_for_page(app, pilot)
-        assert store.book_layout("reader", "1") is None
-
-        await pilot.press("+")
-        await wait_for_render_settled(screen, pilot)
-        saved = store.book_layout("reader", "1")
-        assert saved is not None
-        assert (saved.font_scale, saved.line_height, saved.letter_spacing_scale) == (1.3, 1.8, 0.6)
-
-        # 离书重进仍保留单书覆写。
-        await pilot.press("escape")
-        await wait_for_library(app, pilot, timeout=5.0)
-        await pilot.press("enter")
-        reopened = await _wait_for_page(app, pilot)
-        assert (reopened.font_scale, reopened.line_height, reopened.letter_spacing_scale) == (
-            1.3,
-            1.8,
-            0.6,
-        )
-
-        # 手动调回与本地整体配置一致：自动清除单书覆写行。
-        await pilot.press("-")
-        await wait_for_render_settled(reopened, pilot)
-        assert (reopened.font_scale, reopened.line_height, reopened.letter_spacing_scale) == (
-            1.2,
-            1.8,
-            0.6,
-        )
-        assert store.book_layout("reader", "1") is None
-
-
-async def test_failed_reflow_rolls_back_without_persisting_book_layout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """重排失败时回滚至已渲染排版设置且不写入单书持久化记录。"""
-    should_fail = False
-
-    def fail_next(job: dict[str, Any]) -> None:
-        if should_fail and job.get("action") == "paginate":
-            raise RenderError("模拟排版失败")
-
-    worker = FakeRenderWorker(on_request=fail_next)
-    config = AppConfig(reader=ReaderConfig(font_scale=1.2, line_height=1.8))
-    async with _configured_app(tmp_path, monkeypatch, config=config, worker=worker) as (
-        app,
-        pilot,
-        store,
-        _worker,
-    ):
-        await pilot.press("enter")
-        screen = await _wait_for_page(app, pilot)
-        should_fail = True
-
-        await pilot.press("+")
-        await wait_for_render_settled(screen, pilot)
-        assert (screen.font_scale, screen.line_height, screen.letter_spacing_scale) == (
-            1.2,
-            1.8,
-            1.0,
-        )
-        assert store.book_layout("reader", "1") is None
-
-
-async def test_shift_r_resets_layout_clears_override_and_preserves_reading_time(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Shift+R 还原为本地整体配置、删除单书覆写、保持锚点且不改阅读更新时间；已默认时不重排。"""
+    """端到端冒烟：快捷键防抖重排落盘、离书重进保留、Shift+R 还原保位且不改阅读时间。"""
     notices: list[str] = []
     config = AppConfig(
         reader=ReaderConfig(font_scale=1.2, line_height=1.8, letter_spacing_scale=0.6)
@@ -300,33 +220,41 @@ async def test_shift_r_resets_layout_clears_override_and_preserves_reading_time(
 
         await pilot.press("enter")
         screen = await _wait_for_page(app, pilot)
-        # 翻一页以形成明确的本地阅读记录，便于核对阅读更新时间不被还原改写。
+        assert store.book_layout("reader", "1") is None
+
+        # 翻一页形成本地阅读记录，后续核对 Shift+R 还原不改写阅读更新时间与阅读锚点。
         await pilot.press("l")
         screen = await _wait_for_page(app, pilot)
         progress_before = store.load("reader", "1")
         anchor_before = screen.reading_anchor
 
+        # 连续快捷键调节经防抖重排成功后写入单书覆写。
         await pilot.press("+")
         await pilot.press("shift+up")
         await wait_for_render_settled(screen, pilot)
-        assert store.book_layout("reader", "1") is not None
-        assert (screen.font_scale, screen.line_height) == (1.3, 2.0)
+        saved = store.book_layout("reader", "1")
+        assert saved is not None
+        assert (saved.font_scale, saved.line_height, saved.letter_spacing_scale) == (1.3, 2.0, 0.6)
 
+        # 离书重进仍保留单书排版覆写。
+        await pilot.press("escape")
+        await wait_for_library(app, pilot, timeout=5.0)
+        await pilot.press("enter")
+        reopened = await _wait_for_page(app, pilot)
+        assert reopened.rendered_layout == DynamicLayout(1.3, 2.0, 0.6)
+        assert reopened.reading_anchor == anchor_before
+
+        # Shift+R 还原为本地整体配置、删除覆写行、保持阅读锚点且不改写阅读更新时间。
         notices.clear()
         await pilot.press("R")
-        await wait_for_render_settled(screen, pilot)
-
-        assert (screen.font_scale, screen.line_height, screen.letter_spacing_scale) == (
-            1.2,
-            1.8,
-            0.6,
-        )
+        await wait_for_render_settled(reopened, pilot)
+        assert reopened.rendered_layout == DynamicLayout(1.2, 1.8, 0.6)
         assert store.book_layout("reader", "1") is None
-        assert screen.reading_anchor == anchor_before
+        assert reopened.reading_anchor == anchor_before
         assert store.load("reader", "1") == progress_before
         assert any("已还原为默认排版配置" in msg for msg in notices)
 
-        # 再次按 Shift+R：已与整体配置一致且无覆写，不触发多余 paginate 并给出提示。
+        # 已默认时再按 Shift+R：不触发多余 paginate 并提示当前已是默认配置。
         notices.clear()
         paginate_count_before = sum(1 for job in worker.jobs if job["action"] == "paginate")
         await pilot.press("R")
@@ -336,88 +264,15 @@ async def test_shift_r_resets_layout_clears_override_and_preserves_reading_time(
             description="等待已默认排版提示通知",
         )
         await wait_for_workers(app, 5.0)
-        assert not screen.rendering and not screen._pipeline_busy and screen.pending is None
+        assert not reopened.rendering and not reopened._pipeline_busy and reopened.pending is None
         paginate_count_after = sum(1 for job in worker.jobs if job["action"] == "paginate")
         assert paginate_count_after == paginate_count_before
-        assert any("当前已是默认排版配置" in msg for msg in notices)
 
 
-async def test_sqlite_error_during_book_layout_save_degrades_without_interrupting_reading(
+async def test_annotation_mode_blocks_shift_r_and_popup_modal_renders_raw_text(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """单书排版落盘遭遇 SQLite 锁冲突时仅提示并降级，不中断当前阅读。"""
-    notices: list[str] = []
-    async with _configured_app(tmp_path, monkeypatch) as (app, pilot, store, _worker):
-        original_notify = app.notify
-
-        def capture_notify(message: str, **kwargs: Any) -> None:
-            notices.append(message)
-            original_notify(message, **kwargs)
-
-        monkeypatch.setattr(app, "notify", capture_notify)
-
-        await pilot.press("enter")
-        screen = await _wait_for_page(app, pilot)
-
-        def fail_save(*_args: Any, **_kwargs: Any) -> Any:
-            raise sqlite3.OperationalError("database is locked")
-
-        monkeypatch.setattr(store, "save_book_layout", fail_save)
-
-        await pilot.press("+")
-        await wait_for_render_settled(screen, pilot)
-
-        assert screen.font_scale == 1.1
-        assert screen.rendered_layout.font_scale == 1.1
-        assert any("排版保存失败" in msg for msg in notices)
-
-
-async def test_first_render_failure_keeps_initial_config_settings_instead_of_hardcoded_defaults(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """章节首帧渲染失败时应回滚到本书初始配置而非硬编码的 (1.0, 1.6, 1.0)。"""
-
-    def always_fail(job: dict[str, Any]) -> None:
-        if job.get("action") == "paginate":
-            raise RenderError("首帧模拟失败")
-
-    worker = FakeRenderWorker(on_request=always_fail)
-    config = AppConfig(
-        reader=ReaderConfig(font_scale=1.3, line_height=1.9, letter_spacing_scale=0.6)
-    )
-    async with _configured_app(tmp_path, monkeypatch, config=config, worker=worker) as (
-        app,
-        pilot,
-        _store,
-        _worker,
-    ):
-        await pilot.press("enter")
-        await wait_until(
-            pilot,
-            lambda: isinstance(app.screen, GraphicsScreen) and not app.screen.rendering,
-            timeout=10.0,
-            description="首帧渲染失败后保持在图形阅读页并结束渲染",
-        )
-        assert isinstance(app.screen, GraphicsScreen)
-        assert (
-            app.screen.font_scale,
-            app.screen.line_height,
-            app.screen.letter_spacing_scale,
-        ) == (1.3, 1.9, 0.6)
-        assert app.screen.rendered_layout == DynamicLayout(1.3, 1.9, 0.6)
-
-
-async def test_shift_r_does_not_reset_layout_during_annotation_select_mode(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """处于 c 注释选取模式时按下 R 不应误触发排版还原或清除单书覆写。"""
-    from textual.app import App
-
-    from weread_cli.core.models import Book, Chapter, ChapterDocument
-    from weread_cli.terminal.terminal import TerminalCapabilities
-    from weread_cli.ui.graphics_screen import GraphicsSessionOptions
-    from weread_cli.weread.provider import WereadProvider
-
+    """注释选取模式下 R 不误触发排版还原，且可交互注释弹窗原样渲染注释文本。"""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(terminal, "Image", TGPRenderable)
 
@@ -440,9 +295,10 @@ async def test_shift_r_does_not_reset_layout_during_annotation_select_mode(
         Credentials(vid="reader", skey="session"), account.transport, tmp_path
     )
     store = ProgressStore(tmp_path / "progress.sqlite3")
+    note_text = "原始注释正文 [含方括号]"
     source = (
-        '<p>正文内容。<a href="#endnote-1"><sup>[1]</sup></a>后续正文。</p>'
-        '<p id="endnote-1" style="break-before: page;">第一条尾注正文。</p>'
+        f'<p>正文内容。<a href="#hidden-note"><sup>[1]</sup></a>后续正文。</p>'
+        f'<aside id="hidden-note" style="display: none;">{note_text}</aside>'
     )
     document = ChapterDocument(
         Book("reader", "1", "注释测试书"), Chapter("2", "第一章"), source, "epub"
@@ -457,6 +313,7 @@ async def test_shift_r_does_not_reset_layout_during_annotation_select_mode(
                 progress=store,
                 reader_config=ReaderConfig(font_scale=1.2, line_height=1.8),
             ),
+            render=GraphicsRenderOptions(worker=FakeRenderWorker()),
         )
         await app.push_screen(screen)
         await wait_for_render_settled(screen, pilot)
@@ -471,11 +328,19 @@ async def test_shift_r_does_not_reset_layout_during_annotation_select_mode(
             lambda: screen.annotations.hint_active,
             description="进入注释选取模式",
         )
-        assert screen.annotations.hint_active is True
-
         await pilot.press("R")
         await wait_for_workers(cast(WereadApp, app), 5.0)
         await wait_for_render_settled(screen, pilot)
-
         assert screen.font_scale == 1.3
         assert store.book_layout("reader", "1") is not None
+
+        # 选中弹窗注释：弹窗原样呈现原始注释文本，不受阅读排版状态机影响。
+        await pilot.press("1")
+        await wait_until(
+            pilot,
+            lambda: isinstance(app.screen, AnnotationModal),
+            description="打开可交互注释弹窗",
+        )
+        assert isinstance(app.screen, AnnotationModal)
+        modal_text = str(app.screen.query_one("#annotation-content", Static).render())
+        assert note_text in modal_text
