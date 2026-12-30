@@ -66,8 +66,6 @@ class BookLayoutController:
         *,
         store: BookLayoutStore | None = None,
         book_id: str = "",
-        initial_layout: DynamicLayout | None = None,
-        has_override: bool = False,
     ) -> None:
         """按「单书排版覆写 > 本地整体配置 > 内置默认」初始化状态机；store 读异常时优雅降级。"""
         config = reader_config if reader_config is not None else ReaderConfig()
@@ -76,12 +74,7 @@ class BookLayoutController:
         self._book_id = book_id
         self._load_notice: LayoutNotice | None = None
 
-        if initial_layout is not None:
-            resolved = initial_layout
-            override = has_override
-        else:
-            resolved, override = self._load_initial()
-
+        resolved, override = self._load_initial()
         self._current: DynamicLayout = resolved
         self._rendered: DynamicLayout = resolved
         self._has_override: bool = override
@@ -93,7 +86,7 @@ class BookLayoutController:
             return self._default_layout, False
         try:
             saved = self._store.load()
-        except (BookLayoutStorageError, sqlite3.Error) as error:
+        except BookLayoutStorageError as error:
             failure("progress.book_layout.load", error, book_id=self._book_id)
             self._load_notice = LayoutNotice(
                 "本书排版读取失败，已使用默认排版配置。",
@@ -128,6 +121,12 @@ class BookLayoutController:
     def load_notice(self) -> LayoutNotice | None:
         """返回初始化读取发生存储降级时的告警提示，正常加载时为 None。"""
         return self._load_notice
+
+    def consume_load_notice(self) -> LayoutNotice | None:
+        """一次性消费并返回初始化读取降级告警提示，避免多个界面宿主重复展示。"""
+        notice = self._load_notice
+        self._load_notice = None
+        return notice
 
     def _adjust(self, mutator: Callable[[DynamicLayout], DynamicLayout]) -> LayoutChangeResult:
         """以 mutator 步进调整当前动态排版，越界时保持状态不变并登记渲染后保存意图。"""
@@ -202,7 +201,7 @@ class BookLayoutController:
             return LayoutCommitResult(persisted=True, has_override=True)
         try:
             self._store.save(layout)
-        except (BookLayoutStorageError, sqlite3.Error) as error:
+        except BookLayoutStorageError as error:
             failure("progress.book_layout.save", error, book_id=self._book_id)
             return LayoutCommitResult(
                 persisted=False,
@@ -219,7 +218,7 @@ class BookLayoutController:
             return True, None
         try:
             self._store.delete()
-        except (BookLayoutStorageError, sqlite3.Error) as error:
+        except BookLayoutStorageError as error:
             failure("progress.book_layout.delete", error, book_id=self._book_id)
             return False, LayoutNotice(error_message, severity="warning")
         self._has_override = False

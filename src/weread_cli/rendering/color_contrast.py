@@ -11,6 +11,40 @@ _ALPHA_SEARCH_ITERATIONS = 24
 _TRANSLUCENT_CHROMA_RATIO = 0.5
 
 
+def parse_background_rgb(background: str | None) -> tuple[float, float, float] | None:
+    """将终端背景色字符串 background 解析为 0.0–1.0 sRGB 元组；缺省、无效或全透明返回 None。"""
+    if background is None:
+        return None
+    cleaned = background.strip()
+    if not cleaned:
+        return None
+    if cleaned.startswith("#"):
+        hex_part = cleaned[1:]
+        if len(hex_part) == 3 and all(char in "0123456789abcdefABCDEF" for char in hex_part):
+            return (
+                int(hex_part[0] * 2, 16) / 255.0,
+                int(hex_part[1] * 2, 16) / 255.0,
+                int(hex_part[2] * 2, 16) / 255.0,
+            )
+        if len(hex_part) == 6 and all(char in "0123456789abcdefABCDEF" for char in hex_part):
+            return (
+                int(hex_part[0:2], 16) / 255.0,
+                int(hex_part[2:4], 16) / 255.0,
+                int(hex_part[4:6], 16) / 255.0,
+            )
+    import tinycss2  # type: ignore[import-untyped]
+    from tinycss2.color3 import parse_color  # type: ignore[import-untyped]
+
+    tokens = tinycss2.parse_component_value_list(cleaned)
+    meaningful = [token for token in tokens if token.type not in ("whitespace", "comment")]
+    if len(meaningful) != 1:
+        return None
+    parsed = parse_color(meaningful[0])
+    if parsed is None or isinstance(parsed, str) or float(parsed.alpha) <= 0.0:
+        return None
+    return (float(parsed.red), float(parsed.green), float(parsed.blue))
+
+
 def _srgb_channel_to_linear(channel: float) -> float:
     """将单个 0.0–1.0 范围的 sRGB 通道值 channel 线性化。"""
     clamped = max(0.0, min(1.0, channel))

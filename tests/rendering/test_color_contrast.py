@@ -11,6 +11,7 @@ from weread_cli.rendering.color_contrast import (
     contrast_ratio,
     format_adapted_color,
     gamut_map_oklch,
+    parse_background_rgb,
     relative_luminance,
     srgb_to_oklch,
 )
@@ -156,3 +157,32 @@ def test_gamut_map_oklch_clamps_to_valid_srgb_unit_cube() -> None:
     assert all(0.0 <= channel <= 1.0 for channel in mapped)
     assert gamut_map_oklch(0.0, 0.2, 1.0) == (0.0, 0.0, 0.0)
     assert gamut_map_oklch(1.0, 0.2, 1.0) == (1.0, 1.0, 1.0)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("#000", (0.0, 0.0, 0.0)),
+        ("#fff", (1.0, 1.0, 1.0)),
+        ("  #24283b  ", (0x24 / 255.0, 0x28 / 255.0, 0x3B / 255.0)),
+        ("rgb(36, 40, 59)", (36 / 255.0, 40 / 255.0, 59 / 255.0)),
+        ("rgba(36, 40, 59, 0.5)", (36 / 255.0, 40 / 255.0, 59 / 255.0)),
+        ("white", (1.0, 1.0, 1.0)),
+        (None, None),
+        ("", None),
+        ("   ", None),
+        ("transparent", None),
+        ("rgba(0, 0, 0, 0)", None),
+        ("not-a-color", None),
+        ("#fff #000", None),
+    ],
+)
+def test_parse_background_rgb_supports_hex_fast_path_and_css_colors(
+    raw: str | None, expected: tuple[float, float, float] | None
+) -> None:
+    """共享背景色解析支持 #rgb/#rrggbb 快速路径与 CSS 颜色语法，缺省、全透明或无效值返回 None。"""
+    parsed = parse_background_rgb(raw)
+    if expected is None:
+        assert parsed is None
+    else:
+        assert parsed == pytest.approx(expected, abs=1e-6)

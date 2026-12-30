@@ -1,6 +1,7 @@
 """通过 Textual Pilot 与 FakeRenderWorker 验证本地整体配置、单书覆写与 Shift+R 端到端冒烟。"""
 
 import json
+import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -344,3 +345,79 @@ async def test_annotation_mode_blocks_shift_r_and_popup_modal_renders_raw_text(
         assert isinstance(app.screen, AnnotationModal)
         modal_text = str(app.screen.query_one("#annotation-content", Static).render())
         assert note_text in modal_text
+
+
+async def test_book_layout_load_error_notice_shows_once_for_standalone_and_reader_hosted_screens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """读取单书覆写遇存储异常时，独立 GraphicsScreen 与 ReaderScreen 宿主链路均只展示一次降级告警。"""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(terminal, "Image", TGPRenderable)
+
+    def fail_load(*_args: object, **_kwargs: object) -> object:
+        raise sqlite3.OperationalError("database is locked")
+
+    # 场景一：独立构造 GraphicsScreen（无 ReaderScreen 宿主）挂载时展示一次降级告警。
+    account = AccountService(
+        CredentialStore(), transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={}))
+    )
+    provider = WereadProvider(
+        Credentials(vid="reader", skey="session"), account.transport, tmp_path / "standalone"
+    )
+    standalone_store = ProgressStore(tmp_path / "standalone.sqlite3")
+    monkeypatch.setattr(standalone_store, "book_layout", fail_load)
+    document = ChapterDocument(
+        Book("reader", "1", "独立书"), Chapter("2", "第一章"), "<p>独立阅读正文。</p>", "epub"
+    )
+    standalone_notices: list[tuple[str, str]] = []
+    app = App[None]()
+    original_notify = app.notify
+
+    def capture_standalone(message: str, **kwargs: Any) -> None:
+        standalone_notices.append((message, str(kwargs.get("severity", "information"))))
+        original_notify(message, **kwargs)
+
+    monkeypatch.setattr(app, "notify", capture_standalone)
+    async with app.run_test(size=(90, 26)) as pilot:
+        screen = GraphicsScreen(
+            provider,
+            document,
+            TerminalCapabilities(8, 16, True),
+            session=GraphicsSessionOptions(
+                progress=standalone_store,
+                reader_config=ReaderConfig(font_scale=1.2, line_height=1.8),
+            ),
+            render=GraphicsRenderOptions(worker=FakeRenderWorker()),
+        )
+        await app.push_screen(screen)
+        await wait_for_render_settled(screen, pilot)
+        assert screen.rendered_layout == DynamicLayout(1.2, 1.8)
+        load_warnings = [
+            item for item in standalone_notices if "读取失败" in item[0] and item[1] == "warning"
+        ]
+        assert len(load_warnings) == 1
+
+    # 场景二：ReaderScreen 宿主链路打开 GraphicsScreen，同一降级告警只展示一次不重复弹出。
+    hosted_store = ProgressStore(tmp_path / "hosted.sqlite3")
+    monkeypatch.setattr(hosted_store, "book_layout", fail_load)
+    hosted_notices: list[tuple[str, str]] = []
+    async with _configured_app(
+        tmp_path / "hosted_home",
+        monkeypatch,
+        config=AppConfig(reader=ReaderConfig(font_scale=1.2, line_height=1.8)),
+        store=hosted_store,
+    ) as (hosted_app, pilot, _store, _worker):
+        original_hosted_notify = hosted_app.notify
+
+        def capture_hosted(message: str, **kwargs: Any) -> None:
+            hosted_notices.append((message, str(kwargs.get("severity", "information"))))
+            original_hosted_notify(message, **kwargs)
+
+        monkeypatch.setattr(hosted_app, "notify", capture_hosted)
+        await pilot.press("enter")
+        screen = await _wait_for_page(hosted_app, pilot)
+        assert screen.rendered_layout == DynamicLayout(1.2, 1.8)
+        hosted_warnings = [
+            item for item in hosted_notices if "读取失败" in item[0] and item[1] == "warning"
+        ]
+        assert len(hosted_warnings) == 1

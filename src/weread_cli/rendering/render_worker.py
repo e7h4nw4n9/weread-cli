@@ -11,7 +11,8 @@ from typing import Any
 
 from PIL import Image
 
-from weread_cli.rendering.color_contrast import relative_luminance
+from weread_cli.rendering.color_contrast import parse_background_rgb, relative_luminance
+from weread_cli.rendering.render_spec import page_image_path
 
 PNG_COMPRESS_LEVEL = 1
 ERROR_MESSAGE = "图形排版失败，请检查本地诊断日志。"
@@ -29,43 +30,9 @@ _DARK_BG_ALPHA_LUT: tuple[int, ...] = tuple(
 _IDENTITY_MATRIX: tuple[float, float, float, float, float, float] = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
 
 
-def _parse_background_rgb(background: str | None) -> tuple[float, float, float] | None:
-    """将终端背景色字符串 background 解析为 0.0–1.0 sRGB 元组；缺省、无效或全透明返回 None。"""
-    if background is None:
-        return None
-    cleaned = background.strip()
-    if not cleaned:
-        return None
-    if cleaned.startswith("#"):
-        hex_part = cleaned[1:]
-        if len(hex_part) == 3 and all(char in "0123456789abcdefABCDEF" for char in hex_part):
-            return (
-                int(hex_part[0] * 2, 16) / 255.0,
-                int(hex_part[1] * 2, 16) / 255.0,
-                int(hex_part[2] * 2, 16) / 255.0,
-            )
-        if len(hex_part) == 6 and all(char in "0123456789abcdefABCDEF" for char in hex_part):
-            return (
-                int(hex_part[0:2], 16) / 255.0,
-                int(hex_part[2:4], 16) / 255.0,
-                int(hex_part[4:6], 16) / 255.0,
-            )
-    import tinycss2  # type: ignore[import-untyped]
-    from tinycss2.color3 import parse_color  # type: ignore[import-untyped]
-
-    tokens = tinycss2.parse_component_value_list(cleaned)
-    meaningful = [token for token in tokens if token.type not in ("whitespace", "comment")]
-    if len(meaningful) != 1:
-        return None
-    parsed = parse_color(meaningful[0])
-    if parsed is None or isinstance(parsed, str) or float(parsed.alpha) <= 0.0:
-        return None
-    return (float(parsed.red), float(parsed.green), float(parsed.blue))
-
-
 def should_calibrate_dark_background(background: str | None) -> bool:
     """判断终端背景色 background 是否偏暗（WCAG 相对亮度 < 0.2），浅色或缺省时返回 False。"""
-    rgb = _parse_background_rgb(background)
+    rgb = parse_background_rgb(background)
     if rgb is None:
         return False
     return relative_luminance(rgb) < DARK_BACKGROUND_LUMINANCE_THRESHOLD
@@ -215,7 +182,7 @@ def rasterize_pdf_pages(
                     )
                     if output_image is not image:
                         calibrated = output_image
-                path = directory / f"page-{target_index}.png"
+                path = page_image_path(directory, target_index)
                 temporary = path.with_suffix(".tmp")
                 output_image.save(temporary, format="PNG", compress_level=PNG_COMPRESS_LEVEL)
                 temporary.replace(path)

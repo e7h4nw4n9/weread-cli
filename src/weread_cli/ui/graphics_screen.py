@@ -95,8 +95,6 @@ class GraphicsSessionOptions:
     prefer_cache: bool = True
     reader_config: ReaderConfig = field(default_factory=ReaderConfig)
     book_layout: BookLayoutController | None = None
-    initial_layout: DynamicLayout | None = None
-    has_book_layout_override: bool = False
 
 
 @dataclass(frozen=True)
@@ -224,8 +222,6 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                     document.book.book_id,
                 ),
                 book_id=document.book.book_id,
-                initial_layout=session_opts.initial_layout,
-                has_override=session_opts.has_book_layout_override,
             )
         )
         self.pages = ContinuousPages()
@@ -347,7 +343,9 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         yield CommandHint(id="command-hint", bottom_inset=1 if debug_visible else 0)
 
     def on_mount(self) -> None:
-        """等待首次布局完成，再测量可用阅读区域并启动首代次排版。"""
+        """等待首次布局完成，再测量可用阅读区域并启动首代次排版；独立挂载时消费排版加载降级提示。"""
+        if (notice := self.book_layout.consume_load_notice()) is not None:
+            self._notify_layout(notice)
         self.set_interval(self._size_poll_interval, self.check_terminal_size)
         self.call_after_refresh(self._begin_initial_render)
 

@@ -244,50 +244,6 @@ class PageRenderSpec:
         return job
 
 
-def build_render_fingerprint(
-    spec: PageRenderSpec,
-    *,
-    revision: str,
-    stylesheet: str,
-    images: Mapping[str, Path],
-    book_id: str = "",
-    chapter_uid: str = "",
-) -> RenderFingerprint:
-    """按单页规格 spec 与章节资源构造会话缓存指纹的便捷入口。"""
-    return spec.fingerprint(
-        revision=revision,
-        stylesheet=stylesheet,
-        images=images,
-        book_id=book_id,
-        chapter_uid=chapter_uid,
-    )
-
-
-def build_paginate_job(
-    source: str | PreparedDocument,
-    *,
-    spec: PageRenderSpec,
-    stylesheet: str,
-    images: Mapping[str, Path],
-    target_anchor: ContentAnchor | None = None,
-    landing: Literal["start", "end"] = "start",
-    initial_pages: Sequence[int] | None = None,
-    columns: LayoutColumns = 1,
-    write_pdf: bool = False,
-) -> dict[str, Any]:
-    """按单页规格 spec 与章节输入构造原生分页子进程 JSON 载荷的便捷入口。"""
-    return spec.paginate_job(
-        source,
-        stylesheet=stylesheet,
-        images=images,
-        target_anchor=target_anchor,
-        landing=landing,
-        initial_pages=initial_pages,
-        columns=columns,
-        write_pdf=write_pdf,
-    )
-
-
 def build_page_map(revision: str, result: dict[str, Any]) -> PageMap:
     """将渲染子进程返回的 result 字典反序列化为绑定正文版本 revision 的 PageMap。"""
     annotations = tuple(Annotation(**item) for item in result.get("annotations", []))

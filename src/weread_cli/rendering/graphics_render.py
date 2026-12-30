@@ -23,7 +23,6 @@ from weread_cli.rendering.render_spec import (
     PageRenderSpec,
     RenderFingerprint,
     build_page_map,
-    build_paginate_job,
     iter_raw_page_images,
     page_image_path,
 )
@@ -334,7 +333,6 @@ __all__ = [
     "RenderWorkerFactory",
     "RenderWorkerProcess",
     "build_page_map",
-    "build_paginate_job",
     "create_render_worker",
     "is_active_render_dir",
     "register_active_render_dir",

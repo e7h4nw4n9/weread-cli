@@ -97,6 +97,13 @@ def test_load_storage_error_degrades_to_global_config_with_warning_notice() -> N
     assert controller.load_notice.severity == "warning"
     assert "读取失败" in controller.load_notice.message
 
+    consumed = controller.consume_load_notice()
+    assert consumed is not None
+    assert consumed.severity == "warning"
+    assert "读取失败" in consumed.message
+    assert controller.load_notice is None
+    assert controller.consume_load_notice() is None
+
 
 def test_adjust_persists_only_after_confirm_render_and_auto_deletes_at_global() -> None:
     """运行期调节在渲染确认前不写盘；确认成功后落盘；手动调回整体配置时自动删行。"""
@@ -360,3 +367,22 @@ def test_bind_progress_layout_store_bridges_sqlite_and_translates_errors(
         bound.save(target)
     with pytest.raises(BookLayoutStorageError):
         bound.delete()
+
+    # 控制器通过适配端口捕获转译后的 BookLayoutStorageError 降级，但自身不再直接吞掉未转译的 sqlite3.Error。
+    degraded = BookLayoutController(ReaderConfig(font_scale=1.2), store=bound, book_id="book-1")
+    assert degraded.current == DynamicLayout(1.2, DEFAULT_LINE_HEIGHT, DEFAULT_LETTER_SPACING_SCALE)
+    assert degraded.consume_load_notice() is not None
+
+    class _RawSqliteStore:
+        def load(self) -> DynamicLayout | None:
+            raise sqlite3.OperationalError("raw sqlite error")
+
+        def save(self, layout: DynamicLayout) -> None:
+            del layout
+            raise sqlite3.OperationalError("raw sqlite error")
+
+        def delete(self) -> bool:
+            raise sqlite3.OperationalError("raw sqlite error")
+
+    with pytest.raises(sqlite3.OperationalError):
+        BookLayoutController(ReaderConfig(), store=_RawSqliteStore(), book_id="book-raw")

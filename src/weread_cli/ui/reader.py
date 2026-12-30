@@ -322,11 +322,8 @@ class ReaderScreen(Screen[None]):
         """进入后初始化会话渲染工作区并异步预热长驻渲染子进程，同时加载当前章节。"""
         self._host_app = self.app
         self.reading_clock.focus(self.app.app_focus)
-        if self.book_layout.load_notice is not None:
-            self.notify(
-                self.book_layout.load_notice.message,
-                severity=self.book_layout.load_notice.severity,
-            )
+        if (notice := self.book_layout.consume_load_notice()) is not None:
+            self.notify(notice.message, severity=notice.severity)
         workspace = self.render_workspace
         self.run_worker(workspace.warm_up(), group="render-warmup", exclusive=True)
         self.start_load()

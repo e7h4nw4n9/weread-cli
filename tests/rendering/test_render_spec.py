@@ -25,7 +25,6 @@ from weread_cli.rendering.render_spec import (
     DynamicLayout,
     PageRenderSpec,
     build_page_map,
-    build_paginate_job,
     iter_raw_page_images,
     page_image_path,
     raw_page_image_index,
@@ -147,9 +146,8 @@ def test_page_render_spec_paginate_job_omits_dead_cell_height_and_preserves_cont
         margin_x=40,
         font_family="'PingFang SC', sans-serif",
     )
-    job = build_paginate_job(
+    job = spec.paginate_job(
         prepared,
-        spec=spec,
         stylesheet="p {}",
         images={"a.png": img},
         target_anchor=anchor,

@@ -9,7 +9,11 @@ import tinycss2  # type: ignore[import-untyped]
 from tinycss2.color3 import parse_color  # type: ignore[import-untyped]
 
 from weread_cli.core.config import DEFAULT_FONT_FAMILY
-from weread_cli.rendering.color_contrast import adapt_color_for_background, format_adapted_color
+from weread_cli.rendering.color_contrast import (
+    adapt_color_for_background,
+    format_adapted_color,
+    parse_background_rgb,
+)
 
 _XML_LANG_ATTR = "{http://www.w3.org/XML/1998/namespace}lang"
 # 重置 WeasyPrint UA 对链接与 mark 的默认蓝/黑色，避免未声明颜色的正文在深色终端失真。
@@ -368,20 +372,6 @@ def _normalize_font_family_declaration(
     return None
 
 
-def _parse_background_rgb(background: str | None) -> tuple[float, float, float] | None:
-    """将终端背景色字符串 background 解析为 0.0–1.0 sRGB 元组；无效或全透明返回 None。"""
-    if background is None or not background.strip():
-        return None
-    tokens = tinycss2.parse_component_value_list(background)
-    meaningful = [token for token in tokens if token.type not in ("whitespace", "comment")]
-    if len(meaningful) != 1:
-        return None
-    parsed = parse_color(meaningful[0])
-    if parsed is None or isinstance(parsed, str) or float(parsed.alpha) <= 0.0:
-        return None
-    return (float(parsed.red), float(parsed.green), float(parsed.blue))
-
-
 def _normalize_color_tokens(
     tokens: list[Any], *, background_rgb: tuple[float, float, float] | None = None
 ) -> str | None:
@@ -566,7 +556,7 @@ def normalize_stylesheet(
     """规范化原书样式表中的字体、字号、字重、透明度与批注颜色规则，按 background 自适应有彩色并透传 fallback_font_family。"""
     if not css.strip():
         return ""
-    background_rgb = _parse_background_rgb(background)
+    background_rgb = parse_background_rgb(background)
     rules = tinycss2.parse_stylesheet(css, skip_comments=True, skip_whitespace=True)
     return _serialize_rules(
         rules, background_rgb=background_rgb, fallback_font_family=fallback_font_family
@@ -582,7 +572,7 @@ def normalize_inline_style(
     """规范化元素内联 style 属性中的字体、字号、字重、透明度与文字颜色声明，按 background 自适应并透传 fallback_font_family。"""
     if not style.strip():
         return ""
-    background_rgb = _parse_background_rgb(background)
+    background_rgb = parse_background_rgb(background)
     declarations = tinycss2.parse_declaration_list(style, skip_comments=True, skip_whitespace=True)
     return _normalize_declarations(
         declarations, background_rgb=background_rgb, fallback_font_family=fallback_font_family
@@ -598,7 +588,7 @@ def normalize_book_document(
 ) -> NormalizedBookStyles:
     """原书排版样式规范化统一入口：补齐中文语言属性、递归规范化文档树样式（跳过 SVG）、规范化外部样式表并输出默认链接/高亮重置样式。"""
     _ensure_document_chinese_lang(root)
-    background_rgb = _parse_background_rgb(background)
+    background_rgb = parse_background_rgb(background)
     _normalize_document_tree(
         root,
         background_rgb=background_rgb,
