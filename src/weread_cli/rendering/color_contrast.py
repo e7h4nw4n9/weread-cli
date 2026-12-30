@@ -2,8 +2,8 @@
 
 import math
 
-# 原书有彩色批注在终端背景上的最低可读对比度（WCAG 2.1 AA 正文标准）。
-TARGET_ANNOTATION_CONTRAST = 4.5
+# 原书有彩色批注在终端背景上的最低可读对比度（高于 WCAG 2.1 AA 以贴合暗底终端亮度）。
+TARGET_ANNOTATION_CONTRAST = 5.5
 
 _GAMUT_SEARCH_ITERATIONS = 24
 _LIGHTNESS_SEARCH_ITERATIONS = 28

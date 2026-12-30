@@ -168,7 +168,7 @@ def check_environment(
                 if kind == "font":
                     if font_family == DEFAULT_FONT_FAMILY:
                         report.issues.append(
-                            "排版引擎缺少测试中文字符的字形；请用 macOS 字体册启用或下载宋体 Songti SC 后重试。"
+                            "排版引擎缺少测试中文字符的字形；请用 macOS 字体册确认系统内置中文字体（PingFang SC / Hiragino Sans GB / Heiti SC）可用，或在 config.toml 中设置 reader.font_family 后重试。"
                         )
                     else:
                         report.issues.append(

@@ -18,7 +18,7 @@ from weread_cli.core.config import (
 )
 from weread_cli.core.diagnostics import debug
 from weread_cli.reading.document import is_footnote_marker, lazy_image_source
-from weread_cli.rendering.book_style import normalize_inline_style, normalize_stylesheet
+from weread_cli.rendering.book_style import normalize_book_document
 from weread_cli.rendering.layout_positions import page_annotations, page_spans
 from weread_cli.rendering.letter_spacing import (
     CJK_SPACING_CLASS,
@@ -163,36 +163,6 @@ def _prepare_annotations(root: Any) -> tuple[dict[str, dict[str, str]], dict[str
     return candidates, stats
 
 
-def _normalize_document_styles(
-    element: Any,
-    *,
-    background: str | None = None,
-    fallback_font_family: str = DEFAULT_FONT_FAMILY,
-) -> None:
-    """递归规范化排版输入节点 element 内的 <style> 与内联 style，按 background 自适应批注色、追加可控字体兜底并跳过 SVG 子树。"""
-    # XML 注释等非元素节点的 tag 不是字符串；XHTML 节点可能携带 {namespace} 前缀。
-    tag = element.tag.rsplit("}", 1)[-1].lower() if isinstance(element.tag, str) else ""
-    if tag == "svg":
-        return
-    if tag == "style" and element.text:
-        element.text = normalize_stylesheet(
-            element.text, background=background, fallback_font_family=fallback_font_family
-        )
-    raw_style = element.get("style")
-    if raw_style is not None:
-        normalized = normalize_inline_style(
-            raw_style, background=background, fallback_font_family=fallback_font_family
-        )
-        if normalized:
-            element.set("style", normalized)
-        else:
-            element.attrib.pop("style", None)
-    for child in element:
-        _normalize_document_styles(
-            child, background=background, fallback_font_family=fallback_font_family
-        )
-
-
 def _select_target_pages(
     page_count: int, spans: list[dict[str, Any]], job: dict[str, Any]
 ) -> list[int]:
@@ -256,13 +226,19 @@ def export_pdf(directory: Path, doc_token: str | None = None) -> bool:
     return True
 
 
-def rasterize_cached_page(directory: Path, index: int, doc_token: str | None = None) -> None:
-    """在 chapter.pdf 尚未写盘前，直接对内存中已排版文档的第 index 页切片并即时栅格化。"""
+def rasterize_cached_page(
+    directory: Path,
+    index: int,
+    doc_token: str | None = None,
+    *,
+    background: str | None = None,
+) -> None:
+    """在 chapter.pdf 尚未写盘前，直接对内存中已排版文档的第 index 页切片并即时栅格化，按需应用暗底亮度校准。"""
     cached = _require_cached_document(directory, doc_token)
     if not 0 <= index < len(cached.document.pages):
         raise ValueError("页码超出当前内存排版文档范围。")
     sliced_pdf: bytes = cached.document.copy([cached.document.pages[index]]).write_pdf()
-    rasterize_pdf_pages(sliced_pdf, directory, [index], sliced=True)
+    rasterize_pdf_pages(sliced_pdf, directory, [index], sliced=True, background=background)
 
 
 def paginate(job: dict[str, Any], *, write_full_pdf: bool = False) -> dict[str, Any]:
@@ -318,20 +294,18 @@ def paginate(job: dict[str, Any], *, write_full_pdf: bool = False) -> dict[str, 
     )
     # 只改变排版输入，不改原文、对象身份或源偏移；脚注标记原地改为紧凑角标，普通缺图保留固定占位。
     candidates, stats = _prepare_annotations(html.etree_element)
-    _normalize_document_styles(
-        html.etree_element, background=background, fallback_font_family=font_family
+    normalized_styles = normalize_book_document(
+        html.etree_element,
+        job["stylesheet"],
+        background=background,
+        font_family=font_family,
     )
     if cjk_em > 0 or latin_em > 0:
         apply_letter_spacing_spans(html.etree_element)
-    book_stylesheet = normalize_stylesheet(
-        job["stylesheet"], background=background, fallback_font_family=font_family
-    )
-    # 在原书样式之前重置 WeasyPrint UA 对链接与 mark 的默认蓝/黑色，避免未声明颜色的正文在深色终端失真。
-    ua_color_reset = CSS(string=":link, mark { color: inherit; }")
     document = html.render(
         stylesheets=[
-            ua_color_reset,
-            CSS(string=book_stylesheet, base_url=BASE_URL, url_fetcher=fetcher),
+            CSS(string=normalized_styles.ua_reset_stylesheet),
+            CSS(string=normalized_styles.book_stylesheet, base_url=BASE_URL, url_fetcher=fetcher),
             CSS(string=css),
         ],
         presentational_hints=True,
@@ -359,12 +333,12 @@ def paginate(job: dict[str, Any], *, write_full_pdf: bool = False) -> dict[str, 
         temporary = path.with_suffix(".tmp")
         document.write_pdf(temporary)
         temporary.replace(path)
-        rasterize_pdf_pages(path, directory, target_pages, sliced=False)
+        rasterize_pdf_pages(path, directory, target_pages, sliced=False, background=background)
     else:
         sliced_pdf: bytes = document.copy(
             [document.pages[index] for index in target_pages]
         ).write_pdf()
-        rasterize_pdf_pages(sliced_pdf, directory, target_pages, sliced=True)
+        rasterize_pdf_pages(sliced_pdf, directory, target_pages, sliced=True, background=background)
     return {
         "page_count": page_count,
         "spans": spans,

@@ -17,12 +17,16 @@ from weread_cli.core.paths import config_path
 
 
 def test_missing_config_returns_default_without_creating_file(tmp_path: Path) -> None:
-    """配置文件缺失时静默返回默认相对行号，且绝不自动创建目录或文件。"""
+    """配置文件缺失时静默返回默认配置（含系统默认无衬线正文字体），且绝不自动创建目录或文件。"""
     target = tmp_path / "missing" / "config.toml"
 
     result = load_config(target)
 
     assert result.config == AppConfig(library=LibraryConfig(line_numbers="relative"))
+    assert (
+        result.config.reader.font_family
+        == "'PingFang SC', 'Hiragino Sans GB', 'Heiti SC', sans-serif"
+    )
     assert result.warnings == ()
     assert not target.exists()
     assert not target.parent.exists()

@@ -6,7 +6,7 @@ import pytest
 from PIL import Image
 
 from weread_cli.reading.source_positions import prepare_document
-from weread_cli.rendering.color_contrast import TARGET_ANNOTATION_CONTRAST, contrast_ratio
+from weread_cli.rendering.color_contrast import composite_over_background, contrast_ratio
 from weread_cli.rendering.graphics_render import RenderSession, RenderWorkerProcess
 from weread_cli.rendering.render_spec import PageRenderSpec
 
@@ -51,25 +51,35 @@ async def test_page_uses_terminal_colors_and_keeps_images_unchanged(
             images={"red.png": picture},
         )
         with Image.open(await session.page(0)) as page:
+            assert page.mode == "RGBA"
             assert page.getchannel("A").getextrema()[0] == 0
-            data = page.convert("RGB").tobytes()
-            colors = set(zip(data[0::3], data[1::3], data[2::3], strict=True))
-            assert ink in colors
-            assert expected_preserved in colors
-            assert expected_adapted_absent not in colors
-            assert (255, 0, 0) in colors
-            assert (34, 34, 34) not in colors
-            assert (245, 245, 245) not in colors
-            assert (255, 255, 0) not in colors
-            assert (0, 0, 255) not in colors
-            # 浅底下的 #f0e040 与深底下的 #268E47 均被调整到满足 >= 4.5:1 的高对比色。
+            raw = page.tobytes()
+            visible_rgba = [
+                (raw[i], raw[i + 1], raw[i + 2], raw[i + 3])
+                for i in range(0, len(raw), 4)
+                if raw[i + 3] > 0
+            ]
+            solid_colors = {(r, g, b) for r, g, b, a in visible_rgba if a >= 240}
+            assert ink in solid_colors
+            assert expected_preserved in solid_colors
+            assert expected_adapted_absent not in solid_colors
+            assert (255, 0, 0) in solid_colors
+            assert (34, 34, 34) not in solid_colors
+            assert (245, 245, 245) not in solid_colors
+            assert (255, 255, 0) not in solid_colors
+            assert (0, 0, 255) not in solid_colors
+            # 浅底下的 #f0e040 与深底下的 #268E47 在真实 RGBA 合成下均满足 >= 5.5:1 的高对比度。
             bg_rgb = (paper[0] / 255.0, paper[1] / 255.0, paper[2] / 255.0)
             assert any(
-                contrast_ratio((r / 255.0, g / 255.0, b / 255.0), bg_rgb)
-                >= TARGET_ANNOTATION_CONTRAST
+                contrast_ratio(
+                    composite_over_background((r / 255.0, g / 255.0, b / 255.0), a / 255.0, bg_rgb),
+                    bg_rgb,
+                )
+                >= 5.5
                 and max(r, g, b) - min(r, g, b) > 30
                 and (r, g, b) not in (ink, (255, 0, 0), expected_preserved)
-                for r, g, b in colors
+                for r, g, b, a in visible_rgba
+                if a >= 240
             )
     finally:
         await session.close()

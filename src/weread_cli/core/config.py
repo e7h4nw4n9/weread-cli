@@ -21,7 +21,7 @@ DEFAULT_LINE_WIDTH = 36
 DEFAULT_PAGE_LAYOUT: PageLayoutMode = "auto"
 DEFAULT_MARGIN_Y = 24
 DEFAULT_MARGIN_X = 32
-DEFAULT_FONT_FAMILY = "'Songti SC', serif"
+DEFAULT_FONT_FAMILY = "'PingFang SC', 'Hiragino Sans GB', 'Heiti SC', sans-serif"
 DEFAULT_LOG_LEVEL: LogLevelName = "warning"
 DEFAULT_RENDER_PROTOCOL: RenderProtocolMode = "auto"
 

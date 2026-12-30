@@ -53,6 +53,7 @@ def test_wcag_relative_luminance_and_contrast_ratio_benchmarks() -> None:
         ("#24283b", "#1a3c7c"),
         ("#24283b", "#8b0000"),
         ("#24283b", "#6e2c00"),
+        ("#000000", "#268E47"),
         ("#000000", "#1a3c7c"),
         ("#000000", "#8b0000"),
         ("#002b36", "#268E47"),
@@ -66,17 +67,18 @@ def test_wcag_relative_luminance_and_contrast_ratio_benchmarks() -> None:
 def test_adapt_color_meets_target_contrast_and_preserves_oklch_hue(
     bg_hex: str, fg_hex: str
 ) -> None:
-    """深浅终端背景下，低对比度批注色调整后的 8-bit 最终色严格 >= 4.5:1 且保持 OKLCH 色相角。"""
+    """深浅终端背景下，低对比度批注色调整后的 8-bit 最终色严格 >= 5.5:1 且保持 OKLCH 色相角。"""
     bg = _hex_to_rgb(bg_hex)
     fg = _hex_to_rgb(fg_hex)
-    assert contrast_ratio(fg, bg) < TARGET_ANNOTATION_CONTRAST
+    assert pytest.approx(5.5) == TARGET_ANNOTATION_CONTRAST
+    assert contrast_ratio(fg, bg) < 5.5
 
     adapted = adapt_color_for_background(*fg, 1.0, bg)
     assert adapted is not None
     rgb_8bit, alpha = adapted
     assert alpha == 1.0
     final_rgb = (rgb_8bit[0] / 255.0, rgb_8bit[1] / 255.0, rgb_8bit[2] / 255.0)
-    assert contrast_ratio(final_rgb, bg) >= TARGET_ANNOTATION_CONTRAST
+    assert contrast_ratio(final_rgb, bg) >= 5.5
 
     _, _, orig_hue = srgb_to_oklch(fg)
     _, new_chroma, new_hue = srgb_to_oklch(final_rgb)
@@ -86,9 +88,9 @@ def test_adapt_color_meets_target_contrast_and_preserves_oklch_hue(
 
 
 def test_adapt_color_returns_none_when_contrast_already_meets_target() -> None:
-    """原对比度已达标时返回 None，不改写原始批注色。"""
-    # 纯黑背景下 #268E47 对比度约 4.98:1；白底背景下 #963993 对比度约 6.32:1。
-    assert adapt_color_for_background(*_hex_to_rgb("#268E47"), 1.0, _hex_to_rgb("#000000")) is None
+    """原对比度已达 5.5:1 标准时返回 None，不改写原始批注色。"""
+    # 纯黑背景下 #4caf50 对比度约 7.72:1；白底背景下 #963993 对比度约 6.32:1。
+    assert adapt_color_for_background(*_hex_to_rgb("#4caf50"), 1.0, _hex_to_rgb("#000000")) is None
     assert adapt_color_for_background(*_hex_to_rgb("#963993"), 1.0, _hex_to_rgb("#ffffff")) is None
 
 
