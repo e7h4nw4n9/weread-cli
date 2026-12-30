@@ -11,7 +11,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Static
 
 from weread_cli.ui.keybindings import ANNOTATION_MODAL_BINDINGS
-from weread_cli.ui.navigation import VimScroll
+from weread_cli.ui.navigation import SCROLLBAR_CONTENT_GAP, VimScroll
 from weread_cli.ui.task_messages import MessageHost
 
 
@@ -20,10 +20,10 @@ class AnnotationModal(ModalScreen[None]):
 
     BINDINGS: ClassVar[list[BindingType]] = [*ANNOTATION_MODAL_BINDINGS]
 
-    DEFAULT_CSS = """
-    AnnotationModal { align: center middle; }
-    AnnotationModal CenterMiddle { width: 100%; height: 100%; }
-    AnnotationModal #annotation-dialog {
+    DEFAULT_CSS = f"""
+    AnnotationModal {{ align: center middle; }}
+    AnnotationModal CenterMiddle {{ width: 100%; height: 100%; }}
+    AnnotationModal #annotation-dialog {{
         width: 68%;
         height: auto;
         min-width: 34;
@@ -31,25 +31,27 @@ class AnnotationModal(ModalScreen[None]):
         max-height: 75%;
         border: round $accent;
         background: $surface;
-        padding: 1 2;
-    }
+        padding: 1 1 1 2;
+    }}
     /* 标题须 dock: top 占位，否则父容器触发 max-height 时 #annotation-body 的 max-height: 1fr 会按整块内容高度计算，导致末两行溢出裁剪且无法滚动。 */
-    AnnotationModal #annotation-title {
+    AnnotationModal #annotation-title {{
         dock: top;
         width: 100%;
         height: auto;
         text-style: bold;
         margin: 0 0 1 0;
-    }
-    AnnotationModal #annotation-body {
+        padding-right: {SCROLLBAR_CONTENT_GAP};
+    }}
+    AnnotationModal #annotation-body {{
         width: 100%;
         height: auto;
         max-height: 1fr;
-    }
-    AnnotationModal #annotation-content {
+    }}
+    AnnotationModal #annotation-content {{
         width: 100%;
         height: auto;
-    }
+        padding-right: {SCROLLBAR_CONTENT_GAP};
+    }}
     """
 
     def __init__(

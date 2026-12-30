@@ -11,7 +11,7 @@ from textual.widget import Widget
 from textual.widgets import Static
 
 from weread_cli.ui.keybindings import HELP_MODAL_BINDINGS, HelpSection, build_help_sections
-from weread_cli.ui.navigation import VimScroll
+from weread_cli.ui.navigation import SCROLLBAR_CONTENT_GAP, VimScroll
 from weread_cli.ui.search import SearchBar, matches_query
 from weread_cli.ui.task_messages import MessageHost
 
@@ -40,10 +40,10 @@ class HelpScreen(ModalScreen[None]):
 
     BINDINGS: ClassVar[list[BindingType]] = [*HELP_MODAL_BINDINGS]
 
-    DEFAULT_CSS = """
-    HelpScreen { align: center middle; }
-    HelpScreen CenterMiddle { width: 100%; height: 100%; }
-    HelpScreen #help-dialog {
+    DEFAULT_CSS = f"""
+    HelpScreen {{ align: center middle; }}
+    HelpScreen CenterMiddle {{ width: 100%; height: 100%; }}
+    HelpScreen #help-dialog {{
         width: 78%;
         height: 80%;
         min-width: 36;
@@ -52,52 +52,58 @@ class HelpScreen(ModalScreen[None]):
         max-height: 86%;
         border: round $accent;
         background: $surface;
-        padding: 1 2;
-    }
-    HelpScreen #help-title {
+        padding: 1 1 1 2;
+    }}
+    HelpScreen #help-title {{
         width: 100%;
         height: auto;
         text-style: bold;
         margin: 0 0 1 0;
-    }
-    HelpScreen #help-body {
+        padding-right: {SCROLLBAR_CONTENT_GAP};
+    }}
+    HelpScreen #help-search {{
+        margin-right: {SCROLLBAR_CONTENT_GAP};
+    }}
+    HelpScreen #help-body {{
         width: 100%;
         height: 1fr;
-    }
-    HelpScreen #help-empty {
+    }}
+    HelpScreen #help-empty {{
         width: 100%;
         height: 1fr;
         content-align: center middle;
         display: none;
-    }
-    HelpScreen .help-section {
+        padding-right: {SCROLLBAR_CONTENT_GAP};
+    }}
+    HelpScreen .help-section {{
         width: 100%;
         height: auto;
         margin: 0 0 1 0;
-    }
-    HelpScreen .help-section-title {
+        padding-right: {SCROLLBAR_CONTENT_GAP};
+    }}
+    HelpScreen .help-section-title {{
         width: 100%;
         height: auto;
         text-style: bold underline;
-    }
-    HelpScreen .help-section-title.-current {
+    }}
+    HelpScreen .help-section-title.-current {{
         color: $accent;
-    }
-    HelpScreen .help-entry {
+    }}
+    HelpScreen .help-entry {{
         width: 100%;
         height: auto;
-    }
-    HelpScreen .help-key {
+    }}
+    HelpScreen .help-key {{
         width: 38%;
         min-width: 12;
         max-width: 28;
         height: auto;
         text-style: bold;
-    }
-    HelpScreen .help-desc {
+    }}
+    HelpScreen .help-desc {{
         width: 1fr;
         height: auto;
-    }
+    }}
     """
 
     def __init__(

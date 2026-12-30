@@ -31,6 +31,7 @@ from weread_cli.ui.keybindings import APP_BINDINGS
 from weread_cli.ui.library import LibraryScreen
 from weread_cli.ui.loading import LoadingState
 from weread_cli.ui.login import ApiKeyScreen, LoginScreen
+from weread_cli.ui.navigation import VERTICAL_SCROLLBAR_WIDTH
 from weread_cli.ui.reader import ReaderScreen
 from weread_cli.ui.session_recovery import ReadingReady, ReadingRecovery, SessionExpired
 from weread_cli.ui.sync_notice import SyncNotice
@@ -45,18 +46,22 @@ class WereadApp(App[None]):
     TITLE = "微信读书终端阅读器"
     QUIT_SYNC_TIMEOUT_SECONDS = 5.0
     BINDINGS: ClassVar[list[BindingType]] = [*APP_BINDINGS]
-    CSS = """
-    #app-center { width: 100%; height: 1fr; display: none; }
-    #app-prompt {
+    # 全局统一所有非阅读页与未来新增页面的竖直滚动条宽度；
+    # App.CSS 优先级高于组件 DEFAULT_CSS，因此同级显式保底 ContinuousPages 为 0 列以保护阅读视口宽度。
+    CSS = f"""
+    * {{ scrollbar-size-vertical: {VERTICAL_SCROLLBAR_WIDTH}; }}
+    ContinuousPages {{ scrollbar-size-vertical: 0; }}
+    #app-center {{ width: 100%; height: 1fr; display: none; }}
+    #app-prompt {{
         width: 80%; max-width: 64; height: auto;
         align: center middle; content-align: center middle;
-    }
-    #account-status { width: 100%; height: auto; padding: 1 2; text-align: center; }
-    #login, #set-api-key { display: none; margin-top: 1; }
-    #debug-status {
+    }}
+    #account-status {{ width: 100%; height: auto; padding: 1 2; text-align: center; }}
+    #login, #set-api-key {{ display: none; margin-top: 1; }}
+    #debug-status {{
         dock: bottom; height: auto; padding: 0 1;
         background: $surface; color: $text-muted;
-    }
+    }}
     """
 
     def __init__(

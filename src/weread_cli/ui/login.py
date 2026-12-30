@@ -22,6 +22,7 @@ from weread_cli.account.credentials import Credentials
 from weread_cli.terminal.terminal import has_graphics_protocol, terminal_capabilities
 from weread_cli.ui.keybindings import LOGIN_BINDINGS
 from weread_cli.ui.loading import LoadingState
+from weread_cli.ui.navigation import SCROLLBAR_CONTENT_GAP, VERTICAL_SCROLLBAR_WIDTH
 from weread_cli.ui.task_messages import MessageHost, report
 
 MAX_QR_ROWS = 14
@@ -76,28 +77,30 @@ class LoginScreen(ModalScreen[Credentials | None]):
     """居中弹窗显示受限尺寸二维码并管理本次登录的轮询生命周期。"""
 
     BINDINGS: ClassVar[list[BindingType]] = [*LOGIN_BINDINGS]
-    DEFAULT_CSS = """
-    LoginScreen { align: center middle; }
-    LoginScreen CenterMiddle { width: 100%; height: 100%; }
-    LoginScreen #login-dialog {
+    DEFAULT_CSS = f"""
+    LoginScreen {{ align: center middle; }}
+    LoginScreen CenterMiddle {{ width: 100%; height: 100%; }}
+    LoginScreen #login-dialog {{
         width: auto;
         min-width: 32;
         max-width: 90%;
         height: auto;
         max-height: 90%;
-        padding: 1 2;
+        padding: 1 1 1 2;
         border: round $accent;
         background: $surface;
         align: center middle;
         overflow-y: auto;
-    }
-    LoginScreen #login-loading { height: 7; min-width: 24; }
-    LoginScreen Static { width: auto; height: auto; text-align: center; }
-    LoginScreen #login-title { margin-bottom: 1; }
-    LoginScreen #qr { color: black; background: white; display: none; }
-    LoginScreen #qr-image { display: none; }
-    LoginScreen Input { width: 100%; max-width: 30; display: none; margin-top: 1; }
-    LoginScreen Button { margin-top: 1; }
+        scrollbar-size-vertical: {VERTICAL_SCROLLBAR_WIDTH};
+    }}
+    LoginScreen #login-dialog > * {{ margin-right: {SCROLLBAR_CONTENT_GAP}; }}
+    LoginScreen #login-loading {{ height: 7; min-width: 24; }}
+    LoginScreen Static {{ width: auto; height: auto; text-align: center; }}
+    LoginScreen #login-title {{ margin-bottom: 1; }}
+    LoginScreen #qr {{ color: black; background: white; display: none; }}
+    LoginScreen #qr-image {{ display: none; }}
+    LoginScreen Input {{ width: 100%; max-width: 30; display: none; margin-top: 1; }}
+    LoginScreen Button {{ margin-top: 1; }}
     """
 
     def __init__(self, account: AccountService) -> None:
@@ -298,22 +301,28 @@ class ApiKeyScreen(ModalScreen[str | None]):
     """以居中自适应弹窗隐藏输入官方 API Key。"""
 
     BINDINGS: ClassVar[list[BindingType]] = [*LOGIN_BINDINGS]
-    DEFAULT_CSS = """
-    ApiKeyScreen { align: center middle; }
-    ApiKeyScreen CenterMiddle { width: 100%; height: 100%; }
-    ApiKeyScreen #api-key-dialog {
+    DEFAULT_CSS = f"""
+    ApiKeyScreen {{ align: center middle; }}
+    ApiKeyScreen CenterMiddle {{ width: 100%; height: 100%; }}
+    ApiKeyScreen #api-key-dialog {{
         width: 70%;
         min-width: 34;
         max-width: 72;
         height: auto;
         max-height: 85%;
-        padding: 1 2;
+        padding: 1 1 1 2;
         border: round $accent;
         background: $surface;
         overflow-y: auto;
-    }
-    ApiKeyScreen Static { width: 100%; height: auto; margin-bottom: 1; }
-    ApiKeyScreen Input { width: 100%; }
+        scrollbar-size-vertical: {VERTICAL_SCROLLBAR_WIDTH};
+    }}
+    ApiKeyScreen Static {{
+        width: 100%;
+        height: auto;
+        margin-bottom: 1;
+        padding-right: {SCROLLBAR_CONTENT_GAP};
+    }}
+    ApiKeyScreen Input {{ width: 100%; margin-right: {SCROLLBAR_CONTENT_GAP}; }}
     """
 
     def compose(self) -> ComposeResult:

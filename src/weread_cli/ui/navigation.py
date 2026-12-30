@@ -19,6 +19,10 @@ from weread_cli.ui.keybindings import (
 )
 from weread_cli.ui.vim_prefix import DOUBLE_G_TIMEOUT_SECONDS, VimPrefixState
 
+# 全应用非阅读页面统一的竖直滚动条宽度（列）及内容右侧避让留白（列）。
+VERTICAL_SCROLLBAR_WIDTH = 1
+SCROLLBAR_CONTENT_GAP = 1
+
 
 class _DoubleGState:
     """追踪双键 gg 跳顶状态；超时或按下其他键立即复位且不拦截后续按键。"""
@@ -70,16 +74,22 @@ class NavigationList(ListView):
 
     # textual-ansi 中 ListView 默认 $block-hover-background (#00000019) 与 ansi_default 混合后会退化为纯黑 #000000；
     # 禁用悬停背景并按顺序重申失焦/聚焦选中态，避免鼠标停留在可视首行并滚动列表时持续出现黑底。
-    DEFAULT_CSS = """
-    NavigationList > ListItem.-hovered {
+    DEFAULT_CSS = f"""
+    NavigationList {{
+        scrollbar-size-vertical: {VERTICAL_SCROLLBAR_WIDTH};
+    }}
+    NavigationList > ListItem {{
+        padding-right: {SCROLLBAR_CONTENT_GAP};
+    }}
+    NavigationList > ListItem.-hovered {{
         background: transparent;
-    }
-    NavigationList > ListItem.-highlight {
+    }}
+    NavigationList > ListItem.-highlight {{
         background: $block-cursor-blurred-background;
-    }
-    NavigationList:focus > ListItem.-highlight {
+    }}
+    NavigationList:focus > ListItem.-highlight {{
         background: $block-cursor-background;
-    }
+    }}
     """
 
     _prefix_state: VimPrefixState | None = None
@@ -239,6 +249,12 @@ class VimScroll(VerticalScroll):
     """为帮助弹窗等长内容区提供统一的 Vim 行/半页/整页与顶底滚动。"""
 
     BINDINGS: ClassVar[list[BindingType]] = [*VIM_SCROLL_BINDINGS]
+
+    DEFAULT_CSS = f"""
+    VimScroll {{
+        scrollbar-size-vertical: {VERTICAL_SCROLLBAR_WIDTH};
+    }}
+    """
 
     _double_g: _DoubleGState | None = None
 
