@@ -282,6 +282,8 @@ def paginate(job: dict[str, Any], *, write_full_pdf: bool = False) -> dict[str, 
     letter_spacing_scale = float(job.get("letter_spacing_scale", DEFAULT_LETTER_SPACING_SCALE))
     cjk_em, latin_em = effective_letter_spacing(letter_spacing_scale)
     foreground = job["foreground"]
+    # 终端书页纵向行数有限，统一放开 WeasyPrint 默认与原书的 orphans/widows>=2 限制，
+    # 避免 2-3 行短段整段被推至下一页或在页底额外拉走末行造成大段留白。
     css = f"""
     @page {{ size: {width}px {height}px !important; margin: {margin_y}px {margin_x}px !important;
              background: transparent !important; }}
@@ -289,6 +291,7 @@ def paginate(job: dict[str, Any], *, write_full_pdf: bool = False) -> dict[str, 
             line-height: {line_height} !important; letter-spacing: {latin_em:g}em !important; }}
     html, body {{ color: {foreground} !important; }}
     html, body, *, *::before, *::after {{ background: transparent !important; }}
+    * {{ orphans: 1 !important; widows: 1 !important; }}
     img {{ max-width: 100%; max-height: {content_height}px; height: auto; }}
     .{CJK_SPACING_CLASS} {{ letter-spacing: {cjk_em:g}em !important; }}
     .{PUNCT_SPACING_CLASS} {{ letter-spacing: 0 !important; }}

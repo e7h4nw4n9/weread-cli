@@ -286,3 +286,54 @@ async def test_kaiti_and_fangsong_fallback_to_songti_when_mobile_assets_missing(
         assert "Verdana" in char_fonts["A"] and "Verdana" in char_fonts["B"], char_fonts
     finally:
         await session.close()
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_pagination_allows_single_line_orphans_and_widows_without_large_bottom_gap(
+    tmp_path: Path,
+    native_render_worker: RenderWorkerProcess,
+) -> None:
+    """分页不应因默认或原书的 orphans/widows>=2 把整段短段落推至下一页而在页底留下多行大空白。"""
+    p1 = "甲" * 280
+    p2 = "乙" * 100
+    source = f"<html><body><p>{p1}</p><p>{p2}</p></body></html>"
+    # 同时模拟原书样式表显式声明 orphans/widows: 2 的常见 EPUB 场景。
+    stylesheet = "p { orphans: 2; widows: 2; }"
+    prepared = prepare_document(source)
+    p2_first_anchor = prepared.anchor_from_source(source.index("乙"))
+
+    height = 615
+    margin_y = 24
+    font_size = 28.8
+    line_height = 1.8
+    line_px = font_size * line_height
+
+    session = RenderSession(tmp_path / "orphans", worker=native_render_worker)
+    try:
+        count = await session.paginate(
+            prepared,
+            stylesheet=stylesheet,
+            images={},
+            width=1248,
+            height=height,
+            font_size=font_size,
+            line_height=line_height,
+            letter_spacing_scale=0.0,
+            margin_x=32,
+            margin_y=margin_y,
+        )
+        assert count == 2
+        assert session.page_map is not None
+        # 第二段应从第 0 页底部开始顺排（2 行留在本页、1 行落至下一页），
+        # 而不是因 3 行短段受 orphans/widows=2 限制被整段推到第 1 页留下 3 行以上大空白。
+        assert session.page_map.locate(p2_first_anchor) == 0
+        page0_lines = session.page_map.visible_lines(0, 0, height)
+        page1_lines = session.page_map.visible_lines(1, 0, height)
+        assert len(page0_lines) == 9
+        assert len(page1_lines) == 1
+        # visible_lines.bottom 为字盒底边（不含行盒下半行距），页底距内容区底边应严格小于 1 行高 + 半行距。
+        half_leading = (line_px - font_size) / 2
+        bottom_gap = (height - margin_y) - max(line.bottom for line in page0_lines)
+        assert bottom_gap < line_px + half_leading
+    finally:
+        await session.close()
