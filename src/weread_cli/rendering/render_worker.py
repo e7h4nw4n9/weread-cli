@@ -238,11 +238,17 @@ def _execute(job: dict[str, Any], *, persistent: bool) -> dict[str, Any]:
         doc_token = job.get("doc_token")
         background = _optional_background(job)
         if (directory / "chapter.pdf").is_file() or not isinstance(doc_token, str):
-            rasterize(directory, index, background=background)
+            if background is None:
+                rasterize(directory, index)
+            else:
+                rasterize(directory, index, background=background)
         else:
             from weread_cli.rendering.native_render import rasterize_cached_page
 
-            rasterize_cached_page(directory, index, doc_token, background=background)
+            if background is None:
+                rasterize_cached_page(directory, index, doc_token)
+            else:
+                rasterize_cached_page(directory, index, doc_token, background=background)
         return {}
     raise ValueError(f"不支持的渲染动作：{action}")
 
