@@ -7,6 +7,7 @@ from typing import Any
 import tinycss2  # type: ignore[import-untyped]
 from tinycss2.color3 import parse_color  # type: ignore[import-untyped]
 
+from weread_cli.core.config import DEFAULT_FONT_FAMILY
 from weread_cli.rendering.color_contrast import adapt_color_for_background, format_adapted_color
 
 _KAITI_KEYWORDS = ("楷", "kaiti", "kaishu", "xiukai", "xingkai", "jinkai")
@@ -40,7 +41,9 @@ _FONT_STYLE_KEYWORDS = frozenset({"italic", "oblique"})
 _FONT_WEIGHT_KEYWORDS = frozenset({"bold", "bolder", "lighter"})
 
 
-def _expand_font_shorthand(tokens: list[Any]) -> list[str]:
+def _expand_font_shorthand(
+    tokens: list[Any], *, fallback_font_family: str = DEFAULT_FONT_FAMILY
+) -> list[str]:
     """拆解 CSS font 简写 tokens 为规范化后的独立声明，并丢弃其中的 line-height。"""
     meaningful = [
         (raw_index, token)
@@ -92,7 +95,10 @@ def _expand_font_shorthand(tokens: list[Any]) -> list[str]:
     ):
         family_start += 2
     if family_start < len(meaningful):
-        declaration = _normalize_font_family_declaration(tokens[meaningful[family_start][0] :])
+        declaration = _normalize_font_family_declaration(
+            tokens[meaningful[family_start][0] :],
+            fallback_font_family=fallback_font_family,
+        )
         if declaration is not None:
             declarations.append(declaration)
     return declarations
@@ -192,11 +198,25 @@ def _normalize_font_family_tokens(tokens: Iterable[Any]) -> str | None:
     return ", ".join(resolved)
 
 
-def _normalize_font_family_declaration(tokens: list[Any]) -> str | None:
-    """将 font-family 的 tokens 规整为声明字符串，未命中映射时保留原始字体列表。"""
+def _normalize_font_family_declaration(
+    tokens: list[Any], *, fallback_font_family: str = DEFAULT_FONT_FAMILY
+) -> str | None:
+    """将 font-family 的 tokens 规整为声明字符串；未命中映射时保留原字体列表并追加本机兜底链。"""
     mapped = _normalize_font_family_tokens(tokens)
-    value = mapped if mapped is not None else tinycss2.serialize(tokens).strip()
-    return f"font-family: {value}" if value else None
+    if mapped is not None:
+        return f"font-family: {mapped}"
+    value = tinycss2.serialize(tokens).strip()
+    if not value:
+        return None
+    if value.casefold() in _PASSTHROUGH_KEYWORDS:
+        return f"font-family: {value}"
+    fallback = fallback_font_family.strip()
+    if fallback:
+        if "verdana" not in fallback.casefold():
+            fallback = f"'Verdana', {fallback}"
+        if fallback.casefold() not in value.casefold():
+            value = f"{value}, {fallback}"
+    return f"font-family: {value}"
 
 
 def _parse_background_rgb(background: str | None) -> tuple[float, float, float] | None:
@@ -250,9 +270,12 @@ def _normalize_color_tokens(
 
 
 def _normalize_declarations(
-    declarations: list[Any], *, background_rgb: tuple[float, float, float] | None = None
+    declarations: list[Any],
+    *,
+    background_rgb: tuple[float, float, float] | None = None,
+    fallback_font_family: str = DEFAULT_FONT_FAMILY,
 ) -> str:
-    """规范化 CSS declarations 列表，保留无关声明并按 background_rgb 重写目标排版属性。"""
+    """规范化 CSS declarations 列表，保留无关声明并按 background_rgb 与 fallback_font_family 重写目标排版属性。"""
     output: list[str] = []
     for node in declarations:
         if node.type != "declaration":
@@ -267,7 +290,9 @@ def _normalize_declarations(
             if normalized_color is not None:
                 output.append(f"color: {normalized_color}")
         elif name == "font-family":
-            declaration = _normalize_font_family_declaration(list(node.value))
+            declaration = _normalize_font_family_declaration(
+                list(node.value), fallback_font_family=fallback_font_family
+            )
             if declaration is not None:
                 output.append(declaration)
         elif name == "font-size":
@@ -275,7 +300,9 @@ def _normalize_declarations(
             if sized is not None:
                 output.append(f"font-size: {sized}")
         elif name == "font":
-            output.extend(_expand_font_shorthand(list(node.value)))
+            output.extend(
+                _expand_font_shorthand(list(node.value), fallback_font_family=fallback_font_family)
+            )
         else:
             value = tinycss2.serialize(node.value).strip()
             important = " !important" if node.important else ""
@@ -284,9 +311,12 @@ def _normalize_declarations(
 
 
 def _serialize_rules(
-    rules: list[Any], *, background_rgb: tuple[float, float, float] | None = None
+    rules: list[Any],
+    *,
+    background_rgb: tuple[float, float, float] | None = None,
+    fallback_font_family: str = DEFAULT_FONT_FAMILY,
 ) -> str:
-    """递归规范化 CSS 规则列表并按 background_rgb 序列化输出。"""
+    """递归规范化 CSS 规则列表并按 background_rgb 与 fallback_font_family 序列化输出。"""
     chunks: list[str] = []
     for rule in rules:
         if rule.type == "qualified-rule":
@@ -294,7 +324,11 @@ def _serialize_rules(
             declarations = tinycss2.parse_declaration_list(
                 rule.content, skip_comments=True, skip_whitespace=True
             )
-            body = _normalize_declarations(declarations, background_rgb=background_rgb)
+            body = _normalize_declarations(
+                declarations,
+                background_rgb=background_rgb,
+                fallback_font_family=fallback_font_family,
+            )
             if prelude and body:
                 chunks.append(f"{prelude} {{ {body}; }}")
         elif rule.type == "at-rule":
@@ -304,7 +338,11 @@ def _serialize_rules(
                 nested = tinycss2.parse_rule_list(
                     rule.content, skip_comments=True, skip_whitespace=True
                 )
-                inner = _serialize_rules(nested, background_rgb=background_rgb)
+                inner = _serialize_rules(
+                    nested,
+                    background_rgb=background_rgb,
+                    fallback_font_family=fallback_font_family,
+                )
                 if inner:
                     chunks.append(f"@{rule.at_keyword} {prelude} {{\n{inner}\n}}")
             else:
@@ -312,19 +350,33 @@ def _serialize_rules(
     return "\n".join(chunks)
 
 
-def normalize_stylesheet(css: str, *, background: str | None = None) -> str:
-    """规范化原书样式表中的字体、字号与批注颜色规则，按终端 background 自适应低对比度有彩色并剥离无彩色。"""
+def normalize_stylesheet(
+    css: str,
+    *,
+    background: str | None = None,
+    fallback_font_family: str = DEFAULT_FONT_FAMILY,
+) -> str:
+    """规范化原书样式表中的字体、字号与批注颜色规则，按终端 background 自适应低对比度有彩色并追加可控字体兜底。"""
     if not css.strip():
         return ""
     background_rgb = _parse_background_rgb(background)
     rules = tinycss2.parse_stylesheet(css, skip_comments=True, skip_whitespace=True)
-    return _serialize_rules(rules, background_rgb=background_rgb)
+    return _serialize_rules(
+        rules, background_rgb=background_rgb, fallback_font_family=fallback_font_family
+    )
 
 
-def normalize_inline_style(style: str, *, background: str | None = None) -> str:
-    """规范化元素内联 style 属性中的字体、字号与文字颜色声明，按终端 background 自适应低对比度有彩色。"""
+def normalize_inline_style(
+    style: str,
+    *,
+    background: str | None = None,
+    fallback_font_family: str = DEFAULT_FONT_FAMILY,
+) -> str:
+    """规范化元素内联 style 属性中的字体、字号与文字颜色声明，按终端 background 自适应低对比度有彩色并追加可控字体兜底。"""
     if not style.strip():
         return ""
     background_rgb = _parse_background_rgb(background)
     declarations = tinycss2.parse_declaration_list(style, skip_comments=True, skip_whitespace=True)
-    return _normalize_declarations(declarations, background_rgb=background_rgb)
+    return _normalize_declarations(
+        declarations, background_rgb=background_rgb, fallback_font_family=fallback_font_family
+    )

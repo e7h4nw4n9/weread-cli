@@ -115,13 +115,10 @@ async def test_book_annotations_render_with_mapped_fonts_relative_sizes_and_anno
 
         families = _installed_font_families()
         has_kaiti = bool(families & {"Kaiti SC", "STKaiti"})
-        has_sans_cjk = bool(families & {"PingFang SC", "STHeiti", "Hiragino Sans GB"})
 
         char_fonts = _pdf_char_fonts(await session.export_pdf())
-        if has_sans_cjk:
-            assert "Songti" not in char_fonts["兄"] and "Kaiti" not in char_fonts["兄"], char_fonts
-        else:
-            assert char_fonts["兄"] and "Kaiti" not in char_fonts["兄"], char_fonts
+        # 未安装的商业正文字体应回落到本机可控兜底字体（Songti SC），避免落入失控系统回落字体导致字距异常。
+        assert "Songti" in char_fonts["兄"] and "Kaiti" not in char_fonts["兄"], char_fonts
         assert "Verdana" in char_fonts["A"] and "Verdana" in char_fonts["1"], char_fonts
         if has_kaiti:
             assert "Kaiti" in char_fonts["賢"], char_fonts

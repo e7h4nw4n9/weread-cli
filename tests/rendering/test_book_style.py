@@ -6,6 +6,7 @@ import pytest
 import tinycss2  # type: ignore[import-untyped]
 from tinycss2.color3 import parse_color  # type: ignore[import-untyped]
 
+from weread_cli.core.config import DEFAULT_FONT_FAMILY
 from weread_cli.rendering.book_style import normalize_inline_style, normalize_stylesheet
 from weread_cli.rendering.color_contrast import (
     TARGET_ANNOTATION_CONTRAST,
@@ -13,11 +14,13 @@ from weread_cli.rendering.color_contrast import (
     contrast_ratio,
 )
 
+_DEFAULT_FALLBACK = f"'Verdana', {DEFAULT_FONT_FAMILY}"
+
 
 @pytest.mark.parametrize(
     ("raw_family", "expected_family"),
     [
-        ('"汉仪旗黑50S", "HYQiHei-50s"', '"汉仪旗黑50S", "HYQiHei-50s"'),
+        ('"汉仪旗黑50S", "HYQiHei-50s"', f'"汉仪旗黑50S", "HYQiHei-50s", {_DEFAULT_FALLBACK}'),
         (
             '"汉仪楷体", "ETrump KaiTi", "方正仿宋", "FZFSJW--GB1-0"',
             "'Verdana', 'Kaiti SC', 'STKaiti', 'STFangsong', 'Songti SC', serif",
@@ -30,17 +33,23 @@ from weread_cli.rendering.color_contrast import (
             '"TimesNewRoman", "fangsong", "DK-FANGSONG"',
             "'Verdana', 'STFangsong', 'Songti SC', serif",
         ),
-        ('"DK-XIHEITI", "方正兰亭刊黑_GBK"', '"DK-XIHEITI", "方正兰亭刊黑_GBK"'),
+        (
+            '"DK-XIHEITI", "方正兰亭刊黑_GBK"',
+            f'"DK-XIHEITI", "方正兰亭刊黑_GBK", {_DEFAULT_FALLBACK}',
+        ),
         ('"kt"', "'Verdana', 'Kaiti SC', 'STKaiti', 'Songti SC', serif"),
         ('"fs"', "'Verdana', 'STFangsong', 'Songti SC', serif"),
-        ('"FZ-BYFANGKAN"', '"FZ-BYFANGKAN"'),
+        ('"FZ-BYFANGKAN"', f'"FZ-BYFANGKAN", {_DEFAULT_FALLBACK}'),
         ('"Menlo", monospace', "'Menlo', 'Songti SC', monospace"),
+        ("inherit", "inherit"),
+        ("initial", "initial"),
+        ("unset", "unset"),
     ],
 )
 def test_normalize_stylesheet_maps_book_font_families(
     raw_family: str, expected_family: str
 ) -> None:
-    """原书仅楷体/仿宋/等宽字体被映射（楷体/仿宋前置 Verdana），其余字体声明原样保留并移除 !important。"""
+    """原书仅楷体/仿宋/等宽字体被映射（楷体/仿宋前置 Verdana），其余字体声明追加本机兜底链并移除 !important，全局关键字原样透传。"""
     css = f".sample {{ font-family: {raw_family} !important; font-weight: bold; }}"
     normalized = normalize_stylesheet(css)
     assert f"font-family: {expected_family}" in normalized
@@ -108,7 +117,7 @@ def test_normalize_inline_style_and_font_shorthand() -> None:
     plain = normalize_inline_style('font: 700 1em/1.4 "汉仪旗黑50S", "HYQiHei-50s"')
     assert "font-weight: 700" in plain
     assert "font-size: 1em" in plain
-    assert 'font-family: "汉仪旗黑50S", "HYQiHei-50s"' in plain
+    assert f'font-family: "汉仪旗黑50S", "HYQiHei-50s", {_DEFAULT_FALLBACK}' in plain
     assert "line-height" not in plain
     assert normalize_inline_style("line-height: 1.4;") == ""
     assert normalize_inline_style("   ") == ""
