@@ -21,6 +21,7 @@ from weread_cli.terminal.clipboard import ClipboardResult
 from weread_cli.terminal.terminal import TerminalCapabilities
 from weread_cli.ui.command_hint import CommandHint
 from weread_cli.ui.graphics_screen import (
+    YANK_FLASH_DURATION_SECONDS,
     GraphicsCallbacks,
     GraphicsRenderOptions,
     GraphicsScreen,
@@ -924,7 +925,7 @@ async def test_cursor_mode_motion_and_word_object_yank_e2e(tmp_path: Path) -> No
 
 
 async def test_copy_flashes_yanked_region_in_ansi_blue_and_clears_on_timeout_or_key(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """复制成功应在复制区域以实底 ansi_blue 短暂闪烁 180ms 后自动清理，失败不闪烁，期间按键或滚动立即打断。"""
     provider = _make_provider(tmp_path)
@@ -943,6 +944,7 @@ async def test_copy_flashes_yanked_region_in_ansi_blue_and_clears_on_timeout_or_
         copied.append(text)
         return ClipboardResult(ok=True, method="pbcopy")
 
+    timers = ManualTimerController.patch_widget_timers(monkeypatch, GraphicsScreen)
     app = _RecordingApp()
     async with app.run_test(size=(80, 20)) as pilot:
         screen = GraphicsScreen(
@@ -954,30 +956,31 @@ async def test_copy_flashes_yanked_region_in_ansi_blue_and_clears_on_timeout_or_
         await app.push_screen(screen)
         await wait_for_render_settled(screen, pilot, timeout=10.0, require_frame=True)
 
-        # 1. 光标态 yy / yiw / yip / yw 复制成功：均触发实底 ansi_blue 闪烁，180ms 后自动清空。
+        # 1. 光标态 yy / yw / yiw / yip 复制成功：均触发实底 ansi_blue 闪烁，180ms 定时器到期后自动清空。
         for keys in (("v", "y", "y"), ("v", "y", "w"), ("v", "y", "i", "w"), ("v", "y", "i", "p")):
             await pilot.press(*keys)
             await pilot.pause()
             assert not screen.selection_active
             assert screen.pages.selection_overlay.active
+            flash_timers = [t for t in timers.pending if t.name == "yank-flash"]
+            assert len(flash_timers) == 1
+            assert flash_timers[0].delay == pytest.approx(YANK_FLASH_DURATION_SECONDS)
             bitmap = screen.pages.selection_overlay.bitmaps[0]
             assert bitmap is not None
             # 确认覆层位图确实绘出了实底 ansi_blue (0x1a, 0x5f, 0xb4, 255) 像素。
             palette = bitmap.getcolors(maxcolors=bitmap.width * bitmap.height)
             assert palette is not None
             assert any(color == (0x1A, 0x5F, 0xB4, 255) for _, color in palette)
-            await wait_until(
-                pilot,
-                lambda: not screen.pages.selection_overlay.active,
-                timeout=2.0,
-                description=f"等待 {''.join(keys)} 的 180ms 复制闪烁自然结束",
-            )
+            assert await timers.flush(pilot, name="yank-flash") == 1
+            assert not screen.pages.selection_overlay.active
+            assert screen._yank_flash_timer is None
 
         # 2. 剪贴板失败：不触发闪烁且留在选区态。
         should_succeed = False
         await pilot.press("ctrl+v", "l", "y")
         await pilot.pause()
         assert screen.selection_active
+        assert not any(t.name == "yank-flash" for t in timers.pending)
 
         # 3. 可视选区 y 复制成功并在闪烁期间立刻按 v 重进光标态：立即打断闪烁且不吞掉按键。
         should_succeed = True
@@ -986,11 +989,13 @@ async def test_copy_flashes_yanked_region_in_ansi_blue_and_clears_on_timeout_or_
         assert copied[-1] == "第一"
         assert not screen.selection_active
         assert screen.pages.selection_overlay.active
+        assert any(t.name == "yank-flash" for t in timers.pending)
 
         await pilot.press("v")
         await pilot.pause()
         assert screen.selection_active
         assert screen.pages.selection_overlay.active
+        assert not any(t.name == "yank-flash" for t in timers.pending)
         await pilot.press("escape")
         await pilot.pause()
 
@@ -998,6 +1003,8 @@ async def test_copy_flashes_yanked_region_in_ansi_blue_and_clears_on_timeout_or_
         await pilot.press("v", "y", "y")
         await pilot.pause()
         assert screen.pages.selection_overlay.active
+        assert any(t.name == "yank-flash" for t in timers.pending)
         await app.pop_screen()
         await pilot.pause()
         assert not screen.pages.selection_overlay.active
+        assert not any(t.name == "yank-flash" for t in timers.pending)

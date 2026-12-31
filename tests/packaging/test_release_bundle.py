@@ -599,6 +599,8 @@ def _load_workflow(filename: str) -> dict[str, Any]:
     workflow_path = REPO_ROOT / ".github" / "workflows" / filename
     loaded = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
     assert isinstance(loaded, dict), f"{filename} 顶层必须是 YAML 映射"
+    if True in loaded and "on" not in loaded:
+        loaded["on"] = loaded.pop(True)
     return loaded
 
 
@@ -710,12 +712,19 @@ def test_workflows_disable_homebrew_auto_update() -> None:
     assert brew_steps >= 2
 
 
-def test_ci_workflow_macos_dual_track_and_no_release_commit_skip() -> None:
-    """ci.yml 在普通 PR 跑 macOS 原生快检，在 main 推送或 Release PR 跑全量单测，且不做发布提交跳过特判。"""
+def test_ci_workflow_triggers_only_on_main_push_and_no_release_commit_skip() -> None:
+    """ci.yml 必须仅在 main 分支 push 时触发（不监听 pull_request 与 dev），且不做发布提交跳过特判。"""
     workflow_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert "chore(main): release" not in workflow_text
 
     workflow = _load_workflow("ci.yml")
+    triggers = workflow.get("on")
+    assert isinstance(triggers, dict)
+    assert set(triggers.keys()) == {"push"}, f"ci.yml 应仅监听 push 事件，实际：{triggers}"
+    push_cfg = triggers["push"]
+    assert isinstance(push_cfg, dict)
+    assert push_cfg.get("branches") == ["main"], f"ci.yml 应仅监听 main 分支 push，实际：{push_cfg}"
+
     macos_job = _workflow_jobs(workflow)["verify-macos-native"]
     assert macos_job.get("runs-on") == "macos-15"
     assert "if" not in macos_job, "verify-macos-native 不得通过作业级 if 跳过发布提交"
@@ -730,29 +739,12 @@ def test_ci_workflow_macos_dual_track_and_no_release_commit_skip() -> None:
         ),
         None,
     )
-    native_step = next(
-        (
-            step
-            for step in steps
-            if ".venv/bin/pytest -q -m macos_native" in str(step.get("run", ""))
-        ),
-        None,
-    )
     assert full_step is not None, "verify-macos-native 缺少全量 pytest -q 步骤"
-    assert native_step is not None, "verify-macos-native 缺少普通 PR 原生专项测试步骤"
-
-    full_if = str(full_step.get("if", ""))
-    native_if = str(native_step.get("if", ""))
-    assert "github.event_name == 'push'" in full_if
-    assert "github.ref == 'refs/heads/main'" in full_if
-    assert "github.event_name == 'pull_request'" in full_if
-    assert "startsWith(github.head_ref, 'release-please--branches--main')" in full_if
-    assert native_if.strip().startswith("!")
-    assert "release-please--branches--main" in native_if
+    assert "if" not in full_step, "main 推送全量单测步骤不应带条件跳过"
 
 
-def test_ci_workflow_runs_single_macos_job_with_conditional_bundle_verification() -> None:
-    """ci.yml 只能声明单个 macos-15 作业，并在 detect-bundle-changes 命中时顺序执行离线归档验证。"""
+def test_ci_workflow_runs_single_macos_job_with_bundle_verification() -> None:
+    """ci.yml 只能声明单个 macos-15 作业，并在全量单测后顺序执行离线归档验证。"""
     workflow = _load_workflow("ci.yml")
     jobs = _workflow_jobs(workflow)
 
@@ -763,12 +755,11 @@ def test_ci_workflow_runs_single_macos_job_with_conditional_bundle_verification(
     assert "verify-macos-bundle" not in jobs, (
         "不得保留独立 verify-macos-bundle 作业并发申请 macOS Runner"
     )
+    assert "detect-bundle-changes" not in jobs, (
+        "移除 pull_request 触发后不再需要冗余的 detect-bundle-changes 作业"
+    )
 
     macos_job = jobs["verify-macos-native"]
-    needs = macos_job.get("needs")
-    assert needs == "detect-bundle-changes" or needs == ["detect-bundle-changes"], (
-        "verify-macos-native 必须依赖 detect-bundle-changes 以决定是否执行归档验证步骤"
-    )
     timeout_minutes = macos_job.get("timeout-minutes")
     assert isinstance(timeout_minutes, int) and timeout_minutes >= 30, (
         "合并归档验证后的 verify-macos-native 超时预算应不少于 30 分钟"
@@ -785,10 +776,7 @@ def test_ci_workflow_runs_single_macos_job_with_conditional_bundle_verification(
         None,
     )
     assert bundle_step_index is not None, "verify-macos-native 缺少离线归档试打包与端到端验证步骤"
-    bundle_step = steps[bundle_step_index]
-    assert "needs.detect-bundle-changes.outputs.run_bundle == 'true'" in str(
-        bundle_step.get("if", "")
-    ), "离线归档验证步骤必须受 detect-bundle-changes 输出门控"
+    assert "if" not in steps[bundle_step_index], "main 推送离线归档验证步骤应始终执行"
 
     last_pytest_index = max(
         index
@@ -842,145 +830,6 @@ def test_ci_workflow_ubuntu_stress_tests_core_async_ui_suites() -> None:
         "tests/ui/test_home.py",
     ):
         assert suite in run_cmd, f"慢调度压测缺少核心异步套件：{suite}"
-
-
-def _run_detect_bundle_changes_script(
-    tmp_path: Path,
-    *,
-    event_name: str,
-    changed_files: list[str] | None = None,
-    git_exit_code: int = 0,
-) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
-    """在隔离环境和伪造 git 下执行 ci.yml 的 detect-bundle-changes 判定脚本。"""
-    workflow = _load_workflow("ci.yml")
-    detect_job = _workflow_jobs(workflow)["detect-bundle-changes"]
-    check_step = next(
-        (step for step in _job_steps(detect_job) if step.get("id") == "check"),
-        None,
-    )
-    assert check_step is not None, "detect-bundle-changes 缺少 id: check 步骤"
-    script = str(check_step.get("run", ""))
-
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir(parents=True, exist_ok=True)
-    diff_stdout_file = tmp_path / "git_diff_stdout.txt"
-    diff_stdout_file.write_text(
-        "\n".join(changed_files or []) + ("\n" if changed_files else ""), encoding="utf-8"
-    )
-
-    fake_git = fake_bin / "git"
-    if git_exit_code != 0:
-        fake_git.write_text(
-            f"#!/bin/sh\necho 'fatal: bad revision' >&2\nexit {git_exit_code}\n",
-            encoding="utf-8",
-        )
-    else:
-        fake_git.write_text(
-            f"#!/bin/sh\ncat '{diff_stdout_file}'\n",
-            encoding="utf-8",
-        )
-    fake_git.chmod(fake_git.stat().st_mode | stat.S_IXUSR)
-
-    output_file = tmp_path / "github_output.txt"
-    output_file.write_text("", encoding="utf-8")
-
-    env = os.environ.copy()
-    env.update(
-        {
-            "PATH": f"{fake_bin}{os.pathsep}{env.get('PATH', '')}",
-            "GITHUB_OUTPUT": str(output_file),
-            "EVENT_NAME": event_name,
-            "BASE_SHA": "0000000000000000000000000000000000000000",
-        }
-    )
-
-    result = subprocess.run(
-        ["bash", "-c", script],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    outputs: dict[str, str] = {}
-    for line in output_file.read_text(encoding="utf-8").splitlines():
-        if "=" in line:
-            key, value = line.split("=", maxsplit=1)
-            outputs[key] = value
-    return result, outputs
-
-
-def test_ci_detect_bundle_changes_covers_coupled_paths_and_fails_loudly_on_git_error(
-    tmp_path: Path,
-) -> None:
-    """detect-bundle-changes 必须覆盖全部强耦合路径、过滤无关路径，且 git diff 报错时不得静默吞错。"""
-    workflow = _load_workflow("ci.yml")
-    detect_job = _workflow_jobs(workflow)["detect-bundle-changes"]
-    check_step = next(step for step in _job_steps(detect_job) if step.get("id") == "check")
-    check_script = str(check_step.get("run", ""))
-    assert not re.search(r"if\s+git\s+diff\b.*\|", check_script), (
-        "detect-bundle-changes 禁止使用 `if git diff ... | grep` 管道以免静默吞掉 git 报错"
-    )
-
-    # 1. push 事件始终触发
-    push_result, push_outputs = _run_detect_bundle_changes_script(
-        tmp_path / "push", event_name="push"
-    )
-    assert push_result.returncode == 0, push_result.stderr
-    assert push_outputs == {"run_bundle": "true"}
-
-    # 2. 所有与离线归档打包/安装/原生依赖校验/入口/升级迁移强耦合的路径均必须触发
-    coupled_paths = [
-        "pyproject.toml",
-        "uv.lock",
-        "LICENSE",
-        "README.md",
-        "release-please-config.json",
-        ".release-please-manifest.json",
-        "scripts/build_release_bundle.py",
-        ".github/workflows/ci.yml",
-        "tests/packaging/test_release_bundle.py",
-        "src/weread_cli/__main__.py",
-        "src/weread_cli/cli.py",
-        "src/weread_cli/rendering/native_check.py",
-        "src/weread_cli/rendering/graphics_render.py",
-        "src/weread_cli/terminal/startup.py",
-        "src/weread_cli/core/upgrade.py",
-        "src/weread_cli/core/paths.py",
-        "src/weread_cli/core/models.py",
-        "src/weread_cli/core/positions.py",
-        "src/weread_cli/storage/progress.py",
-    ]
-    for index, rel_path in enumerate(coupled_paths):
-        run_dir = tmp_path / f"coupled_{index}"
-        run_dir.mkdir()
-        result, outputs = _run_detect_bundle_changes_script(
-            run_dir, event_name="pull_request", changed_files=[rel_path]
-        )
-        assert result.returncode == 0, f"{rel_path}: {result.stderr}"
-        assert outputs == {"run_bundle": "true"}, f"强耦合路径未触发离线归档验证：{rel_path}"
-
-    # 3. 无关路径不触发
-    unrelated_dir = tmp_path / "unrelated"
-    unrelated_dir.mkdir()
-    unrelated_result, unrelated_outputs = _run_detect_bundle_changes_script(
-        unrelated_dir,
-        event_name="pull_request",
-        changed_files=[
-            "src/weread_cli/ui/home.py",
-            "docs/adr/0019-render-worker-seam-and-native-test-boundary.md",
-        ],
-    )
-    assert unrelated_result.returncode == 0, unrelated_result.stderr
-    assert unrelated_outputs == {"run_bundle": "false"}
-
-    # 4. git diff 失败时必须非零退出，不得静默输出 run_bundle=false
-    error_dir = tmp_path / "git_error"
-    error_dir.mkdir()
-    error_result, error_outputs = _run_detect_bundle_changes_script(
-        error_dir, event_name="pull_request", git_exit_code=128
-    )
-    assert error_result.returncode != 0
-    assert error_outputs == {}
 
 
 def test_release_workflow_verifies_release_pr_in_isolated_readonly_job() -> None:

@@ -1,7 +1,6 @@
 name: CI
 
 on:
-  pull_request:
   push:
     branches:
       - main
@@ -11,7 +10,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 jobs:
   verify-cross-platform:
@@ -52,42 +51,8 @@ jobs:
             tests/ui/test_login_ui.py \
             tests/ui/test_home.py
 
-  detect-bundle-changes:
-    name: 检测离线归档验证触发条件
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      run_bundle: ${{ steps.check.outputs.run_bundle }}
-    steps:
-      - name: 检出源码以检测变更路径
-        if: github.event_name == 'pull_request'
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: 判定是否需要执行离线归档验证
-        id: check
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: |
-          set -euo pipefail
-          if [[ "${EVENT_NAME}" == "push" ]]; then
-            echo "run_bundle=true" >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-
-          CHANGED_FILES="$(git diff --name-only "${BASE_SHA}...HEAD")"
-          BUNDLE_PATTERN='^(pyproject\.toml|uv\.lock|LICENSE|README\.md|release-please-config\.json|\.release-please-manifest\.json)$|^(scripts/|\.github/workflows/|tests/packaging/)|^src/weread_cli/(__main__\.py|cli\.py|rendering/native_check\.py|rendering/graphics_render\.py|terminal/startup\.py|core/upgrade\.py|core/paths\.py|core/models\.py|core/positions\.py|storage/progress\.py)$'
-          if grep -Eq "${BUNDLE_PATTERN}" <<< "${CHANGED_FILES}"; then
-            echo "run_bundle=true" >> "${GITHUB_OUTPUT}"
-          else
-            echo "run_bundle=false" >> "${GITHUB_OUTPUT}"
-          fi
-
   verify-macos-native:
     name: 原生排版、平台测试与离线归档验证 (macOS 15 ARM64)
-    needs: detect-bundle-changes
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -110,20 +75,10 @@ jobs:
       - name: 同步开发依赖（Python 3.13）
         run: uv sync --locked --dev --python /opt/homebrew/opt/python@3.13/bin/python3.13
 
-      - name: 运行全量单元测试（main 推送与 Release PR）
-        if: >-
-          (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-          (github.event_name == 'pull_request' && startsWith(github.head_ref, 'release-please--branches--main'))
+      - name: 运行全量单元测试
         run: .venv/bin/pytest -q
 
-      - name: 运行 macOS 原生专项测试（普通 PR）
-        if: >-
-          !((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-            (github.event_name == 'pull_request' && startsWith(github.head_ref, 'release-please--branches--main')))
-        run: .venv/bin/pytest -q -m macos_native
-
       - name: 试打包离线锁定归档并端到端验证安装与卸载
-        if: needs.detect-bundle-changes.outputs.run_bundle == 'true'
         env:
           COMMIT_SHA: ${{ github.sha }}
         run: |
