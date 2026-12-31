@@ -100,14 +100,17 @@ def patch_graphics_runtime() -> None:
 patch_graphics_runtime()
 
 
+DEFAULT_ANSI_BLUE = "#000080"
 _terminal_colors = ("#000000", "#ffffff")
+_terminal_ansi_blue = DEFAULT_ANSI_BLUE
 _UNSET = object()
 
 
-def set_terminal_colors(foreground: str, background: str) -> None:
-    """缓存启动探测所得 foreground/background；不在 TUI 运行中再次读取终端。"""
-    global _terminal_colors
+def set_terminal_colors(foreground: str, background: str, *, ansi_blue: str = "") -> None:
+    """缓存启动探测所得 foreground/background 与可选 ansi_blue；不在 TUI 运行中再次读取终端。"""
+    global _terminal_colors, _terminal_ansi_blue
     _terminal_colors = foreground, background
+    _terminal_ansi_blue = ansi_blue or DEFAULT_ANSI_BLUE
 
 
 def set_terminal_cell_size(width: int, height: int) -> None:
@@ -135,13 +138,14 @@ def override_terminal_cell_size(width: int, height: int) -> Iterator[None]:
 
 @dataclass(frozen=True)
 class TerminalCapabilities:
-    """cell_width/cell_height 为单元格像素，graphics 表示图像协议探测结果。"""
+    """cell_width/cell_height 为单元格像素，graphics 表示图像协议探测结果，ansi_blue 为终端 ANSI 4 号色。"""
 
     cell_width: int
     cell_height: int
     graphics: bool
     foreground: str = "#000000"
     background: str = "#ffffff"
+    ansi_blue: str = DEFAULT_ANSI_BLUE
 
 
 def has_graphics_protocol() -> bool:
@@ -149,10 +153,21 @@ def has_graphics_protocol() -> bool:
     return Image in (TGPRenderable, SixelRenderable)
 
 
+def _build_capabilities(cell_width: int, cell_height: int) -> TerminalCapabilities:
+    """按当前单元格像素与已缓存终端颜色构造 TerminalCapabilities。"""
+    return TerminalCapabilities(
+        cell_width,
+        cell_height,
+        has_graphics_protocol(),
+        *_terminal_colors,
+        ansi_blue=_terminal_ansi_blue,
+    )
+
+
 def terminal_capabilities() -> TerminalCapabilities:
     """读取启动前已探测并缓存的结果，不在运行中的 Textual 抢读输入。"""
     cell = get_cell_size()
-    return TerminalCapabilities(cell.width, cell.height, has_graphics_protocol(), *_terminal_colors)
+    return _build_capabilities(cell.width, cell.height)
 
 
 def refresh_terminal_capabilities(
@@ -173,4 +188,4 @@ def refresh_terminal_capabilities(
     if min(cell) <= 0:
         return None
     set_terminal_cell_size(cell.width, cell.height)
-    return TerminalCapabilities(cell.width, cell.height, has_graphics_protocol(), *_terminal_colors)
+    return _build_capabilities(cell.width, cell.height)

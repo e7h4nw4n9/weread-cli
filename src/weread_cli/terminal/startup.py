@@ -26,6 +26,14 @@ class TerminalProbe:
     cell_height: int = 0
     foreground: str = ""
     background: str = ""
+    ansi_blue: str = ""
+
+
+def _parse_osc_rgb(red: bytes, green: bytes, blue: bytes) -> str:
+    """将 OSC 10/11/4 回复中的 1~4 位十六进制 RGB 分量归一化为标准 #rrggbb 字符串。"""
+    return "#" + "".join(
+        f"{int(value, 16) * 255 // (16 ** len(value) - 1):02x}" for value in (red, green, blue)
+    )
 
 
 def probe_terminal(timeout: float = 1.0, *, require_protocol: bool = True) -> TerminalProbe:
@@ -42,9 +50,10 @@ def probe_terminal(timeout: float = 1.0, *, require_protocol: bool = True) -> Te
         response = b""
         try:
             tty.setcbreak(descriptor, termios.TCSANOW)
-            # Kitty 查询不保存/展示图片；其余分别查询设备属性、单元格和默认前背景色。
+            # Kitty 查询不保存/展示图片；将可选的 OSC 4;4;? 置于必选 OSC 10/11 之前，
+            # 终端按 FIFO 回复时无需额外等待即可捕获 ANSI 4 号蓝，不支持时也不增加超时延迟。
             sys.stdout.write(
-                "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c\x1b[16t\x1b]10;?\x1b\\\x1b]11;?\x1b\\"
+                "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c\x1b[16t\x1b]4;4;?\x1b\\\x1b]10;?\x1b\\\x1b]11;?\x1b\\"
             )
             sys.stdout.flush()
             deadline = monotonic() + timeout
@@ -85,15 +94,23 @@ def _terminal_reply(response: bytes) -> TerminalProbe:
         rb"\x1b\](10|11);rgb:([0-9a-fA-F]{1,4})/([0-9a-fA-F]{1,4})/([0-9a-fA-F]{1,4})(?:\x07|\x1b\\)",
         response,
     ):
-        colors[match[1]] = "#" + "".join(
-            f"{int(value, 16) * 255 // (16 ** len(value) - 1):02x}" for value in match.groups()[1:]
-        )
+        colors[match[1]] = _parse_osc_rgb(match[2], match[3], match[4])
+    ansi_blue_match = re.search(
+        rb"\x1b\]4;4;rgb:([0-9a-fA-F]{1,4})/([0-9a-fA-F]{1,4})/([0-9a-fA-F]{1,4})(?:\x07|\x1b\\)",
+        response,
+    )
+    ansi_blue = (
+        _parse_osc_rgb(ansi_blue_match[1], ansi_blue_match[2], ansi_blue_match[3])
+        if ansi_blue_match
+        else ""
+    )
     return TerminalProbe(
         protocol,
         int(size[2]) if size else 0,
         int(size[1]) if size else 0,
         colors.get(b"10", ""),
         colors.get(b"11", ""),
+        ansi_blue,
     )
 
 
@@ -225,4 +242,4 @@ def initialize_graphics(terminal: TerminalProbe) -> None:
 
     set_terminal_cell_size(terminal.cell_width, terminal.cell_height)
     patch_graphics_runtime()
-    set_terminal_colors(terminal.foreground, terminal.background)
+    set_terminal_colors(terminal.foreground, terminal.background, ansi_blue=terminal.ansi_blue)

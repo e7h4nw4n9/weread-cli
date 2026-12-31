@@ -28,7 +28,11 @@ from weread_cli.rendering.page_layout import (
 from weread_cli.rendering.terminal_image import prepare_sixel
 from weread_cli.terminal.terminal import terminal_capabilities
 from weread_cli.ui.annotation_overlay import AnnotationOverlay
-from weread_cli.ui.selection_overlay import PageSelectionRender, SelectionOverlay
+from weread_cli.ui.selection_overlay import (
+    SELECTION_HIGHLIGHT_ALPHA,
+    PageSelectionRender,
+    SelectionOverlay,
+)
 
 
 class ContinuousPages(VerticalScroll, inherit_bindings=False):
@@ -243,6 +247,8 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
         font_size: float = 16.0,
         foreground: str,
         background: str,
+        highlight_color: str | None = None,
+        highlight_alpha: int = SELECTION_HIGHLIGHT_ALPHA,
     ) -> None:
         """在可见页 pages 上绘制反色块状光标、连续流式选区高亮与左侧混合相对行号，不修改原缓存图像。"""
         if self.session is None or not self.page_rows or not pages:
@@ -273,6 +279,8 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
             page_rows=self.page_rows,
             foreground=foreground,
             background=background,
+            highlight_color=highlight_color,
+            highlight_alpha=highlight_alpha,
         )
 
     def show_hints(

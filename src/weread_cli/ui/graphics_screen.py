@@ -16,6 +16,7 @@ from textual.binding import BindingType
 from textual.containers import Container
 from textual.geometry import Size
 from textual.screen import Screen
+from textual.timer import Timer
 from textual.widgets import Static
 from textual.worker import WorkType
 from textual_image.widget import AutoImage, Image, SixelImage
@@ -37,6 +38,7 @@ from weread_cli.reading.reading_clock import ReadingClock
 from weread_cli.reading.reading_resume import ResumePoint
 from weread_cli.reading.source_positions import prepare_document
 from weread_cli.reading.text_selection import (
+    SelectionGlyph,
     SelectionSnapshot,
     TextSelectionSession,
     build_selection_snapshot,
@@ -68,6 +70,7 @@ from weread_cli.ui.help_screen import HelpScreen
 from weread_cli.ui.keybindings import GRAPHICS_BINDINGS
 from weread_cli.ui.loading import LoadingState
 from weread_cli.ui.selection_input import SelectionInputController
+from weread_cli.ui.selection_overlay import YANK_FLASH_HIGHLIGHT_ALPHA
 from weread_cli.ui.session_recovery import ReadingReady
 from weread_cli.ui.task_messages import MessageHost, report
 from weread_cli.weread.chapter_protocol import ContentError
@@ -77,6 +80,7 @@ from weread_cli.weread.web_reader import WebSessionExpired
 
 REFLOW_DEBOUNCE_SECONDS = 0.12
 SIZE_POLL_INTERVAL_SECONDS = 0.5
+YANK_FLASH_DURATION_SECONDS = 0.18
 
 
 @dataclass(frozen=True)
@@ -233,6 +237,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         self.write_clipboard: ClipboardWriter = callback_opts.write_clipboard or copy_to_clipboard
         self.selection = TextSelectionSession()
         self._selection_paint_pending = False
+        self._yank_flash_timer: Timer | None = None
         self.selection_input = SelectionInputController(
             self.set_timer, on_prefix_change=self._update_command_hint
         )
@@ -948,11 +953,13 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                 image = message.readable_images[0]
                 anchor = ContentAnchor(image.run_id, image.start, self.session.page_map.revision)
             if message.remember:
-                # 滚轮与键盘滚动均退出选区及注释选取模式。
+                # 滚轮与键盘滚动均退出选区、复制闪烁及注释选取模式。
                 self._pending_jump_display = False
                 self._pending_return_anchor = None
                 if self.selection_active:
                     self.exit_selection_mode(refresh_status=False)
+                elif self._yank_flash_timer is not None:
+                    self._clear_yank_flash()
                 if self.hint_active:
                     self.exit_hint_mode(refresh_status=False)
             if message.rolled_back:
@@ -1032,6 +1039,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         self._cancel_background_prerender()
         if self.selection_active:
             self.exit_selection_mode(refresh_status=False)
+        elif self._yank_flash_timer is not None:
+            self._clear_yank_flash()
         columns = self.pages.page_columns
         total_spreads = self.pages.spread_count(self.session.page_count)
         target_spread = self.pages.target_row // self.pages.page_rows + offset
@@ -1229,12 +1238,54 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         self._paint_selection()
         self.update_status()
 
-    def exit_selection_mode(self, *, refresh_status: bool = True) -> None:
-        """退出光标定位或可视选区模式、清空挂起前缀并彻底释放覆层位图。"""
+    def _clear_yank_flash(self, *, clear_overlay: bool = True) -> None:
+        """取消复制闪烁定时器；clear_overlay 为真且未处于选区态时同步清空覆层。"""
+        if self._yank_flash_timer is not None:
+            self._yank_flash_timer.stop()
+            self._yank_flash_timer = None
+        if clear_overlay and not self.selection.active:
+            self.pages.selection_overlay.clear()
+
+    def _on_yank_flash_timeout(self) -> None:
+        """复制闪烁定时器到期后自动清空覆层；已关闭或已重新进入选区态时静默跳过。"""
+        self._yank_flash_timer = None
+        if self.closing or self.selection.active:
+            return
+        self.pages.selection_overlay.clear()
+
+    def _start_yank_flash(self, pages: tuple[int, ...], glyphs: Sequence[SelectionGlyph]) -> None:
+        """以书架选中行同色（ansi_blue 实底）短暂闪烁被复制字素区域，隐藏光标与行号并定时清空。"""
+        self._clear_yank_flash(clear_overlay=False)
+        if not pages or not glyphs:
+            self.pages.selection_overlay.clear()
+            return
+        self.pages.show_selection(
+            pages=pages,
+            cursor=None,
+            selected_glyphs=glyphs,
+            lines=(),
+            current_line_index=None,
+            font_size=self.font_size,
+            foreground=self.capabilities.foreground,
+            background=self.capabilities.background,
+            highlight_color=self.capabilities.ansi_blue,
+            highlight_alpha=YANK_FLASH_HIGHLIGHT_ALPHA,
+        )
+        if self.is_mounted:
+            self._yank_flash_timer = self.set_timer(
+                YANK_FLASH_DURATION_SECONDS, self._on_yank_flash_timeout
+            )
+
+    def exit_selection_mode(
+        self, *, refresh_status: bool = True, clear_overlay: bool = True
+    ) -> None:
+        """退出光标定位或可视选区模式、清空挂起前缀并按需释放覆层位图。"""
+        self._clear_yank_flash(clear_overlay=False)
         self._selection_paint_pending = False
         self.selection_input.reset()
         was_active = self.selection.exit()
-        self.pages.selection_overlay.clear()
+        if clear_overlay:
+            self.pages.selection_overlay.clear()
         if was_active and refresh_status:
             self.update_status()
 
@@ -1249,6 +1300,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             return
         if self.hint_active:
             self.exit_hint_mode(refresh_status=False)
+        self._clear_yank_flash(clear_overlay=False)
         self._selection_paint_pending = False
         if visual:
             self.selection.enter_visual(snapshot)
@@ -1267,12 +1319,13 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         """按 Ctrl+v 从当前可见屏首字直接进入可视选区态。"""
         self._enter_selection(visual=True)
 
-    def _copy_text_and_exit(self, text: str) -> None:
-        """将提取的纯文本 text 写入系统剪贴板；成功后提示已复制并退出回普通阅读态。"""
+    def _copy_text_and_exit(self, text: str, glyphs: Sequence[SelectionGlyph] = ()) -> None:
+        """将提取的纯文本 text 写入系统剪贴板；成功后退出回普通阅读态并在复制区域短暂闪烁。"""
+        pages = self.selection.snapshot.pages if self.selection.snapshot is not None else ()
         result = self.write_clipboard(text)
         if result.ok:
-            self._selection_paint_pending = False
-            self.exit_selection_mode(refresh_status=True)
+            self.exit_selection_mode(refresh_status=True, clear_overlay=False)
+            self._start_yank_flash(pages, glyphs)
             self.notify("已复制至剪贴板")
         else:
             self.notify(result.error or "写入剪贴板失败。", severity="error")
@@ -1284,7 +1337,7 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             self.exit_selection_mode(refresh_status=True)
             return
         if outcome.copy_text is not None:
-            self._copy_text_and_exit(outcome.copy_text)
+            self._copy_text_and_exit(outcome.copy_text, outcome.copy_glyphs)
             return
         if self.reading_clock is not None:
             self.reading_clock.activity()
@@ -1315,6 +1368,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         exited_selection = self.selection_active
         if exited_selection:
             self.exit_selection_mode(refresh_status=False)
+        elif self._yank_flash_timer is not None:
+            self._clear_yank_flash()
         if self.hint_active:
             return
         assert self.session.page_map is not None
@@ -1356,6 +1411,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         self._cancel_background_prerender()
         if self.selection_active:
             self.exit_selection_mode(refresh_status=False)
+        elif self._yank_flash_timer is not None:
+            self._clear_yank_flash()
         self.displayed_frame = None
         self._pending_jump_display = True
         self._pending_return_anchor = return_anchor
@@ -1440,6 +1497,8 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
             event.prevent_default()
             self._handle_selection_key(event.key, event.character)
             return
+        if self._yank_flash_timer is not None:
+            self._clear_yank_flash()
         result = self.annotations.handle_key(event.key, event.character)
         if not result.handled:
             return

@@ -4,7 +4,12 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
-from weread_cli.reading.text_selection import TextSelectionSession, YankMotion
+from weread_cli.reading.text_selection import (
+    SelectionGlyph,
+    TextSelectionSession,
+    YankMotion,
+    YankResult,
+)
 from weread_cli.ui.keybindings import (
     SELECTION_CURSOR_EXIT_KEYS,
     SELECTION_DOWN_KEYS,
@@ -65,11 +70,12 @@ _YANK_SINGLE_KEY_MOTIONS: dict[str, YankMotion] = {
 
 @dataclass(frozen=True)
 class SelectionKeyOutcome:
-    """单次选区按键处理结果：区分重绘、退出普通阅读态与触发剪贴板复制。"""
+    """单次选区按键处理结果：区分重绘、退出普通阅读态与触发剪贴板复制及闪烁字素范围。"""
 
     changed: bool = False
     exited: bool = False
     copy_text: str | None = None
+    copy_glyphs: tuple[SelectionGlyph, ...] = ()
 
 
 def _normalize_key(key: str, character: str | None) -> str:
@@ -172,10 +178,12 @@ class SelectionInputController:
         self._sync_prefix_change()
         return SelectionKeyOutcome()
 
-    def _finish_yank(self, text: str) -> SelectionKeyOutcome:
-        """复位状态机并在 text 非空时返回复制结果，空串抑制剪贴板写入与退出。"""
+    def _finish_yank(self, result: YankResult) -> SelectionKeyOutcome:
+        """复位状态机并在 result.text 非空时返回复制文本与字素范围，空串抑制剪贴板写入与退出。"""
         self.reset()
-        return SelectionKeyOutcome(copy_text=text) if text else SelectionKeyOutcome()
+        if not result.text:
+            return SelectionKeyOutcome()
+        return SelectionKeyOutcome(copy_text=result.text, copy_glyphs=result.glyphs)
 
     def _handle_pending_operator(
         self, session: TextSelectionSession, normalized: str
@@ -186,14 +194,14 @@ class SelectionInputController:
                 if normalized == SELECTION_LINE_START_KEY and not self._operator_motion_digits:
                     count, explicit = self._resolve_operator_count()
                     return self._finish_yank(
-                        session.yank_motion_text("0", count, explicit_count=explicit)
+                        session.yank_motion("0", count, explicit_count=explicit)
                     )
                 if len(self._operator_motion_digits) < MAX_COUNT_DIGITS:
                     self._operator_motion_digits += normalized
                 return self._keep_operator_pending()
             if normalized == SELECTION_YANK_KEY:
                 count, _ = self._resolve_operator_count()
-                return self._finish_yank(session.yank_lines_text(count))
+                return self._finish_yank(session.yank_lines(count))
             if normalized in (SELECTION_TEXT_OBJECT_INNER_KEY, SELECTION_TEXT_OBJECT_AROUND_KEY):
                 self._operator = "yi" if normalized == SELECTION_TEXT_OBJECT_INNER_KEY else "ya"
                 return self._keep_operator_pending()
@@ -204,7 +212,7 @@ class SelectionInputController:
             if motion is not None:
                 count, explicit = self._resolve_operator_count()
                 return self._finish_yank(
-                    session.yank_motion_text(motion, count, explicit_count=explicit)
+                    session.yank_motion(motion, count, explicit_count=explicit)
                 )
             self.reset()
             return SelectionKeyOutcome()
@@ -212,18 +220,16 @@ class SelectionInputController:
         if self._operator == "yg":
             if normalized == SELECTION_GOTO_PREFIX_KEY:
                 count, explicit = self._resolve_operator_count()
-                return self._finish_yank(
-                    session.yank_motion_text("gg", count, explicit_count=explicit)
-                )
+                return self._finish_yank(session.yank_motion("gg", count, explicit_count=explicit))
             self.reset()
             return SelectionKeyOutcome()
 
         # yi / ya 文本对象态：支持 w（当前词）与 p（当前逻辑段落）。
         around = self._operator == "ya"
         if normalized == SELECTION_TEXT_OBJECT_WORD_KEY:
-            return self._finish_yank(session.yank_word_text(around=around))
+            return self._finish_yank(session.yank_word(around=around))
         if normalized == SELECTION_TEXT_OBJECT_PARAGRAPH_KEY:
-            return self._finish_yank(session.yank_paragraph_text())
+            return self._finish_yank(session.yank_paragraph())
         self.reset()
         return SelectionKeyOutcome()
 
@@ -306,7 +312,7 @@ class SelectionInputController:
 
         if normalized == SELECTION_YANK_KEY:
             if session.mode == "visual":
-                return self._finish_yank(session.selected_text())
+                return self._finish_yank(session.yank_selection())
             self._operator_count = self._prefix.consume_count()
             self._operator = "y"
             return self._keep_operator_pending()

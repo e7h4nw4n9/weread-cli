@@ -330,7 +330,7 @@ async def test_visual_selection_copy_loop_and_clipboard_failure_handling(tmp_pat
         assert any(severity == "error" and "模拟剪贴板失败" in msg for msg, severity in app.notices)
         assert not any("已复制" in msg for msg, _ in app.notices)
 
-        # 恢复剪贴板成功：按 y 复制并提示「已复制至剪贴板」、自动退回普通阅读态并彻底释放覆层位图。
+        # 恢复剪贴板成功：按 y 复制并提示「已复制至剪贴板」、自动退回普通阅读态，短暂闪烁后彻底释放覆层位图。
         copied.clear()
         app.notices.clear()
         next_result = ClipboardResult(ok=True, method="pbcopy")
@@ -338,11 +338,17 @@ async def test_visual_selection_copy_loop_and_clipboard_failure_handling(tmp_pat
         await pilot.pause()
         assert copied == [expected_text]
         assert not screen.selection_active
-        assert not screen.pages.selection_overlay.active
-        assert all(bitmap is None for bitmap in screen.pages.selection_overlay.bitmaps)
+        assert screen.pages.selection_overlay.active
         assert any(msg == "已复制至剪贴板" for msg, _ in app.notices)
         assert "可视选区" not in _status_text(screen)
         assert screen.query_one("#graphics-mode-status", Static).styles.text_align == "right"
+        await wait_until(
+            pilot,
+            lambda: not screen.pages.selection_overlay.active,
+            timeout=2.0,
+            description="等待复制闪烁结束并彻底释放覆层位图",
+        )
+        assert all(bitmap is None for bitmap in screen.pages.selection_overlay.bitmaps)
 
 
 async def test_vim_motions_command_hint_debug_inset_three_layer_esc_and_line_numbers(
@@ -845,7 +851,7 @@ async def test_selection_key_repeat_coalesces_paints_and_cancels_on_exit_or_copy
         assert not screen.pages.selection_overlay.active
         assert "光标定位" not in _status_text(screen)
 
-        # 3. 可视选区同批次扩选后紧接 y 复制：准确复制并退出，无滞后回绘。
+        # 3. 可视选区同批次扩选后紧接 y 复制：准确复制并退出，仅触发 1 次复制闪烁绘制、无滞后选区回绘。
         await pilot.press("ctrl+v")
         await pilot.pause()
         paint_calls = 0
@@ -854,10 +860,17 @@ async def test_selection_key_repeat_coalesces_paints_and_cancels_on_exit_or_copy
         screen._handle_selection_key("y", "y")
         await pilot.pause()
         assert copied == ["甲乙丙"]
-        assert paint_calls == 0
+        assert paint_calls == 1
         assert not screen.selection_active
-        assert not screen.pages.selection_overlay.active
+        assert screen.pages.selection_overlay.active
         assert "可视选区" not in _status_text(screen)
+        await wait_until(
+            pilot,
+            lambda: not screen.pages.selection_overlay.active,
+            timeout=2.0,
+            description="等待复制闪烁自然结束",
+        )
+        assert paint_calls == 1
 
 
 async def test_cursor_mode_motion_and_word_object_yank_e2e(tmp_path: Path) -> None:
@@ -908,3 +921,83 @@ async def test_cursor_mode_motion_and_word_object_yank_e2e(tmp_path: Path) -> No
         assert copied[-1] == "hello world."
         assert not screen.selection_active
         assert any(msg == "已复制至剪贴板" for msg, _ in app.notices)
+
+
+async def test_copy_flashes_yanked_region_in_ansi_blue_and_clears_on_timeout_or_key(
+    tmp_path: Path,
+) -> None:
+    """复制成功应在复制区域以实底 ansi_blue 短暂闪烁 180ms 后自动清理，失败不闪烁，期间按键或滚动立即打断。"""
+    provider = _make_provider(tmp_path)
+    doc = ChapterDocument(
+        Book("reader", "1", "示例书"),
+        Chapter("1", "第一章"),
+        "<p>第一行甲乙 hello world</p><p>第二行丙丁</p>",
+        "epub",
+    )
+    copied: list[str] = []
+    should_succeed = True
+
+    def fake_copy(text: str) -> ClipboardResult:
+        if not should_succeed:
+            return ClipboardResult(ok=False, method="none", error="剪贴板不可用")
+        copied.append(text)
+        return ClipboardResult(ok=True, method="pbcopy")
+
+    app = _RecordingApp()
+    async with app.run_test(size=(80, 20)) as pilot:
+        screen = GraphicsScreen(
+            provider,
+            doc,
+            TerminalCapabilities(8, 16, True, "#f0f0f0", "#1e1e2e", ansi_blue="#1a5fb4"),
+            callbacks=GraphicsCallbacks(write_clipboard=fake_copy),
+        )
+        await app.push_screen(screen)
+        await wait_for_render_settled(screen, pilot, timeout=10.0, require_frame=True)
+
+        # 1. 光标态 yy / yiw / yip / yw 复制成功：均触发实底 ansi_blue 闪烁，180ms 后自动清空。
+        for keys in (("v", "y", "y"), ("v", "y", "w"), ("v", "y", "i", "w"), ("v", "y", "i", "p")):
+            await pilot.press(*keys)
+            await pilot.pause()
+            assert not screen.selection_active
+            assert screen.pages.selection_overlay.active
+            bitmap = screen.pages.selection_overlay.bitmaps[0]
+            assert bitmap is not None
+            # 确认覆层位图确实绘出了实底 ansi_blue (0x1a, 0x5f, 0xb4, 255) 像素。
+            palette = bitmap.getcolors(maxcolors=bitmap.width * bitmap.height)
+            assert palette is not None
+            assert any(color == (0x1A, 0x5F, 0xB4, 255) for _, color in palette)
+            await wait_until(
+                pilot,
+                lambda: not screen.pages.selection_overlay.active,
+                timeout=2.0,
+                description=f"等待 {''.join(keys)} 的 180ms 复制闪烁自然结束",
+            )
+
+        # 2. 剪贴板失败：不触发闪烁且留在选区态。
+        should_succeed = False
+        await pilot.press("ctrl+v", "l", "y")
+        await pilot.pause()
+        assert screen.selection_active
+
+        # 3. 可视选区 y 复制成功并在闪烁期间立刻按 v 重进光标态：立即打断闪烁且不吞掉按键。
+        should_succeed = True
+        await pilot.press("y")
+        await pilot.pause()
+        assert copied[-1] == "第一"
+        assert not screen.selection_active
+        assert screen.pages.selection_overlay.active
+
+        await pilot.press("v")
+        await pilot.pause()
+        assert screen.selection_active
+        assert screen.pages.selection_overlay.active
+        await pilot.press("escape")
+        await pilot.pause()
+
+        # 4. 闪烁期间直接卸载屏幕应干净清理覆层且不留悬挂定时器。
+        await pilot.press("v", "y", "y")
+        await pilot.pause()
+        assert screen.pages.selection_overlay.active
+        await app.pop_screen()
+        await pilot.pause()
+        assert not screen.pages.selection_overlay.active

@@ -20,6 +20,7 @@ from weread_cli.ui.overlay_lifecycle import (
 
 MAX_SELECTION_SLOTS = 2
 SELECTION_HIGHLIGHT_ALPHA = 64
+YANK_FLASH_HIGHLIGHT_ALPHA = 255
 LINE_NUMBER_DIM_ALPHA = 112
 MIN_LINE_NUMBER_FONT_SIZE = 8
 MIN_LINE_NUMBER_MARGIN_PX = 10
@@ -57,9 +58,11 @@ def _parse_rgb(color: str) -> tuple[int, int, int]:
 def _draw_selection_bands(
     bitmap: PillowImage.Image,
     selected_glyphs: Sequence[SelectionGlyph],
-    fg_rgb: tuple[int, int, int],
+    highlight_rgb: tuple[int, int, int],
+    *,
+    alpha: int = SELECTION_HIGHLIGHT_ALPHA,
 ) -> None:
-    """将同行相邻选中字素合并为单一水平条带，在文字下方合成半透明高亮以消除微缝与叠痕。"""
+    """将同行相邻选中字素合并为单一水平条带，在文字下方合成 highlight_rgb/alpha 高亮以消除微缝与叠痕。"""
     if not selected_glyphs:
         return
     page_w, page_h = bitmap.size
@@ -67,7 +70,7 @@ def _draw_selection_bands(
     for glyph in selected_glyphs:
         grouped.setdefault(glyph.line_index, []).append(glyph)
 
-    highlight_rgba = (*fg_rgb, SELECTION_HIGHLIGHT_ALPHA)
+    highlight_rgba = (*highlight_rgb, alpha)
     for line_glyphs in grouped.values():
         x0 = max(0, math.floor(min(glyph.x for glyph in line_glyphs)))
         y0 = max(0, math.floor(min(glyph.top for glyph in line_glyphs)))
@@ -247,6 +250,8 @@ class SelectionOverlay:
         page_rows: int,
         foreground: str,
         background: str,
+        highlight_color: str | None = None,
+        highlight_alpha: int = SELECTION_HIGHLIGHT_ALPHA,
     ) -> None:
         """按每页变更键增量重绘 pages 中的选区高亮与反色块状光标，自动清理未用槽位与过期缓存。"""
         active_pages = [page for page in pages[:MAX_SELECTION_SLOTS] if page.path.is_file()]
@@ -261,6 +266,8 @@ class SelectionOverlay:
 
         fg_rgb = _parse_rgb(foreground)
         bg_rgb = _parse_rgb(background)
+        effective_highlight_color = highlight_color if highlight_color is not None else foreground
+        highlight_rgb = _parse_rgb(effective_highlight_color)
         is_sixel = Image is SixelImage
         stale_batch = StaleSlotResources(renderables=[], bitmaps=[])
         active_strip_keys: set[tuple[object, ...]] = set()
@@ -290,6 +297,8 @@ class SelectionOverlay:
                 page_rows,
                 foreground,
                 background,
+                effective_highlight_color,
+                highlight_alpha,
                 is_sixel,
             )
             slot = self.slots[slot_index]
@@ -297,7 +306,9 @@ class SelectionOverlay:
                 continue
 
             bitmap = base.copy()
-            _draw_selection_bands(bitmap, page_req.selected_glyphs, fg_rgb)
+            _draw_selection_bands(
+                bitmap, page_req.selected_glyphs, highlight_rgb, alpha=highlight_alpha
+            )
             if page_req.cursor is not None:
                 _draw_inverse_cursor(bitmap, base, page_req.cursor, fg_rgb, bg_rgb)
             strip = self._get_line_number_strip(strip_key, page_w, page_h, page_req, fg_rgb)

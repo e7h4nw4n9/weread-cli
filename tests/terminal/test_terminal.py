@@ -582,3 +582,23 @@ def test_real_pty_tgp_single_stream_has_zero_wire_corruption_or_premature_delete
     assert deletes >= 1
     assert decoded_frame_ids, "线协议解析器应解码到非空真彩图像帧 ID，避免因色彩降级造成假绿"
     assert anomalies == []
+
+
+def test_set_terminal_colors_caches_ansi_blue_and_falls_back_to_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """set_terminal_colors 应缓存可选 ansi_blue，未提供时回退标准 ANSI 蓝默认色。"""
+    monkeypatch.setattr(terminal, "_terminal_colors", ("#000000", "#ffffff"))
+    monkeypatch.setattr(terminal, "_terminal_ansi_blue", terminal.DEFAULT_ANSI_BLUE, raising=False)
+    with terminal.override_terminal_cell_size(10, 20):
+        terminal.set_terminal_colors("#eeeeee", "#111111", ansi_blue="#268bd2")
+        caps = terminal.terminal_capabilities()
+        assert (caps.foreground, caps.background, caps.ansi_blue) == (
+            "#eeeeee",
+            "#111111",
+            "#268bd2",
+        )
+
+        terminal.set_terminal_colors("#eeeeee", "#111111")
+        fallback = terminal.terminal_capabilities()
+        assert fallback.ansi_blue == terminal.DEFAULT_ANSI_BLUE
