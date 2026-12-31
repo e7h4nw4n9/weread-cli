@@ -153,6 +153,15 @@ def has_graphics_protocol() -> bool:
     return Image in (TGPRenderable, SixelRenderable)
 
 
+def active_graphics_protocol() -> str:
+    """返回当前进程已激活的终端图形协议名称（kitty/sixel/none），不触发终端尺寸探测。"""
+    if Image is TGPRenderable:
+        return "kitty"
+    if Image is SixelRenderable:
+        return "sixel"
+    return "none"
+
+
 def _build_capabilities(cell_width: int, cell_height: int) -> TerminalCapabilities:
     """按当前单元格像素与已缓存终端颜色构造 TerminalCapabilities。"""
     return TerminalCapabilities(

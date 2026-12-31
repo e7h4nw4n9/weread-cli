@@ -28,6 +28,7 @@ def test_missing_config_returns_default_without_creating_file(tmp_path: Path) ->
         == "'PingFang SC', 'Hiragino Sans GB', 'Heiti SC', sans-serif"
     )
     assert result.warnings == ()
+    assert result.loaded_from_file is False
     assert not target.exists()
     assert not target.parent.exists()
 
@@ -304,3 +305,34 @@ def test_load_config_can_defer_diagnostic_logging(
     emit_config_diagnostics(result)
 
     assert events == [("config.invalid_value", {"key": "rendering.protocol"})]
+    assert result.loaded_from_file is True
+
+
+def test_readme_config_example_matches_code_defaults() -> None:
+    """README.md 的 TOML 配置示例（含注释展示的默认字体）必须与代码内置默认值完全一致。"""
+    import re
+    import tomllib
+
+    readme_path = Path(__file__).resolve().parents[2] / "README.md"
+    readme_text = readme_path.read_text(encoding="utf-8")
+    match = re.search(r"```toml\n(.*?)\n```", readme_text, flags=re.DOTALL)
+    assert match is not None, "README.md 缺少 ```toml 配置示例代码块"
+
+    # 取消默认字体示例行首注释，确保 font_family 也纳入默认值一致性校验。
+    snippet = re.sub(r"^#\s*(font_family\s*=)", r"\1", match.group(1), flags=re.MULTILINE)
+    parsed = tomllib.loads(snippet)
+    defaults = AppConfig()
+
+    assert parsed["library"] == {"line_numbers": defaults.library.line_numbers}
+    assert parsed["reader"] == {
+        "font_scale": defaults.reader.font_scale,
+        "line_height": defaults.reader.line_height,
+        "letter_spacing_scale": defaults.reader.letter_spacing_scale,
+        "line_width": defaults.reader.line_width,
+        "page_layout": defaults.reader.page_layout,
+        "margin_y": defaults.reader.margin_y,
+        "margin_x": defaults.reader.margin_x,
+        "font_family": defaults.reader.font_family,
+    }
+    assert parsed["logging"] == {"level": defaults.logging.level}
+    assert parsed["rendering"] == {"protocol": defaults.rendering.protocol}

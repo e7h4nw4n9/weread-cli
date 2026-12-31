@@ -119,11 +119,12 @@ class ConfigDiagnostic:
 
 @dataclass(frozen=True)
 class ConfigLoadResult:
-    """配置加载结果，包含生效配置、面向用户的中文告警列表与脱敏诊断记录。"""
+    """配置加载结果，包含生效配置、面向用户的中文告警列表、脱敏诊断记录与文件加载标记。"""
 
     config: AppConfig
     warnings: tuple[str, ...] = ()
     diagnostics: tuple[ConfigDiagnostic, ...] = ()
+    loaded_from_file: bool = False
 
 
 @dataclass
@@ -460,6 +461,7 @@ def load_config(path: Path | None = None, *, emit_logs: bool = True) -> ConfigLo
         ),
         warnings=tuple(issues.warnings),
         diagnostics=tuple(issues.diagnostics),
+        loaded_from_file=True,
     )
     if emit_logs:
         emit_config_diagnostics(result)

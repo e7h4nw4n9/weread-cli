@@ -166,3 +166,10 @@ async def test_render_completion_missing_images_and_page_failure_logging(
             record for _, record in entries if record["stage"] == "render.completed"
         )
         assert "page_count" in completed_record and "elapsed_ms" in completed_record
+        assert completed_record["page_height"] > 0
+        assert completed_record["cell_width"] == page.capabilities.cell_width
+        assert completed_record["cell_height"] == page.capabilities.cell_height
+        assert completed_record["font_family"] == page.reader_config.font_family
+        assert completed_record["fg"] == page.capabilities.foreground
+        assert completed_record["bg"] == page.capabilities.background
+        assert completed_record["protocol"] in {"kitty", "sixel", "none"}

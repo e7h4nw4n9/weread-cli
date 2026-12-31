@@ -61,7 +61,11 @@ from weread_cli.rendering.session_render_cache import SessionRenderWorkspace
 from weread_cli.storage.progress import ProgressStore
 from weread_cli.sync.position_sync import PositionSync
 from weread_cli.terminal.clipboard import ClipboardWriter, copy_to_clipboard
-from weread_cli.terminal.terminal import TerminalCapabilities, refresh_terminal_capabilities
+from weread_cli.terminal.terminal import (
+    TerminalCapabilities,
+    active_graphics_protocol,
+    refresh_terminal_capabilities,
+)
 from weread_cli.ui.annotation_modal import AnnotationModal
 from weread_cli.ui.catalogue import CatalogueScreen
 from weread_cli.ui.command_hint import CommandHint
@@ -690,9 +694,16 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
                     page_count=pending.page_count,
                     columns=layout.columns,
                     page_width=layout.page_width,
+                    page_height=layout.page_height,
+                    cell_width=self.capabilities.cell_width,
+                    cell_height=self.capabilities.cell_height,
                     font_scale=dynamic_layout.font_scale,
                     line_height=dynamic_layout.line_height,
                     letter_spacing_scale=dynamic_layout.letter_spacing_scale,
+                    font_family=spec.font_family,
+                    fg=self.capabilities.foreground,
+                    bg=self.capabilities.background,
+                    protocol=active_graphics_protocol(),
                     cache_hit=pending.cache_hit,
                     elapsed_ms=round((monotonic() - started) * 1000),
                 )

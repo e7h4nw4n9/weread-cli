@@ -23,6 +23,7 @@
 
 - **磁盘长期仅存原始缓存**：`~/.cache/weread-cli/` 长期只保存**原始阅读缓存**（`reading/`、`resources/`）；排版产物（PDF、书页 PNG、`PageMap`）仅存活于单次阅读的**会话渲染缓存**临时目录。
 - **离书彻底销毁**：返回书架、会话失效收口或退出应用时，必须关闭渲染子进程并彻底删除会话临时渲染目录，磁盘不得遗留渲染 PDF 或页面位图。
+- **瞬态覆层与定时状态机收口**：任何独立于主交互模式的定时覆层或短暂视觉状态（如复制闪烁、加载态），审查须逐一核对翻页、滚轮、缩放、重排、切章、离书与错误分支的取消与覆层清理路径，避免状态提前复位后残留孤儿覆层。
 
 ### 离线语义、同步与连接隔离
 
@@ -39,6 +40,8 @@
 - **生产级异步调度**：UI 测试依托 `tests/ui/conftest.py` 全局开启的 `asyncio.eager_task_factory`，确保覆盖与正式运行一致的同步协程执行路径。
 - **宿主机边界隔离**：严禁测试触碰未隔离的宿主机边界（剪贴板/`pbcopy`、系统 Keychain、外部命令及终端/CI/凭据等宿主机环境变量）；`tests/support/runtime_isolation.py` 对未注入替身的宿主机剪贴板、Keychain 与图形阅读页复制入口默认施加 Fail-Fast `AssertionError` 拦截，非 `macos_native` 异步用例同时受 60 秒协程超时边界保护。
 - **禁止紧墙钟盲等**：严禁使用紧墙钟 `sleep` 或盲等 `pilot.pause(x)` 替代 `ManualTimerController` 或事件/条件轮询；极少数故意制造背压的真实 PTY 线协议回归测试须附带显式原因注释与防假绿断言。
+- **真实协议与视觉基线门槛**：涉及终端键位协议、焦点事件或 TGP/Sixel 覆层时，不得仅靠手造转义序列或 `HeadlessDriver` 断言替代真实驱动/PTY 协议验证；涉及字号、字体回退、暗底亮度或配色变更时，须对比实机/CoreText 像素基线并核查本地 `config.toml` 既有配置覆写影响。
+- **滚动与限高反假绿断言**：弹窗限高与可滚动视口回归测试须断言边界可达性（如末行可见或 `scroll_offset.y == max_scroll_y`），禁止仅以 `scroll_offset.y > 0` 作为通过依据。
 - **界面异步关闭守卫与收口**：Textual 异步回调（尤其 `await asyncio.to_thread(...)` 或跨网络/资源 `await` 后，含异常处理分支）必须检查控件挂载态（`is_attached`）与应用运行态（`app.is_running`），阅读屏渲染路径还须校验未处于关闭态；测试退出前须通过 `wait_for_workers` 与 `wait_until` 等条件等待确保后台任务真正收口，禁止裸无超时 `wait_for_complete()`。
 - **慢调度压测验收**：修改异步或 UI 代码后，须通过 `WEREAD_TEST_STRESS_THREAD_DELAY_MS=2 .venv/bin/pytest -q tests/ui/` 慢调度压测验收，在本地主动暴露类似双核 CI 运行器的线程池调度抖动与取消窗口竞态。
 - **缺陷回归**：修复缺陷时先补充可稳定复现问题的回归测试；提交前按影响面运行相关检查，说明任何未执行的验证及原因。

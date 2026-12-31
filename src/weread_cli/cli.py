@@ -91,17 +91,21 @@ def _subcommand_logging(context: typer.Context, log_level: str | None) -> "Confi
     return _load_and_configure_logging(bool(parent.get("debug", False)), effective_level)
 
 
+def _installed_version() -> str:
+    """返回当前环境已安装的 weread-cli 版本号，未查到包元数据时回退占位版本。"""
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version("weread-cli")
+    except PackageNotFoundError:
+        return "0.0.0+unknown"
+
+
 def _print_version(show_version: bool) -> None:
     """show_version 为真时打印已安装版本并退出，不加载界面或原生库。"""
     if not show_version:
         return
-    from importlib.metadata import PackageNotFoundError, version
-
-    try:
-        installed_version = version("weread-cli")
-    except PackageNotFoundError:
-        installed_version = "0.0.0+unknown"
-    typer.echo(f"weread-cli {installed_version}")
+    typer.echo(f"weread-cli {_installed_version()}")
     raise typer.Exit(0)
 
 
@@ -130,7 +134,15 @@ def launch(
     from weread_cli.core.diagnostics import current_level_name, failure, info
 
     loaded_config = _load_and_configure_logging(debug, log_level)
-    info("app.start", debug=debug, log_level=current_level_name())
+    info(
+        "app.start",
+        version=_installed_version(),
+        debug=debug,
+        log_level=current_level_name(),
+        config_loaded=loaded_config.loaded_from_file,
+        font_family=loaded_config.config.reader.font_family,
+        protocol=loaded_config.config.rendering.protocol,
+    )
 
     try:
         _run_reader(debug, loaded_config)

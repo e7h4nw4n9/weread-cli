@@ -11,19 +11,19 @@ repos:
         pass_filenames: false
       - id: ruff-check
         name: ruff check（失败请运行 .venv/bin/ruff check --fix <files>）
-        entry: .venv/bin/ruff check
+        entry: python3 scripts/run_repo_venv_tool.py ruff check
         language: system
         types: [python]
         files: ^(src|tests|scripts)/
       - id: ruff-format-check
         name: ruff format --check（失败请运行 .venv/bin/ruff format <files>）
-        entry: .venv/bin/ruff format --check
+        entry: python3 scripts/run_repo_venv_tool.py ruff format --check
         language: system
         types: [python]
         files: ^(src|tests|scripts)/
       - id: mypy
         name: mypy（严格类型检查）
-        entry: .venv/bin/mypy
+        entry: python3 scripts/run_repo_venv_tool.py mypy
         language: system
         types: [python]
         files: ^(src|tests|scripts)/
