@@ -110,6 +110,8 @@ HELP_MODAL_BINDINGS: tuple[Binding, ...] = (
 ANNOTATION_MODAL_BINDINGS: tuple[Binding, ...] = (
     Binding("escape", "close_modal", "关闭注释", priority=True),
     Binding("q,enter", "close_modal", "关闭注释"),
+    Binding("h,left", "previous_annotation", "上一条注释", key_display="h/←"),
+    Binding("l,right", "next_annotation", "下一条注释", key_display="l/→"),
 )
 
 # ── 光标定位态与可视选区态键位常量 ──────────────────────────────────────────────
@@ -248,6 +250,7 @@ def build_help_sections(current_module: str | None = None) -> list[HelpSection]:
             "图形阅读",
             (
                 *_entries_from_bindings(GRAPHICS_BINDINGS, exclude_actions=_COMMON_HELP_ACTIONS),
+                HelpEntry("h/l 或 ←/→", "注释弹窗内切换上一条/下一条注释"),
                 *SELECTION_HELP_ENTRIES,
             ),
         ),

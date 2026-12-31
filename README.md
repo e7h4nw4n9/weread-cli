@@ -67,7 +67,7 @@ line_width = 36                    # 每行目标汉字数（20–120，0 表示
 page_layout = "auto"               # 宽屏布局策略：auto（自动双页/居中）| center（仅单栏居中）| full（整屏铺满）
 margin_y = 24                      # 上下页边距 px（0–200）
 margin_x = 32                      # 左右页边距 px（0–200）
-font_family = "'Songti SC', serif" # 默认正文字体声明
+# font_family = "'PingFang SC', 'Hiragino Sans GB', 'Heiti SC', sans-serif" # 默认正文字体声明（缺省即使用系统无衬线链）
 
 [logging]
 level = "warning"                  # 日志等级：error | warning | info | debug（CLI 参数优先）

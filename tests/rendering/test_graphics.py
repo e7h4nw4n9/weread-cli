@@ -9,6 +9,7 @@ import pytest
 from PIL import Image
 
 from weread_cli.rendering.graphics_render import RenderError, RenderSession, RenderWorkerProcess
+from weread_cli.rendering.render_spec import PageRenderSpec
 
 
 @pytest.mark.macos_native
@@ -22,10 +23,9 @@ async def test_graphic_pages_fit_requested_viewport(
     try:
         count = await session.paginate(
             '<html><body><p>第一页 First page</p><p style="break-before:page">第二页 Second page</p></body></html>',
+            spec=PageRenderSpec(width=480, height=640),
             stylesheet="",
             images={},
-            width=480,
-            height=640,
         )
         assert count == 2
         for index in range(count):
@@ -56,7 +56,9 @@ async def test_cancelling_render_reaps_native_process(
     monkeypatch.setattr(asyncio, "create_subprocess_exec", slow_process)
     session = RenderSession(tmp_path)
     task = asyncio.create_task(
-        session.paginate("<p>text</p>", stylesheet="", images={}, width=480, height=640)
+        session.paginate(
+            "<p>text</p>", spec=PageRenderSpec(width=480, height=640), stylesheet="", images={}
+        )
     )
     try:
         await asyncio.wait_for(started.wait(), timeout=2)
@@ -91,7 +93,9 @@ async def test_cancelling_during_process_creation_reaps_child(
     monkeypatch.setattr(asyncio, "create_subprocess_exec", delayed_spawn)
     session = RenderSession(tmp_path)
     task = asyncio.create_task(
-        session.paginate("<p>文本</p>", stylesheet="", images={}, width=480, height=640)
+        session.paginate(
+            "<p>文本</p>", spec=PageRenderSpec(width=480, height=640), stylesheet="", images={}
+        )
     )
     try:
         await asyncio.wait_for(started.wait(), 2)
@@ -126,10 +130,9 @@ async def test_renderer_only_reads_explicit_image_mapping(
     try:
         await session.paginate(
             f'<html><body><img src="{reference}" style="position:fixed;left:0;top:0;width:100px;height:100px"></body></html>',
+            spec=PageRenderSpec(width=480, height=640),
             stylesheet="",
             images={reference: path} if approved else {},
-            width=480,
-            height=640,
         )
         with Image.open(await session.page(0)) as rendered:
             pixel = rendered.getpixel((50, 50))
@@ -150,13 +153,15 @@ async def test_custom_margins_and_font_family_render_and_enforce_net_area(
     try:
         count = await session.paginate(
             "<html><body><p>自定义页边距与正文字体排版测试。</p></body></html>",
+            spec=PageRenderSpec(
+                width=480,
+                height=640,
+                margin_y=60,
+                margin_x=80,
+                font_family="'PingFang SC', sans-serif",
+            ),
             stylesheet="",
             images={},
-            width=480,
-            height=640,
-            margin_y=60,
-            margin_x=80,
-            font_family="'PingFang SC', sans-serif",
         )
         assert count == 1
         with Image.open(await session.page(0)) as rendered:
@@ -165,12 +170,9 @@ async def test_custom_margins_and_font_family_render_and_enforce_net_area(
         with pytest.raises(RenderError):
             await session.paginate(
                 "<html><body><p>过小净内容区</p></body></html>",
+                spec=PageRenderSpec(width=240, height=400, margin_x=80, margin_y=24),
                 stylesheet="",
                 images={},
-                width=240,
-                height=400,
-                margin_x=80,
-                margin_y=24,
             )
     finally:
         await session.close()

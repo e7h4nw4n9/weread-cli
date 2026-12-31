@@ -1,6 +1,7 @@
 """通过 RenderWorker 内存适配器验证会话渲染缓存策略，并保留 1 条真实子进程集成冒烟。"""
 
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -10,10 +11,10 @@ from support.fake_render_worker import FakeRenderWorker
 
 from weread_cli.reading.source_positions import prepare_document
 from weread_cli.rendering.graphics_render import RenderError, RenderSession
-from weread_cli.rendering.session_render_cache import (
-    SessionRenderWorkspace,
-    build_render_fingerprint,
-)
+from weread_cli.rendering.render_spec import PageRenderSpec
+from weread_cli.rendering.session_render_cache import SessionRenderWorkspace
+
+DEFAULT_SPEC = PageRenderSpec(width=320, height=400)
 
 
 @pytest.mark.macos_native
@@ -67,10 +68,9 @@ async def test_workspace_cleans_orphan_dirs_warms_worker_and_destroys_all_artifa
         assert (
             await session.paginate(
                 prepared,
+                spec=DEFAULT_SPEC,
                 stylesheet="",
                 images={},
-                width=320,
-                height=400,
                 book_id="b1",
                 chapter_uid="c1",
             )
@@ -113,13 +113,9 @@ async def test_render_session_reuses_workspace_entry_pdf_pngs_and_pagemap_withou
         assert (
             await first.paginate(
                 prepared,
+                spec=DEFAULT_SPEC,
                 stylesheet="",
                 images={},
-                width=320,
-                height=400,
-                font_size=20,
-                line_height=1.6,
-                foreground="#000000",
                 book_id="b1",
                 chapter_uid="c2",
             )
@@ -139,13 +135,9 @@ async def test_render_session_reuses_workspace_entry_pdf_pngs_and_pagemap_withou
         assert (
             await second.paginate(
                 prepared,
+                spec=DEFAULT_SPEC,
                 stylesheet="",
                 images={},
-                width=320,
-                height=400,
-                font_size=20,
-                line_height=1.6,
-                foreground="#000000",
                 book_id="b1",
                 chapter_uid="c2",
             )
@@ -189,12 +181,7 @@ async def test_workspace_fingerprint_distinguishes_all_layout_inputs_and_invalid
         prepared: Any = prepared_a,
         stylesheet: str = "p { text-indent: 1em; }",
         images: dict[str, Path] | None = None,
-        width: int = 320,
-        height: int = 400,
-        font_size: float = 20.0,
-        line_height: float = 1.6,
-        letter_spacing_scale: float = 1.0,
-        foreground: str = "#000000",
+        spec: PageRenderSpec = DEFAULT_SPEC,
         chapter_uid: str = "c2",
     ) -> int:
         """执行一次 paginate + export_pdf 并返回本次新增的 paginate 次数。"""
@@ -203,14 +190,9 @@ async def test_workspace_fingerprint_distinguishes_all_layout_inputs_and_invalid
         try:
             await session.paginate(
                 prepared,
+                spec=spec,
                 stylesheet=stylesheet,
                 images={"pic.png": img_path} if images is None else images,
-                width=width,
-                height=height,
-                font_size=font_size,
-                line_height=line_height,
-                letter_spacing_scale=letter_spacing_scale,
-                foreground=foreground,
                 book_id="b1",
                 chapter_uid=chapter_uid,
             )
@@ -226,13 +208,13 @@ async def test_workspace_fingerprint_distinguishes_all_layout_inputs_and_invalid
         assert await render_once(prepared=prepared_b) == 1
         assert await render_once(stylesheet="p { text-indent: 2em; }") == 1
         assert await render_once(images={}) == 1
-        assert await render_once(width=360) == 1
-        assert await render_once(height=440) == 1
-        assert await render_once(font_size=22.0) == 1
-        assert await render_once(line_height=1.8) == 1
-        assert await render_once(letter_spacing_scale=1.4) == 1
-        assert await render_once(letter_spacing_scale=1.4) == 0
-        assert await render_once(foreground="#ffffff") == 1
+        assert await render_once(spec=replace(DEFAULT_SPEC, width=360)) == 1
+        assert await render_once(spec=replace(DEFAULT_SPEC, height=440)) == 1
+        assert await render_once(spec=replace(DEFAULT_SPEC, font_size=22.0)) == 1
+        assert await render_once(spec=replace(DEFAULT_SPEC, line_height=1.8)) == 1
+        assert await render_once(spec=replace(DEFAULT_SPEC, letter_spacing_scale=1.4)) == 1
+        assert await render_once(spec=replace(DEFAULT_SPEC, letter_spacing_scale=1.4)) == 0
+        assert await render_once(spec=replace(DEFAULT_SPEC, foreground="#ffffff")) == 1
         assert await render_once(chapter_uid="c3") == 1
 
         # 替换图片文件内容后同样必须区分插图摘要。
@@ -266,10 +248,9 @@ async def test_workspace_lru_evicts_least_recently_used_entry_beyond_capacity_si
         try:
             await session.paginate(
                 docs[index],
+                spec=DEFAULT_SPEC,
                 stylesheet="",
                 images={},
-                width=320,
-                height=400,
                 book_id="b1",
                 chapter_uid=f"c{index}",
             )
@@ -317,30 +298,22 @@ async def test_workspace_prerender_caches_pdf_first_two_pages_and_pagemap_for_ze
         assert (
             await workspace.prerender_chapter(
                 three_pages,
+                spec=DEFAULT_SPEC,
                 book_id="b1",
                 chapter_uid="c3",
                 stylesheet="",
                 images={},
-                width=320,
-                height=400,
-                font_size=20,
-                line_height=1.6,
-                foreground="#000000",
             )
             is True
         )
         assert (
             await workspace.prerender_chapter(
                 single_page,
+                spec=DEFAULT_SPEC,
                 book_id="b1",
                 chapter_uid="c4",
                 stylesheet="",
                 images={},
-                width=320,
-                height=400,
-                font_size=20,
-                line_height=1.6,
-                foreground="#000000",
             )
             is True
         )
@@ -349,13 +322,9 @@ async def test_workspace_prerender_caches_pdf_first_two_pages_and_pagemap_for_ze
         assert (
             await session.paginate(
                 three_pages,
+                spec=DEFAULT_SPEC,
                 stylesheet="",
                 images={},
-                width=320,
-                height=400,
-                font_size=20,
-                line_height=1.6,
-                foreground="#000000",
                 book_id="b1",
                 chapter_uid="c3",
             )
@@ -371,13 +340,9 @@ async def test_workspace_prerender_caches_pdf_first_two_pages_and_pagemap_for_ze
         assert (
             await single_session.paginate(
                 single_page,
+                spec=DEFAULT_SPEC,
                 stylesheet="",
                 images={},
-                width=320,
-                height=400,
-                font_size=20,
-                line_height=1.6,
-                foreground="#000000",
                 book_id="b1",
                 chapter_uid="c4",
             )
@@ -425,12 +390,11 @@ async def test_foreground_render_preempts_in_flight_background_prerender_and_han
         bg_task = asyncio.create_task(
             workspace.prerender_chapter(
                 bg_doc,
+                spec=DEFAULT_SPEC,
                 book_id="b1",
                 chapter_uid="c3",
                 stylesheet="",
                 images={},
-                width=320,
-                height=400,
             )
         )
         await asyncio.wait_for(slow_started.wait(), timeout=5)
@@ -440,10 +404,9 @@ async def test_foreground_render_preempts_in_flight_background_prerender_and_han
         assert (
             await session.paginate(
                 fg_doc,
+                spec=DEFAULT_SPEC,
                 stylesheet="",
                 images={},
-                width=320,
-                height=400,
                 book_id="b1",
                 chapter_uid="c2",
             )
@@ -452,15 +415,10 @@ async def test_foreground_render_preempts_in_flight_background_prerender_and_han
         with pytest.raises(asyncio.CancelledError):
             await bg_task
         assert slow_cancelled.is_set()
-        bg_fp = build_render_fingerprint(
+        bg_fp = DEFAULT_SPEC.fingerprint(
             revision=bg_doc.revision,
             stylesheet="",
             images={},
-            width=320,
-            height=400,
-            font_size=20,
-            line_height=1.6,
-            foreground="#000000",
             book_id="b1",
             chapter_uid="c3",
         )
@@ -471,12 +429,11 @@ async def test_foreground_render_preempts_in_flight_background_prerender_and_han
         mode = "fail"
         ok = await workspace.prerender_chapter(
             bg_doc,
+            spec=DEFAULT_SPEC,
             book_id="b1",
             chapter_uid="c3",
             stylesheet="",
             images={},
-            width=320,
-            height=400,
         )
         assert ok is False
         assert not workspace.has_entry(bg_fp)
@@ -485,10 +442,9 @@ async def test_foreground_render_preempts_in_flight_background_prerender_and_han
         assert (
             await session.paginate(
                 bg_doc,
+                spec=DEFAULT_SPEC,
                 stylesheet="",
                 images={},
-                width=320,
-                height=400,
                 book_id="b1",
                 chapter_uid="c3",
             )
@@ -520,7 +476,7 @@ async def test_closing_render_session_while_shared_worker_is_writing_reaps_infli
     next_session = RenderSession(tmp_path / "render", workspace=workspace)
     try:
         inflight = asyncio.create_task(
-            session.paginate("<p>正文</p>", stylesheet="", images={}, width=320, height=400)
+            session.paginate("<p>正文</p>", spec=DEFAULT_SPEC, stylesheet="", images={})
         )
         await asyncio.wait_for(writing_started.wait(), timeout=5)
 
@@ -534,7 +490,7 @@ async def test_closing_render_session_while_shared_worker_is_writing_reaps_infli
         mode = "normal"
         assert (
             await next_session.paginate(
-                "<p>后续章</p>", stylesheet="", images={}, width=320, height=400
+                "<p>后续章</p>", spec=DEFAULT_SPEC, stylesheet="", images={}
             )
             == 1
         )
@@ -563,13 +519,9 @@ async def test_render_session_recovers_missing_pdf_when_worker_restarts_before_e
         assert (
             await session.paginate(
                 prepared,
+                spec=DEFAULT_SPEC,
                 stylesheet="",
                 images={},
-                width=320,
-                height=400,
-                font_size=20,
-                line_height=1.6,
-                foreground="#000000",
                 book_id="b1",
                 chapter_uid="c2",
             )
@@ -594,13 +546,9 @@ async def test_render_session_recovers_missing_pdf_when_worker_restarts_before_e
         assert (
             await reuse_session.paginate(
                 prepared,
+                spec=DEFAULT_SPEC,
                 stylesheet="",
                 images={},
-                width=320,
-                height=400,
-                font_size=20,
-                line_height=1.6,
-                foreground="#000000",
                 book_id="b1",
                 chapter_uid="c2",
             )
@@ -623,32 +571,23 @@ async def test_prerender_chapter_distinguishes_letter_spacing_scale(
     workspace = SessionRenderWorkspace(tmp_path / "render", worker=worker)
     matched = RenderSession(tmp_path / "render", workspace=workspace)
     mismatched = RenderSession(tmp_path / "render", workspace=workspace)
+    wide_spec = replace(DEFAULT_SPEC, letter_spacing_scale=1.4)
     try:
         ok = await workspace.prerender_chapter(
             prepared,
+            spec=wide_spec,
             book_id="b1",
             chapter_uid="c5",
             stylesheet="",
             images={},
-            width=320,
-            height=400,
-            font_size=20.0,
-            line_height=1.6,
-            letter_spacing_scale=1.4,
-            foreground="#000000",
         )
         assert ok is True
         paginate_before = sum(1 for job in worker.jobs if job["action"] == "paginate")
         await matched.paginate(
             prepared,
+            spec=wide_spec,
             stylesheet="",
             images={},
-            width=320,
-            height=400,
-            font_size=20.0,
-            line_height=1.6,
-            letter_spacing_scale=1.4,
-            foreground="#000000",
             book_id="b1",
             chapter_uid="c5",
         )
@@ -657,14 +596,9 @@ async def test_prerender_chapter_distinguishes_letter_spacing_scale(
 
         await mismatched.paginate(
             prepared,
+            spec=DEFAULT_SPEC,
             stylesheet="",
             images={},
-            width=320,
-            height=400,
-            font_size=20.0,
-            line_height=1.6,
-            letter_spacing_scale=1.0,
-            foreground="#000000",
             book_id="b1",
             chapter_uid="c5",
         )
@@ -686,59 +620,28 @@ async def test_static_layout_config_affects_fingerprint_jobs_and_net_viewport(
     first = RenderSession(tmp_path / "render", workspace=workspace)
     second = RenderSession(tmp_path / "render", workspace=workspace)
     third = RenderSession(tmp_path / "render", workspace=workspace)
+    base_spec = PageRenderSpec(width=400, height=400)
+    custom_spec = replace(
+        base_spec, margin_y=40, margin_x=48, font_family="'PingFang SC', sans-serif"
+    )
+    narrow_spec = PageRenderSpec(width=240, height=400, margin_x=80)
     try:
-        fp_base = build_render_fingerprint(
-            revision=prepared.revision,
-            stylesheet="",
-            images={},
-            width=400,
-            height=400,
-            font_size=20.0,
-            line_height=1.6,
-            foreground="#000000",
-            margin_y=24,
-            margin_x=32,
-            font_family="'Songti SC', serif",
+        fp_base = base_spec.fingerprint(revision=prepared.revision, stylesheet="", images={})
+        fp_margin = replace(base_spec, margin_y=40).fingerprint(
+            revision=prepared.revision, stylesheet="", images={}
         )
-        fp_margin = build_render_fingerprint(
-            revision=prepared.revision,
-            stylesheet="",
-            images={},
-            width=400,
-            height=400,
-            font_size=20.0,
-            line_height=1.6,
-            foreground="#000000",
-            margin_y=40,
-            margin_x=32,
-            font_family="'Songti SC', serif",
-        )
-        fp_font = build_render_fingerprint(
-            revision=prepared.revision,
-            stylesheet="",
-            images={},
-            width=400,
-            height=400,
-            font_size=20.0,
-            line_height=1.6,
-            foreground="#000000",
-            margin_y=24,
-            margin_x=32,
-            font_family="'PingFang SC', sans-serif",
+        fp_font = replace(base_spec, font_family="'PingFang SC', sans-serif").fingerprint(
+            revision=prepared.revision, stylesheet="", images={}
         )
         assert len({fp_base, fp_margin, fp_font}) == 3
 
         ok = await workspace.prerender_chapter(
             prepared,
+            spec=custom_spec,
             book_id="b1",
             chapter_uid="c6",
             stylesheet="",
             images={},
-            width=400,
-            height=400,
-            margin_y=40,
-            margin_x=48,
-            font_family="'PingFang SC', sans-serif",
         )
         assert ok is True
         paginate_job = next(job for job in worker.jobs if job["action"] == "paginate")
@@ -748,13 +651,9 @@ async def test_static_layout_config_affects_fingerprint_jobs_and_net_viewport(
 
         await first.paginate(
             prepared,
+            spec=custom_spec,
             stylesheet="",
             images={},
-            width=400,
-            height=400,
-            margin_y=40,
-            margin_x=48,
-            font_family="'PingFang SC', sans-serif",
             book_id="b1",
             chapter_uid="c6",
         )
@@ -762,13 +661,9 @@ async def test_static_layout_config_affects_fingerprint_jobs_and_net_viewport(
 
         await second.paginate(
             prepared,
+            spec=replace(custom_spec, margin_y=24),
             stylesheet="",
             images={},
-            width=400,
-            height=400,
-            margin_y=24,
-            margin_x=48,
-            font_family="'PingFang SC', sans-serif",
             book_id="b1",
             chapter_uid="c6",
         )
@@ -777,23 +672,19 @@ async def test_static_layout_config_affects_fingerprint_jobs_and_net_viewport(
         # 窗口 240px 扣除左右边距 2*80=160px 后净宽仅 80px (<96px)，预渲染跳过且前台报错。
         skipped = await workspace.prerender_chapter(
             prepared,
+            spec=narrow_spec,
             book_id="b1",
             chapter_uid="c7",
             stylesheet="",
             images={},
-            width=240,
-            height=400,
-            margin_x=80,
         )
         assert skipped is False
         with pytest.raises(RenderError):
             await third.paginate(
                 prepared,
+                spec=narrow_spec,
                 stylesheet="",
                 images={},
-                width=240,
-                height=400,
-                margin_x=80,
                 book_id="b1",
                 chapter_uid="c7",
             )
@@ -807,29 +698,11 @@ async def test_static_layout_config_affects_fingerprint_jobs_and_net_viewport(
 async def test_workspace_fingerprint_and_jobs_propagate_and_isolate_background(
     tmp_path: Path,
 ) -> None:
-    """build_render_fingerprint 区分 background；不同背景不误命中旧缓存，paginate 与 prerender 均透传 background。"""
-    fp_dark = build_render_fingerprint(
-        revision="rev1",
-        stylesheet="",
-        images={},
-        width=320,
-        height=400,
-        font_size=20,
-        line_height=1.6,
-        foreground="#c0caf5",
-        background="#24283b",
-    )
-    fp_light = build_render_fingerprint(
-        revision="rev1",
-        stylesheet="",
-        images={},
-        width=320,
-        height=400,
-        font_size=20,
-        line_height=1.6,
-        foreground="#c0caf5",
-        background="#ffffff",
-    )
+    """PageRenderSpec.fingerprint 区分 background；不同背景不误命中旧缓存，paginate 与 prerender 均透传 background。"""
+    dark_spec = replace(DEFAULT_SPEC, foreground="#c0caf5", background="#24283b")
+    light_spec = replace(dark_spec, background="#ffffff")
+    fp_dark = dark_spec.fingerprint(revision="rev1", stylesheet="", images={})
+    fp_light = light_spec.fingerprint(revision="rev1", stylesheet="", images={})
     assert fp_dark != fp_light
     assert fp_dark.background == "#24283b"
 
@@ -843,14 +716,11 @@ async def test_workspace_fingerprint_and_jobs_propagate_and_isolate_background(
         # 后台预渲染带深色背景，job 载荷携带 background，后续同背景前台渲染应命中缓存。
         ok = await workspace.prerender_chapter(
             prepared,
+            spec=dark_spec,
             book_id="b1",
             chapter_uid="c8",
             stylesheet="",
             images={},
-            width=320,
-            height=400,
-            foreground="#c0caf5",
-            background="#24283b",
         )
         assert ok is True
         prerender_job = next(job for job in worker.jobs if job["action"] == "paginate")
@@ -858,12 +728,9 @@ async def test_workspace_fingerprint_and_jobs_propagate_and_isolate_background(
 
         await first.paginate(
             prepared,
+            spec=dark_spec,
             stylesheet="",
             images={},
-            width=320,
-            height=400,
-            foreground="#c0caf5",
-            background="#24283b",
             book_id="b1",
             chapter_uid="c8",
         )
@@ -872,12 +739,9 @@ async def test_workspace_fingerprint_and_jobs_propagate_and_isolate_background(
         # 仅切换 background 为浅色：不得误命中深色缓存，且新 paginate 载荷写入新 background。
         await second.paginate(
             prepared,
+            spec=light_spec,
             stylesheet="",
             images={},
-            width=320,
-            height=400,
-            foreground="#c0caf5",
-            background="#ffffff",
             book_id="b1",
             chapter_uid="c8",
         )
@@ -890,12 +754,9 @@ async def test_workspace_fingerprint_and_jobs_propagate_and_isolate_background(
         # 再次使用相同浅色背景应命中新条目。
         await third.paginate(
             prepared,
+            spec=light_spec,
             stylesheet="",
             images={},
-            width=320,
-            height=400,
-            foreground="#c0caf5",
-            background="#ffffff",
             book_id="b1",
             chapter_uid="c8",
         )

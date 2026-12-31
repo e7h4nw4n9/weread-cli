@@ -28,7 +28,11 @@ from weread_cli.rendering.page_layout import (
 from weread_cli.rendering.terminal_image import prepare_sixel
 from weread_cli.terminal.terminal import terminal_capabilities
 from weread_cli.ui.annotation_overlay import AnnotationOverlay
-from weread_cli.ui.selection_overlay import PageSelectionRender, SelectionOverlay
+from weread_cli.ui.selection_overlay import (
+    SELECTION_HIGHLIGHT_ALPHA,
+    PageSelectionRender,
+    SelectionOverlay,
+)
 
 
 class ContinuousPages(VerticalScroll, inherit_bindings=False):
@@ -173,7 +177,7 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
         mounted: list[AutoImage | SixelImage] = []
         width_cols = self.page_cols
         for index in resident:
-            path = paths.get(index, self.session.directory / f"page-{index}.png")
+            path = paths.get(index, self.session.page_path(index))
             if Image is SixelImage and path.is_file():
                 cell = get_cell_size()
                 path = prepare_sixel(
@@ -243,6 +247,8 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
         font_size: float = 16.0,
         foreground: str,
         background: str,
+        highlight_color: str | None = None,
+        highlight_alpha: int = SELECTION_HIGHLIGHT_ALPHA,
     ) -> None:
         """在可见页 pages 上绘制反色块状光标、连续流式选区高亮与左侧混合相对行号，不修改原缓存图像。"""
         if self.session is None or not self.page_rows or not pages:
@@ -257,7 +263,7 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
         renders = [
             PageSelectionRender(
                 page=page_index,
-                path=self.session.directory / f"page-{page_index}.png",
+                path=self.session.page_path(page_index),
                 cursor=cursor if cursor is not None and cursor.page == page_index else None,
                 selected_glyphs=tuple(selected_by_page.get(page_index, ())),
                 lines=tuple(lines_by_page.get(page_index, ())),
@@ -273,6 +279,8 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
             page_rows=self.page_rows,
             foreground=foreground,
             background=background,
+            highlight_color=highlight_color,
+            highlight_alpha=highlight_alpha,
         )
 
     def show_hints(
@@ -292,7 +300,7 @@ class ContinuousPages(VerticalScroll, inherit_bindings=False):
         for label, annotation in hints:
             hints_by_page.setdefault(annotation.page, []).append((label, annotation))
             if annotation.page not in page_paths:
-                page_paths[annotation.page] = self.session.directory / f"page-{annotation.page}.png"
+                page_paths[annotation.page] = self.session.page_path(annotation.page)
         self.hint_overlay.paint(
             hints_by_page,
             page_paths,

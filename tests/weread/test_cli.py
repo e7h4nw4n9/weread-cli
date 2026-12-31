@@ -1,5 +1,6 @@
 """通过进程内命令运行器与最小子进程冒烟验证命令行用户可见行为。"""
 
+import json
 import os
 import re
 import subprocess
@@ -452,7 +453,39 @@ def test_default_launch_respects_config_log_level(
     assert result.exit_code == 0, result.output
     assert observed_levels == ["info"]
     content = (tmp_path / ".local/state/weread-cli/weread.log").read_text()
-    assert '"stage": "app.start"' in content
+    start_records = [
+        json.loads(line.split(" ", 3)[3])
+        for line in content.splitlines()
+        if '"stage": "app.start"' in line
+    ]
+    assert len(start_records) == 1
+    assert start_records[0]["version"] == version("weread-cli")
+    assert start_records[0]["config_loaded"] is True
+    assert start_records[0]["protocol"] == "auto"
+    assert "PingFang SC" in start_records[0]["font_family"]
+
+
+def test_default_launch_logs_config_loaded_false_when_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """未配置 config.toml 且通过 --log-level info 启动时，app.start 应记录 config_loaded=False。"""
+    from weread_cli import cli
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "missing-config"))
+    monkeypatch.setattr(cli, "_run_reader", lambda _debug, _loaded: None)
+
+    result = CliRunner().invoke(cli_app, ["--log-level", "info"], env=_CLI_ENV)
+    assert result.exit_code == 0, result.output
+    content = (tmp_path / ".local/state/weread-cli/weread.log").read_text()
+    start_records = [
+        json.loads(line.split(" ", 3)[3])
+        for line in content.splitlines()
+        if '"stage": "app.start"' in line
+    ]
+    assert len(start_records) == 1
+    assert start_records[0]["config_loaded"] is False
+    assert start_records[0]["version"] == version("weread-cli")
 
 
 def _fake_release(version_str: str = "0.2.0") -> object:

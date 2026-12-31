@@ -564,3 +564,193 @@ async def test_annotation_overlay_tgp_defers_delete_until_after_refresh_and_supp
         events.clear()
         overlay.clear(immediate=True)
         assert ("d", third_id) in events
+
+
+async def test_annotation_modal_scrolls_to_bottom_without_bottom_clipping() -> None:
+    """长注释触发 max-height 限高时，正文滚动区不得溢出对话框内容区且按 G 后末行完整可见。"""
+
+    def _flat_screen_text(app: App[None]) -> str:
+        strips = app.screen._compositor.render_strips(app.screen.size)
+        return "".join(strip.text.strip(" │╭╮╰╯─┃▐▎") for strip in strips)
+
+    # 短注释仍按内容自适应高度，不强行撑满 75% 上限。
+    short_app = App[None]()
+    async with short_app.run_test(size=(80, 16)) as pilot:
+        modal = AnnotationModal("国家：指天子。")
+        await short_app.push_screen(modal)
+        await pilot.pause()
+        dialog = modal.query_one("#annotation-dialog")
+        body = modal.query_one("#annotation-body", VimScroll)
+        assert dialog.region.height < 12
+        assert body.region.bottom <= dialog.content_region.bottom
+        assert body.max_scroll_y == 0
+        assert "国家：指天子。" in _flat_screen_text(short_app)
+
+    # 还原 16 行终端下超过弹窗可视高度的连续长注释：此前 max-height: 1fr 忽略标题占位导致末两行截断且无法滚动。
+    wrapped_note = (
+        "“管仲谓桓公曰……忘槛车”句：春秋齐襄公统治时期，政局不稳，鲍叔牙随同公子小白逃到莒国。"
+        "襄公被杀，管仲与召忽随同公子纠逃到鲁国。管仲曾在小白回国途中伏击小白，射中小白的带钩。"
+        "结果小白抢先回国为君，就是齐桓公。桓公逼鲁杀死公子纠，召忽自杀，管仲被囚，用槛车送回齐国。"
+        "桓公任之为相，辅佐桓公称霸诸侯。此言应常想困窘苦难之时，以使自己慎而不骄，永有天下。"
+    )
+    compact_app = App[None]()
+    async with compact_app.run_test(size=(80, 16)) as pilot:
+        modal = AnnotationModal(wrapped_note)
+        await compact_app.push_screen(modal)
+        await pilot.pause()
+        dialog = modal.query_one("#annotation-dialog")
+        title = modal.query_one("#annotation-title", Static)
+        body = modal.query_one("#annotation-body", VimScroll)
+        assert body.region.bottom <= dialog.content_region.bottom
+        assert not title.region.overlaps(body.region)
+        assert body.max_scroll_y > 0
+        assert "管仲谓桓公曰" in _flat_screen_text(compact_app)
+
+        await pilot.press("G")
+        await pilot.pause()
+        assert body.scroll_y == body.max_scroll_y
+        bottom_text = _flat_screen_text(compact_app)
+        assert "注释" in bottom_text
+        assert "永有天下。" in bottom_text
+
+    # 常规 24 行终端下的多行长注释滚到底部时，末行同样完整可见。
+    multiline_note = "\n".join(f"第{index:02d}行注释内容" for index in range(1, 21))
+    tall_app = App[None]()
+    async with tall_app.run_test(size=(80, 24)) as pilot:
+        modal = AnnotationModal(multiline_note)
+        await tall_app.push_screen(modal)
+        await pilot.pause()
+        dialog = modal.query_one("#annotation-dialog")
+        body = modal.query_one("#annotation-body", VimScroll)
+        assert body.region.bottom <= dialog.content_region.bottom
+        assert body.max_scroll_y > 0
+
+        await pilot.press("G")
+        await pilot.pause()
+        assert body.scroll_y == body.max_scroll_y
+        assert "第20行注释内容" in _flat_screen_text(tall_app)
+
+
+async def test_annotation_modal_switches_items_with_hjkl_arrows_and_resets_scroll() -> None:
+    """注释弹窗支持 h/l 与左右方向键切换、显示 序号/总数、边界不循环，并在切换时复位滚动条。"""
+    long_first = "\n".join(f"第一条第{index:02d}行注释" for index in range(1, 25))
+    items = [long_first, "第二条简短注释", "第三条末尾注释"]
+    activity_count = 0
+
+    def record_activity() -> None:
+        nonlocal activity_count
+        activity_count += 1
+
+    app = App[None]()
+    async with app.run_test(size=(80, 20)) as pilot:
+        modal = AnnotationModal(items[0], items=items, index=0, activity=record_activity)
+        await app.push_screen(modal)
+        await pilot.pause()
+
+        title = modal.query_one("#annotation-title", Static)
+        content = modal.query_one("#annotation-content", Static)
+        body = modal.query_one("#annotation-body", VimScroll)
+
+        assert str(title.render()) == "注释 1/3"
+        assert "第一条第01行注释" in str(content.render())
+
+        # 首条按 h/left 停在边界不循环。
+        await pilot.press("h")
+        await pilot.pause()
+        assert str(title.render()) == "注释 1/3"
+        await pilot.press("left")
+        await pilot.pause()
+        assert str(title.render()) == "注释 1/3"
+
+        # 向下滚动后再按 l 切换下一条，应重置滚动位置回顶部。
+        await pilot.press("G")
+        await pilot.pause()
+        assert body.scroll_offset.y > 0
+
+        before_activity = activity_count
+        await pilot.press("l")
+        await pilot.pause()
+        assert str(title.render()) == "注释 2/3"
+        assert str(content.render()) == "第二条简短注释"
+        assert body.scroll_offset.y == 0
+        assert activity_count > before_activity
+
+        # 按 right 切到末条，再按 right/l 停在边界不循环。
+        await pilot.press("right")
+        await pilot.pause()
+        assert str(title.render()) == "注释 3/3"
+        assert str(content.render()) == "第三条末尾注释"
+        await pilot.press("right")
+        await pilot.pause()
+        assert str(title.render()) == "注释 3/3"
+        await pilot.press("l")
+        await pilot.pause()
+        assert str(title.render()) == "注释 3/3"
+
+        # 按 left 和 h 依次切回第一条。
+        await pilot.press("left")
+        await pilot.pause()
+        assert str(title.render()) == "注释 2/3"
+        await pilot.press("h")
+        await pilot.pause()
+        assert str(title.render()) == "注释 1/3"
+        assert "第一条第01行注释" in str(content.render())
+
+    # 单条注释默认显示 1/1。
+    single_app = App[None]()
+    async with single_app.run_test(size=(80, 20)) as pilot:
+        single_modal = AnnotationModal("唯一一条注释")
+        await single_app.push_screen(single_modal)
+        await pilot.pause()
+        assert str(single_modal.query_one("#annotation-title", Static).render()) == "注释 1/1"
+
+
+async def test_graphics_screen_annotation_modal_cycles_only_visible_popup_annotations(
+    tmp_path: Path,
+) -> None:
+    """视口同时存在 popup 与 jump 注释时，弹窗仅在可见 popup 注释间切换且编号准确。"""
+    provider = _make_provider(tmp_path)
+    source = (
+        '<p>正文一<img alt="弹窗注释一" class="qqreader-footnote" src="../Images/note.png"/>'
+        '正文二<a href="#endnote-1"><sup>[跳]</sup></a>'
+        '正文三<img alt="弹窗注释二" class="qqreader-footnote" src="../Images/note.png"/></p>'
+        '<p id="endnote-1" style="break-before: page;">尾注目标页。</p>'
+    )
+    document = ChapterDocument(
+        Book("reader", "1", "测试书"), Chapter("2", "第一章"), source, "epub"
+    )
+    app = App[None]()
+    async with app.run_test(size=(90, 26)) as pilot:
+        screen = GraphicsScreen(provider, document, TerminalCapabilities(8, 16, True))
+        await app.push_screen(screen)
+        await wait_for_render_settled(screen, pilot, timeout=15.0, require_frame=True)
+
+        # 视口内有 3 个角标：1(popup)、2(jump)、3(popup)；按 3 打开第二条 popup。
+        await pilot.press("c")
+        await pilot.pause()
+        assert list(screen.hint_targets) == ["1", "2", "3"]
+        await pilot.press("3")
+        await pilot.pause()
+        assert isinstance(app.screen, AnnotationModal)
+        modal = app.screen
+        assert str(modal.query_one("#annotation-title", Static).render()) == "注释 2/2"
+        assert str(modal.query_one("#annotation-content", Static).render()) == "弹窗注释二"
+
+        # 按 h 切回第一条 popup，跳过中间的 jump 注释。
+        await pilot.press("h")
+        await pilot.pause()
+        assert str(modal.query_one("#annotation-title", Static).render()) == "注释 1/2"
+        assert str(modal.query_one("#annotation-content", Static).render()) == "弹窗注释一"
+
+
+def test_help_sections_include_annotation_modal_switch_binding() -> None:
+    """图形阅读帮助节包含注释弹窗内 h/l 与方向键切换注释的快捷键说明。"""
+    from weread_cli.ui.keybindings import build_help_sections
+
+    graphics_section = next(
+        section for section in build_help_sections() if section.module_id == "graphics"
+    )
+    assert any(
+        entry.key == "h/l 或 ←/→" and "注释弹窗" in entry.description
+        for entry in graphics_section.entries
+    )

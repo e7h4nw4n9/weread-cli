@@ -496,3 +496,57 @@ def test_yank_char_line_viewport_goto_and_paragraph_motions() -> None:
     assert session.goto_line(5)
     assert session.move_horizontal(2)
     assert session.yank_motion_text("}") == "行壬癸"
+
+
+def test_yank_results_return_matching_glyph_slices() -> None:
+    """所有 yank 入口应同时返回提取纯文本与对应的精确字素切片，空操作返回空字素元组。"""
+    source = "<p>第一行甲乙</p><p>hello world.</p>"
+    prepared = prepare_document(source, "epub")
+    page_map, _ = _build_map(source, width=400, height=400, font_size=20.0)
+    snapshot = build_selection_snapshot(prepared, page_map, [(0, 0.0, 400.0)])
+
+    session = TextSelectionSession()
+    assert session.enter_cursor(snapshot)
+
+    line_yank = session.yank_lines(1)
+    assert line_yank.text == "第一行甲乙"
+    assert "".join(g.text for g in line_yank.glyphs) == "第一行甲乙"
+
+    para_yank = session.yank_paragraph()
+    assert para_yank.text == "第一行甲乙"
+    assert para_yank.glyphs == line_yank.glyphs
+
+    motion_yank = session.yank_motion("l", count=3)
+    assert motion_yank.text == "第一行"
+    assert "".join(g.text for g in motion_yank.glyphs) == "第一行"
+
+    empty_yank = session.yank_motion("h")
+    assert empty_yank.text == ""
+    assert empty_yank.glyphs == ()
+
+    # 切到第二行验证 yiw 与可视选区 yank_selection
+    assert session.goto_line(2)
+    word_yank = session.yank_word(around=False)
+    assert word_yank.text == "hello"
+    assert "".join(g.text for g in word_yank.glyphs) == "hello"
+
+    assert session.enter_visual()
+    assert session.move_horizontal(4)
+    visual_yank = session.yank_selection()
+    assert visual_yank.text == "hello"
+    assert visual_yank.glyphs == session.selected_glyphs()
+
+    # 双页对开跨页选区：yank_selection 返回的字素应同时覆盖左右两页。
+    spread_source = "".join(f"<p>第{idx}段跨页测试文本</p>" for idx in range(1, 9))
+    spread_prepared = prepare_document(spread_source, "epub")
+    spread_map, _ = _build_map(spread_source, width=240, height=120, font_size=20.0)
+    spread_snapshot = build_selection_snapshot(
+        spread_prepared, spread_map, [(0, 0.0, 120.0), (1, 0.0, 120.0)]
+    )
+    assert spread_snapshot.pages == (0, 1)
+    spread_session = TextSelectionSession()
+    assert spread_session.enter_visual(spread_snapshot)
+    assert spread_session.switch_page()
+    spread_yank = spread_session.yank_selection()
+    assert spread_yank.text
+    assert {g.page for g in spread_yank.glyphs} == {0, 1}

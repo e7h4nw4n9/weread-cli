@@ -11,6 +11,7 @@ from support.fake_render_worker import FakeRenderWorker
 from weread_cli.core.positions import PositionError
 from weread_cli.reading.source_positions import prepare_document
 from weread_cli.rendering.graphics_render import RenderError, RenderSession
+from weread_cli.rendering.render_spec import PageRenderSpec
 from weread_cli.rendering.session_render_cache import SessionRenderWorkspace
 
 
@@ -36,12 +37,9 @@ async def test_fake_worker_supports_paginate_export_rasterize_and_exact_png_dime
     try:
         count = await session.paginate(
             prepared,
+            spec=PageRenderSpec(width=480, height=640, font_size=14.4, line_height=1.6),
             stylesheet="",
             images={},
-            width=480,
-            height=640,
-            font_size=14.4,
-            line_height=1.6,
             write_pdf=False,
         )
         assert count == 3
@@ -100,13 +98,15 @@ async def test_fake_worker_pagination_responds_to_viewport_font_line_height_and_
         try:
             count = await session.paginate(
                 prepared,
+                spec=PageRenderSpec(
+                    width=kwargs.get("width", 360),
+                    height=kwargs.get("height", 420),
+                    font_size=kwargs.get("font_size", 16.0),
+                    line_height=kwargs.get("line_height", 1.5),
+                    letter_spacing_scale=kwargs.get("letter_spacing_scale", 1.0),
+                ),
                 stylesheet="",
                 images={},
-                width=kwargs.get("width", 360),
-                height=kwargs.get("height", 420),
-                font_size=kwargs.get("font_size", 16.0),
-                line_height=kwargs.get("line_height", 1.5),
-                letter_spacing_scale=kwargs.get("letter_spacing_scale", 1.0),
             )
             assert session.page_map is not None
             assert session.page_map.character_for(combining_anchor) is not None
@@ -165,10 +165,9 @@ async def test_fake_worker_handles_annotations_footnotes_hidden_nodes_and_missin
     try:
         count = await session.paginate(
             prepared,
+            spec=PageRenderSpec(width=400, height=400),
             stylesheet="h1 { display: none; }",
             images={"../Images/ok.png": present_image},
-            width=400,
-            height=400,
         )
         assert count >= 2
         assert session.page_map is not None
@@ -223,10 +222,11 @@ async def test_fake_worker_supports_fault_injection_and_cancel_directory(tmp_pat
     prepared = prepare_document("<p>可恢复正文。</p>")
     session = RenderSession(tmp_path / "render", workspace=workspace)
     try:
+        spec = PageRenderSpec(width=320, height=400)
         with pytest.raises(RenderError, match="模拟排版故障"):
-            await session.paginate(prepared, stylesheet="", images={}, width=320, height=400)
+            await session.paginate(prepared, spec=spec, stylesheet="", images={})
 
-        count = await session.paginate(prepared, stylesheet="", images={}, width=320, height=400)
+        count = await session.paginate(prepared, spec=spec, stylesheet="", images={})
         assert count == 1
 
         export_task = asyncio.create_task(session.export_pdf())

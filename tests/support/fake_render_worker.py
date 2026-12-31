@@ -19,9 +19,9 @@ from weread_cli.core.config import (
     DEFAULT_MARGIN_Y,
     has_sufficient_viewport,
 )
-from weread_cli.rendering import graphics_render
-from weread_cli.rendering.graphics_render import RenderError, validate_render_result
+from weread_cli.rendering import render_process
 from weread_cli.rendering.letter_spacing import DEFAULT_LETTER_SPACING_SCALE
+from weread_cli.rendering.render_process import RenderError, validate_render_result
 
 _PDF_META_PREFIX = b"%FAKE_RENDER_META "
 _PNG_CACHE: dict[tuple[int, int], bytes] = {}
@@ -297,5 +297,5 @@ def track_fake_workers(
         workers.append(worker)
         return worker
 
-    monkeypatch.setattr(graphics_render, "create_render_worker", create_tracked)
+    monkeypatch.setattr(render_process, "create_render_worker", create_tracked)
     return workers, sent_jobs

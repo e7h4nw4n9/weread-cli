@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from weread_cli.rendering import graphics_render
+from weread_cli.rendering import graphics_render, render_process
 
 
 @pytest.mark.parametrize(
@@ -77,7 +77,7 @@ async def test_render_fault_classification(
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     monkeypatch.setattr(
-        graphics_render, "failure", lambda name, error, **metadata: stages.append(name)
+        render_process, "failure", lambda name, error, **metadata: stages.append(name)
     )
     session = graphics_render.RenderSession(tmp_path)
     try:
@@ -99,7 +99,7 @@ async def test_spawn_failure_is_reported(tmp_path: Path, monkeypatch: pytest.Mon
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     monkeypatch.setattr(
-        graphics_render, "failure", lambda name, error, **metadata: stages.append(name)
+        render_process, "failure", lambda name, error, **metadata: stages.append(name)
     )
     session = graphics_render.RenderSession(tmp_path)
     try:
@@ -164,7 +164,7 @@ async def test_normal_cancellation_is_not_a_fault(
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     monkeypatch.setattr(
-        graphics_render, "failure", lambda name, error, **metadata: stages.append(name)
+        render_process, "failure", lambda name, error, **metadata: stages.append(name)
     )
     session = graphics_render.RenderSession(tmp_path)
     task = asyncio.create_task(session._run({"action": "paginate"}))

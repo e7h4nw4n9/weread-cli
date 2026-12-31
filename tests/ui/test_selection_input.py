@@ -280,3 +280,30 @@ def test_yank_operator_motions_counts_word_objects_and_prefix_echo() -> None:
             assert timer.callback is not None
             timer.callback()
         assert controller.prefix_text == ""
+
+
+def test_yank_outcomes_include_copied_glyphs_for_cursor_and_visual_modes() -> None:
+    """光标态快捷复制与可视选区 y 均应在 SelectionKeyOutcome 中携带精确 copy_glyphs。"""
+    session = _make_session("<p>第一行甲乙</p><p>hello world.</p>")
+    timers = ManualTimerController()
+    controller = SelectionInputController(timers.schedule)
+
+    # 光标态 yy
+    controller.handle_key(session, "y", "y")
+    yy_outcome = controller.handle_key(session, "y", "y")
+    assert yy_outcome.copy_text == "第一行甲乙"
+    assert "".join(g.text for g in yy_outcome.copy_glyphs) == "第一行甲乙"
+
+    # 光标态 y + motion (2yl)
+    controller.handle_key(session, "2", "2")
+    controller.handle_key(session, "y", "y")
+    yl_outcome = controller.handle_key(session, "l", "l")
+    assert yl_outcome.copy_text == "第一"
+    assert "".join(g.text for g in yl_outcome.copy_glyphs) == "第一"
+
+    # 可视选区态 y
+    assert controller.handle_key(session, "ctrl+v").changed is True
+    assert controller.handle_key(session, "l", "l").changed is True
+    visual_outcome = controller.handle_key(session, "y", "y")
+    assert visual_outcome.copy_text == "第一"
+    assert "".join(g.text for g in visual_outcome.copy_glyphs) == "第一"

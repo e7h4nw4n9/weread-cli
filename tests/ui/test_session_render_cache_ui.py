@@ -31,6 +31,7 @@ from weread_cli.account.credentials import Credentials, CredentialStore
 from weread_cli.core.models import Book, Chapter, ChapterDocument
 from weread_cli.reading.source_positions import prepare_document
 from weread_cli.rendering.graphics_render import RenderWorkerFactory
+from weread_cli.rendering.render_spec import DynamicLayout
 from weread_cli.storage.progress import ProgressStore
 from weread_cli.terminal import terminal
 from weread_cli.ui.app import WereadApp
@@ -500,7 +501,7 @@ async def test_foreground_actions_immediately_preempt_and_cancel_background_next
             await asyncio.wait_for(prerender_cancelled.wait(), 3)
             await wait_until(
                 pilot,
-                lambda: ch2.rendered_settings == (1.1, 1.6, 1.0) and not ch2.rendering,
+                lambda: ch2.rendered_layout == DynamicLayout(1.1, 1.6, 1.0) and not ch2.rendering,
                 timeout=15.0,
                 description="重排抢占预渲染并更新排版设置",
             )

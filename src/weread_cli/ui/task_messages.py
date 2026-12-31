@@ -9,6 +9,8 @@ from textual.containers import Horizontal, Vertical
 from textual.message import Message
 from textual.widgets import Static
 
+from weread_cli.ui.navigation import VERTICAL_SCROLLBAR_WIDTH
+
 
 class TaskNotice(Message):
     """按任务键和代次更新消息。"""
@@ -50,18 +52,19 @@ class MessageHost(Vertical):
         "symbol-error",
     }
 
-    DEFAULT_CSS = """
-    MessageHost { overlay: screen; position: absolute; width: 100%; height: auto;
-        visibility: hidden; padding: 1 1 0 0; max-height: 100%; overflow-y: auto; }
-    MessageHost .message-row { width: 100%; height: auto; align-horizontal: right; margin-bottom: 1; }
-    MessageHost .task-card { visibility: visible; width: auto; max-width: 60; height: auto;
-        padding: 0 1; background: $surface; color: $foreground; }
-    MessageHost .error { border: round $error; }
-    MessageHost .warning { border: round $warning; }
-    MessageHost .information { border: round $accent; }
-    MessageHost .symbol-information { color: $accent; }
-    MessageHost .symbol-warning { color: $warning; }
-    MessageHost .symbol-error { color: $error; }
+    DEFAULT_CSS = f"""
+    MessageHost {{ overlay: screen; position: absolute; width: 100%; height: auto;
+        visibility: hidden; padding: 1 1 0 0; max-height: 100%; overflow-y: auto;
+        scrollbar-size-vertical: {VERTICAL_SCROLLBAR_WIDTH}; }}
+    MessageHost .message-row {{ width: 100%; height: auto; align-horizontal: right; margin-bottom: 1; }}
+    MessageHost .task-card {{ visibility: visible; width: auto; max-width: 60; height: auto;
+        padding: 0 1; background: $surface; color: $foreground; }}
+    MessageHost .error {{ border: round $error; }}
+    MessageHost .warning {{ border: round $warning; }}
+    MessageHost .information {{ border: round $accent; }}
+    MessageHost .symbol-information {{ color: $accent; }}
+    MessageHost .symbol-warning {{ color: $warning; }}
+    MessageHost .symbol-error {{ color: $error; }}
     """
 
     def on_mount(self) -> None:

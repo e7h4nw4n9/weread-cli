@@ -14,6 +14,7 @@ from weread_cli.account.credentials import Credentials
 from weread_cli.core.models import Book, Chapter, ChapterDocument
 from weread_cli.reading.reading_resume import ResumePoint
 from weread_cli.reading.source_positions import prepare_document
+from weread_cli.rendering.render_spec import DynamicLayout
 from weread_cli.terminal.terminal import TerminalCapabilities
 from weread_cli.ui.graphics_screen import (
     GraphicsCallbacks,
@@ -238,7 +239,7 @@ async def test_first_render_skips_debounce_while_reflow_preserves_debounce(
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=15)
 
         # 已有显示内容后的重排通过防抖将连续输入合并为一次最终排版。
-        assert screen.rendered_settings == (1.2, 1.6, 1.0)
+        assert screen.rendered_layout == DynamicLayout(1.2, 1.6, 1.0)
         paginate_after = sum(1 for job in sent_jobs if job["action"] == "paginate")
         assert paginate_after - paginate_before == 1
         assert len(spawned) == 1

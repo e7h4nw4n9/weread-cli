@@ -142,6 +142,7 @@ def test_silent_terminal_times_out_and_restores_input_mode() -> None:
             "cell_height": 0,
             "foreground": "",
             "background": "",
+            "ansi_blue": "",
         }
         mode_flags = termios.ECHO | termios.ICANON | termios.ISIG
         assert termios.tcgetattr(slave)[3] & mode_flags == original[3] & mode_flags
@@ -276,6 +277,7 @@ def test_probe_terminal_exits_early_without_protocol_when_not_required() -> None
             "cell_height": 24,
             "foreground": "#ffeedd",
             "background": "#001122",
+            "ansi_blue": "",
         }
     finally:
         if process.poll() is None:
@@ -355,3 +357,69 @@ def test_check_environment_custom_font_missing_mentions_config(
 
     assert report.native_ready is False
     assert any("MissingFont" in issue and "reader.font_family" in issue for issue in report.issues)
+
+
+def test_probe_terminal_parses_optional_osc4_ansi_blue() -> None:
+    """启动探测应发送 OSC 4;4;? 并解析 ansi_blue（兼容 ST/BEL 与 2/4 位十六进制），写入能力缓存。"""
+    from weread_cli.terminal.startup import _terminal_reply
+
+    bel_probe = _terminal_reply(
+        b"\x1b]4;4;rgb:1a/5f/b4\x07\x1b_Gi=31;OK\x1b\\\x1b[6;24;12t"
+        b"\x1b]10;rgb:ff/ee/dd\x07\x1b]11;rgb:00/11/22\x07"
+    )
+    assert bel_probe.ansi_blue == "#1a5fb4"
+
+    master, slave = pty.openpty()
+    code = (
+        "from weread_cli.terminal.startup import probe_terminal, initialize_graphics; "
+        "import json; from dataclasses import asdict; "
+        "probe = probe_terminal(timeout=0.3); "
+        "initialize_graphics(probe); "
+        "from weread_cli.terminal.terminal import terminal_capabilities; "
+        "caps = terminal_capabilities(); "
+        "print('RESULT' + json.dumps({'probe': asdict(probe), 'ansi_blue': caps.ansi_blue}))"
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-c", code],
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        env=_minimal_subprocess_env(),
+    )
+    data = b""
+    sent = False
+    deadline = monotonic() + 5
+    try:
+        while monotonic() < deadline:
+            if select.select([master], [], [], 0.1)[0]:
+                try:
+                    part = os.read(master, 4096)
+                except OSError:
+                    break
+                if not part:
+                    break
+                data += part
+                if b"\x1b]4;4;?" in data and not sent:
+                    os.write(
+                        master,
+                        b"\x1b]4;4;rgb:1a1a/5f5f/b4b4\x1b\\"
+                        b"\x1b_Gi=31;OK\x1b\\"
+                        b"\x1b[6;24;12t"
+                        b"\x1b]10;rgb:ffff/eeee/dddd\x1b\\"
+                        b"\x1b]11;rgb:0000/1111/2222\x07",
+                    )
+                    sent = True
+                if b"RESULT" in data and b"\n" in data.split(b"RESULT", 1)[1]:
+                    break
+        process.wait(timeout=2)
+        assert process.returncode == 0, data.decode(errors="replace")
+        assert sent, "probe_terminal 应发送 OSC 4;4;? 查询 ANSI 4 号色"
+        payload = json.loads(data.split(b"RESULT", 1)[1].strip())
+        assert payload["probe"]["ansi_blue"] == "#1a5fb4"
+        assert payload["ansi_blue"] == "#1a5fb4"
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        os.close(master)
+        os.close(slave)

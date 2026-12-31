@@ -684,3 +684,45 @@ async def test_selection_overlay_same_geometry_update_skips_full_relayout_except
         )
         assert True in refresh_layouts
         overlay.clear(immediate=True)
+
+
+def test_selection_overlay_solid_highlight_color_and_cache_invalidation(tmp_path: Path) -> None:
+    """复制闪烁模式应以 100% 实底 highlight_color 绘制背景并保留原前景色字形，且能触发同选区重绘。"""
+    page_path = tmp_path / "page-0.png"
+    base = PillowImage.new("RGBA", (80, 40), (0, 0, 0, 0))
+    # 在字素区域内画一个前景色字形像素 (15, 15)，其余留透明底。
+    base.putpixel((15, 15), (240, 240, 240, 255))
+    base.save(page_path)
+
+    glyph = _glyph(0, x=10.0, top=10.0, width=12.0, height=16.0, text="甲")
+    overlay = SelectionOverlay()
+
+    # 1. 先按普通可视选区半透明绘制。
+    overlay.paint(
+        [PageSelectionRender(page=0, path=page_path, cursor=None, selected_glyphs=(glyph,))],
+        page_width_cols=10,
+        page_rows=4,
+        foreground="#f0f0f0",
+        background="#101820",
+    )
+    normal_bitmap = overlay.bitmaps[0]
+    assert normal_bitmap is not None
+    assert normal_bitmap.getpixel((11, 11)) == (240, 240, 240, 64)
+
+    # 2. 同字素切换为不透明 ansi_blue 闪烁高亮：必须命中缓存失效并重绘实底蓝 + 原前景色文字。
+    overlay.paint(
+        [PageSelectionRender(page=0, path=page_path, cursor=None, selected_glyphs=(glyph,))],
+        page_width_cols=10,
+        page_rows=4,
+        foreground="#f0f0f0",
+        background="#101820",
+        highlight_color="#1a5fb4",
+        highlight_alpha=255,
+    )
+    flash_bitmap = overlay.bitmaps[0]
+    assert flash_bitmap is not None
+    assert flash_bitmap.getpixel((11, 11)) == (0x1A, 0x5F, 0xB4, 255)
+    assert flash_bitmap.getpixel((15, 15)) == (240, 240, 240, 255)
+    # 选区外仍保持透明
+    assert flash_bitmap.getpixel((2, 2)) == (0, 0, 0, 0)
+    overlay.clear(immediate=True)

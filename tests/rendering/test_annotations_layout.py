@@ -8,6 +8,7 @@ import pytest
 from weread_cli.core.annotations import assign_hint_labels
 from weread_cli.reading.source_positions import prepare_document
 from weread_cli.rendering.graphics_render import RenderSession, RenderWorkerProcess
+from weread_cli.rendering.render_spec import PageRenderSpec
 
 
 def test_assign_hint_labels_uses_single_keys_then_prefix_free_pairs() -> None:
@@ -47,7 +48,9 @@ async def test_qqreader_footnote_extracts_popup_annotation_and_preserves_anchors
     after_anchor = prepared.anchor_from_source(source.index("后文"))
     session = RenderSession(tmp_path, worker=native_render_worker)
     try:
-        count = await session.paginate(prepared, stylesheet="", images={}, width=320, height=400)
+        count = await session.paginate(
+            prepared, spec=PageRenderSpec(width=320, height=400), stylesheet="", images={}
+        )
         assert count == 1
         assert session.page_map is not None
         assert session.page_map.locate(before_anchor) == 0
@@ -109,7 +112,9 @@ async def test_anchor_links_resolve_jump_hidden_popup_and_filter_non_interactive
     prepared = prepare_document(source)
     session = RenderSession(tmp_path, worker=native_render_worker)
     try:
-        count = await session.paginate(prepared, stylesheet="", images={}, width=320, height=300)
+        count = await session.paginate(
+            prepared, spec=PageRenderSpec(width=320, height=300), stylesheet="", images={}
+        )
         assert count >= 2
         assert session.page_map is not None
         annotations = session.page_map.annotations
@@ -149,7 +154,9 @@ async def test_relative_xhtml_href_targeting_same_chapter_resolves_as_jump(
     prepared = prepare_document(source)
     session = RenderSession(tmp_path, worker=native_render_worker)
     try:
-        count = await session.paginate(prepared, stylesheet="", images={}, width=320, height=300)
+        count = await session.paginate(
+            prepared, spec=PageRenderSpec(width=320, height=300), stylesheet="", images={}
+        )
         assert count >= 2
         assert session.page_map is not None
         assert len(session.page_map.annotations) == 1

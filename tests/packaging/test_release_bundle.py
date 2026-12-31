@@ -674,7 +674,7 @@ def test_workflows_pin_consistent_uv_version_and_enable_cache() -> None:
                 )
                 pinned_versions.add(version.strip())
 
-    assert uv_step_count >= 7
+    assert uv_step_count >= 5
     assert len(pinned_versions) == 1, f"跨工作流 uv 锁定版本不一致：{pinned_versions}"
 
     release_workflow = _load_workflow("release.yml")
@@ -707,7 +707,7 @@ def test_workflows_disable_homebrew_auto_update() -> None:
                     f"{filename}:{job_id} 的 brew install 步骤必须设置 HOMEBREW_NO_AUTO_UPDATE='1'"
                 )
 
-    assert brew_steps >= 3
+    assert brew_steps >= 2
 
 
 def test_ci_workflow_macos_dual_track_and_no_release_commit_skip() -> None:
@@ -749,6 +749,74 @@ def test_ci_workflow_macos_dual_track_and_no_release_commit_skip() -> None:
     assert "startsWith(github.head_ref, 'release-please--branches--main')" in full_if
     assert native_if.strip().startswith("!")
     assert "release-please--branches--main" in native_if
+
+
+def test_ci_workflow_runs_single_macos_job_with_conditional_bundle_verification() -> None:
+    """ci.yml 只能声明单个 macos-15 作业，并在 detect-bundle-changes 命中时顺序执行离线归档验证。"""
+    workflow = _load_workflow("ci.yml")
+    jobs = _workflow_jobs(workflow)
+
+    macos_jobs = [job_id for job_id, job in jobs.items() if job.get("runs-on") == "macos-15"]
+    assert macos_jobs == ["verify-macos-native"], (
+        f"ci.yml 应仅保留单个 macos-15 作业以避免并发排队抢占，实际：{macos_jobs}"
+    )
+    assert "verify-macos-bundle" not in jobs, (
+        "不得保留独立 verify-macos-bundle 作业并发申请 macOS Runner"
+    )
+
+    macos_job = jobs["verify-macos-native"]
+    needs = macos_job.get("needs")
+    assert needs == "detect-bundle-changes" or needs == ["detect-bundle-changes"], (
+        "verify-macos-native 必须依赖 detect-bundle-changes 以决定是否执行归档验证步骤"
+    )
+    timeout_minutes = macos_job.get("timeout-minutes")
+    assert isinstance(timeout_minutes, int) and timeout_minutes >= 30, (
+        "合并归档验证后的 verify-macos-native 超时预算应不少于 30 分钟"
+    )
+
+    steps = _job_steps(macos_job)
+    bundle_step_index = next(
+        (
+            index
+            for index, step in enumerate(steps)
+            if "scripts/build_release_bundle.py" in str(step.get("run", ""))
+            and "scripts/verify_release_bundle.py" in str(step.get("run", ""))
+        ),
+        None,
+    )
+    assert bundle_step_index is not None, "verify-macos-native 缺少离线归档试打包与端到端验证步骤"
+    bundle_step = steps[bundle_step_index]
+    assert "needs.detect-bundle-changes.outputs.run_bundle == 'true'" in str(
+        bundle_step.get("if", "")
+    ), "离线归档验证步骤必须受 detect-bundle-changes 输出门控"
+
+    last_pytest_index = max(
+        index
+        for index, step in enumerate(steps)
+        if ".venv/bin/pytest -q" in str(step.get("run", ""))
+    )
+    assert bundle_step_index > last_pytest_index, "离线归档验证步骤应排在单元测试步骤之后"
+
+
+def test_release_please_config_forces_tag_creation_and_updates_uv_lock_atomically() -> None:
+    """release-please-config.json 必须开启 force-tag-creation 并通过 extra-files 原子更新 uv.lock。"""
+    config = json.loads((REPO_ROOT / "release-please-config.json").read_text(encoding="utf-8"))
+    assert config.get("draft") is True
+    assert config.get("force-tag-creation") is True, (
+        "draft 模式下必须开启 force-tag-creation: true，避免合并 Release PR 后因无实体 tag 误开重复 PR"
+    )
+
+    root_package = config["packages"]["."]
+    extra_files = root_package.get("extra-files")
+    assert isinstance(extra_files, list), "packages['.'] 必须配置 extra-files 以原子更新 uv.lock"
+    expected_entry = {
+        "type": "toml",
+        "path": "uv.lock",
+        "jsonpath": "$.package[?(@.name.value=='weread-cli')].version",
+    }
+    assert expected_entry in extra_files, (
+        f"release-please-config.json 缺少针对 uv.lock 的 TOML extra-files 配置：{expected_entry}"
+    )
 
 
 def test_ci_workflow_ubuntu_stress_tests_core_async_ui_suites() -> None:
@@ -927,15 +995,23 @@ def test_release_workflow_verifies_release_pr_in_isolated_readonly_job() -> None
     workflow = _load_workflow("release.yml")
     jobs = _workflow_jobs(workflow)
 
-    # 1. 写权限 release-please 仅输出待检 PR 状态，不执行应用依赖同步或测试
+    # 1. 写权限 release-please 仅输出待检 PR 状态，不得执行二次 git push、应用依赖同步或测试
     rp_job = jobs["release-please"]
     rp_outputs = rp_job.get("outputs")
     assert isinstance(rp_outputs, dict)
     assert rp_outputs.get("pr_exists") == "${{ steps.check_pr.outputs.exists }}"
     assert rp_outputs.get("pr_branch") == "${{ steps.check_pr.outputs.branch }}"
-    rp_runs = "\n".join(str(step.get("run", "")) for step in _job_steps(rp_job))
+    rp_steps = _job_steps(rp_job)
+    rp_runs = "\n".join(str(step.get("run", "")) for step in rp_steps)
     assert "uv sync" not in rp_runs, "写权限 release-please 作业禁止直接安装项目依赖或运行测试"
     assert "pytest" not in rp_runs
+    assert "git push" not in rp_runs, (
+        "uv.lock 已由 extra-files 原子更新，禁止 release-please 作业二次推送"
+    )
+    assert "uv lock" not in rp_runs, "写权限 release-please 作业不得再执行 uv lock 改写分支"
+    assert not any(
+        str(step.get("uses", "")).startswith("actions/checkout@") for step in rp_steps
+    ), "写权限 release-please 作业无需检出 Release PR 分支"
 
     # 2. 独立只读下游作业 verify-release-pr 执行完整静态/类型检查与跨平台单测
     assert "verify-release-pr" in jobs, "release.yml 缺少独立只读下游作业 verify-release-pr"
@@ -967,6 +1043,7 @@ def test_release_workflow_verifies_release_pr_in_isolated_readonly_job() -> None
 
     verify_runs = "\n".join(str(step.get("run", "")) for step in verify_steps)
     for expected_cmd in (
+        "uv lock --check",
         "uv sync --locked --dev --python 3.13",
         ".venv/bin/ruff check .",
         ".venv/bin/ruff format --check .",
@@ -974,6 +1051,20 @@ def test_release_workflow_verifies_release_pr_in_isolated_readonly_job() -> None
         '.venv/bin/pytest -q -m "not macos_native"',
     ):
         assert expected_cmd in verify_runs, f"verify-release-pr 缺少校验命令：{expected_cmd}"
+
+    lock_check_index = next(
+        index
+        for index, step in enumerate(verify_steps)
+        if "uv lock --check" in str(step.get("run", ""))
+    )
+    sync_index = next(
+        index
+        for index, step in enumerate(verify_steps)
+        if "uv sync --locked --dev --python 3.13" in str(step.get("run", ""))
+    )
+    assert lock_check_index < sync_index, (
+        "verify-release-pr 必须在 uv sync --locked 前先执行 uv lock --check"
+    )
 
 
 def _extract_embedded_python_script(step_run: str) -> str:

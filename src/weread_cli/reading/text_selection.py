@@ -67,6 +67,14 @@ class SelectionSnapshot:
     run_order: Mapping[str, int]
 
 
+@dataclass(frozen=True)
+class YankResult:
+    """单次复制提取结果：同时承载还原后的纯文本与对应的可见屏字素切片。"""
+
+    text: str = ""
+    glyphs: tuple[SelectionGlyph, ...] = ()
+
+
 class _RawGlyph(NamedTuple):
     """构建选区快照期间按行聚合的原始字素记录。"""
 
@@ -628,20 +636,37 @@ class TextSelectionSession:
         self.desired_x = self.snapshot.glyphs[self.cursor_index].center_x
         return True
 
-    def yank_lines_text(self, count: int = 1) -> str:
-        """提取自当前光标行起最多 count 个可见排版行的纯文本（对应 yy / {count}yy）。"""
+    def _yank_range(self, start: int, end: int) -> YankResult:
+        """提取当前快照闭区间 [start, end] 的纯文本与字素切片；越界或空区间返回空结果。"""
+        if self.snapshot is None or not self.snapshot.glyphs or end < start:
+            return YankResult()
+        low = max(0, start)
+        high = min(len(self.snapshot.glyphs) - 1, end)
+        if high < low:
+            return YankResult()
+        text = extract_text(self.snapshot, low, high)
+        if not text:
+            return YankResult()
+        return YankResult(text=text, glyphs=self.snapshot.glyphs[low : high + 1])
+
+    def yank_lines(self, count: int = 1) -> YankResult:
+        """提取自当前光标行起最多 count 个可见排版行的纯文本与字素（对应 yy / {count}yy）。"""
         if not self.active or self.snapshot is None or not self.snapshot.lines:
-            return ""
+            return YankResult()
         current_line = self.snapshot.glyphs[self.cursor_index].line_index
         end_line = min(len(self.snapshot.lines) - 1, current_line + max(1, count) - 1)
         start_glyph = self.snapshot.lines[current_line].start_glyph
         end_glyph = self.snapshot.lines[end_line].end_glyph - 1
-        return extract_text(self.snapshot, start_glyph, end_glyph)
+        return self._yank_range(start_glyph, end_glyph)
 
-    def yank_paragraph_text(self) -> str:
-        """提取当前光标所属逻辑段落在当前可见屏内的纯文本（对应 yip / yap）。"""
+    def yank_lines_text(self, count: int = 1) -> str:
+        """提取自当前光标行起最多 count 个可见排版行的纯文本（对应 yy / {count}yy）。"""
+        return self.yank_lines(count).text
+
+    def yank_paragraph(self) -> YankResult:
+        """提取当前光标所属逻辑段落在当前可见屏内的纯文本与字素（对应 yip / yap）。"""
         if not self.active or self.snapshot is None:
-            return ""
+            return YankResult()
         glyphs = self.snapshot.glyphs
         target_paragraph = glyphs[self.cursor_index].paragraph_id
         low = self.cursor_index
@@ -650,37 +675,44 @@ class TextSelectionSession:
         high = self.cursor_index
         while high + 1 < len(glyphs) and glyphs[high + 1].paragraph_id == target_paragraph:
             high += 1
-        return extract_text(self.snapshot, low, high)
+        return self._yank_range(low, high)
+
+    def yank_paragraph_text(self) -> str:
+        """提取当前光标所属逻辑段落在当前可见屏内的纯文本（对应 yip / yap）。"""
+        return self.yank_paragraph().text
+
+    def yank_word(self, *, around: bool = False) -> YankResult:
+        """提取当前光标所属词段的纯文本与字素；around=True 对应 yaw，False 对应 yiw。"""
+        if not self.active or self.snapshot is None:
+            return YankResult()
+        low, high = _word_token_bounds(self.snapshot, self.cursor_index, around=around)
+        return self._yank_range(low, high)
 
     def yank_word_text(self, *, around: bool = False) -> str:
         """提取当前光标所属词段的纯文本；around=True 对应 yaw（附带相邻空白），False 对应 yiw。"""
-        if not self.active or self.snapshot is None:
-            return ""
-        low, high = _word_token_bounds(self.snapshot, self.cursor_index, around=around)
-        return extract_text(self.snapshot, low, high)
+        return self.yank_word(around=around).text
 
-    def _yank_line_range(self, line_a: int, line_b: int) -> str:
-        """提取闭区间行号 [min(line_a, line_b), max(line_a, line_b)] 的完整整行纯文本。"""
+    def _yank_line_range(self, line_a: int, line_b: int) -> YankResult:
+        """提取闭区间行号 [min(line_a, line_b), max(line_a, line_b)] 的完整整行纯文本与字素。"""
         assert self.snapshot is not None
         lines = self.snapshot.lines
         low_line = max(0, min(line_a, line_b))
         high_line = min(len(lines) - 1, max(line_a, line_b))
-        return extract_text(
-            self.snapshot,
+        return self._yank_range(
             lines[low_line].start_glyph,
             lines[high_line].end_glyph - 1,
         )
 
-    def yank_motion_text(
+    def yank_motion(
         self,
         motion: YankMotion,
         count: int = 1,
         *,
         explicit_count: bool = False,
-    ) -> str:
-        """按 Vim motion 提取当前光标出发的复制文本，不改变光标位置；explicit_count 决定 gg/G 是否按显式行号而非首/末行，边界空操作返回空串。"""
+    ) -> YankResult:
+        """按 Vim motion 提取当前光标出发的复制文本与字素，不改变光标位置；explicit_count 决定 gg/G 是否按显式行号而非首/末行，边界空操作返回空结果。"""
         if not self.active or self.snapshot is None or not self.snapshot.lines:
-            return ""
+            return YankResult()
         snapshot = self.snapshot
         cursor = self.cursor_index
         total = len(snapshot.glyphs)
@@ -688,27 +720,27 @@ class TextSelectionSession:
         cur_line = snapshot.glyphs[cursor].line_index
         steps = max(1, count)
 
-        def _forward_exclusive(target: int, reached_end: bool) -> str:
+        def _forward_exclusive(target: int, reached_end: bool) -> YankResult:
             end = target if reached_end else target - 1
-            return extract_text(snapshot, cursor, end) if end >= cursor else ""
+            return self._yank_range(cursor, end) if end >= cursor else YankResult()
 
-        def _backward_exclusive(target: int) -> str:
-            return extract_text(snapshot, target, cursor - 1) if target < cursor else ""
+        def _backward_exclusive(target: int) -> YankResult:
+            return self._yank_range(target, cursor - 1) if target < cursor else YankResult()
 
         if motion == "w":
             return _forward_exclusive(*_word_forward_target(snapshot, cursor, steps))
         if motion == "e":
-            return extract_text(snapshot, cursor, _word_end_target(snapshot, cursor, steps))
+            return self._yank_range(cursor, _word_end_target(snapshot, cursor, steps))
         if motion == "b":
             return _backward_exclusive(_word_backward_target(snapshot, cursor, steps))
         if motion == "l":
-            return extract_text(snapshot, cursor, min(total - 1, cursor + steps - 1))
+            return self._yank_range(cursor, min(total - 1, cursor + steps - 1))
         if motion == "h":
             return _backward_exclusive(max(0, cursor - steps))
         if motion == "0":
             return _backward_exclusive(lines[cur_line].start_glyph)
         if motion == "$":
-            return extract_text(snapshot, cursor, lines[cur_line].end_glyph - 1)
+            return self._yank_range(cursor, lines[cur_line].end_glyph - 1)
         if motion == "j":
             return self._yank_line_range(cur_line, cur_line + steps)
         if motion == "k":
@@ -727,7 +759,17 @@ class TextSelectionSession:
             return _forward_exclusive(*_paragraph_forward_target(snapshot, cursor, steps))
         if motion == "{":
             return _backward_exclusive(_paragraph_backward_target(snapshot, cursor, steps))
-        return ""
+        return YankResult()
+
+    def yank_motion_text(
+        self,
+        motion: YankMotion,
+        count: int = 1,
+        *,
+        explicit_count: bool = False,
+    ) -> str:
+        """按 Vim motion 提取当前光标出发的复制文本，不改变光标位置；explicit_count 决定 gg/G 是否按显式行号而非首/末行，边界空操作返回空串。"""
+        return self.yank_motion(motion, count, explicit_count=explicit_count).text
 
     def selection_range(self) -> tuple[int, int] | None:
         """可视选区态返回有序闭区间 (start, end)，其余状态返回 None。"""
@@ -745,12 +787,16 @@ class TextSelectionSession:
             return ()
         return self.snapshot.glyphs[bounds[0] : bounds[1] + 1]
 
-    def selected_text(self) -> str:
-        """提取当前可视选区还原后的纯文本，非选区态返回空串。"""
+    def yank_selection(self) -> YankResult:
+        """提取当前可视选区还原后的纯文本与字素切片，非选区态返回空结果。"""
         bounds = self.selection_range()
         if bounds is None or self.snapshot is None:
-            return ""
-        return extract_text(self.snapshot, bounds[0], bounds[1])
+            return YankResult()
+        return self._yank_range(bounds[0], bounds[1])
+
+    def selected_text(self) -> str:
+        """提取当前可视选区还原后的纯文本，非选区态返回空串。"""
+        return self.yank_selection().text
 
     def selected_char_count(self) -> int:
         """返回当前可视选区提取文本的实时字符数。"""

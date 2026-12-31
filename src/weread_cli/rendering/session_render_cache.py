@@ -7,32 +7,41 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from weread_cli.core.config import (
-    DEFAULT_FONT_FAMILY,
-    DEFAULT_MARGIN_X,
-    DEFAULT_MARGIN_Y,
-    has_sufficient_viewport,
-)
 from weread_cli.core.diagnostics import debug, warning
 from weread_cli.core.positions import PageMap, PreparedDocument
-from weread_cli.rendering import graphics_render
-from weread_cli.rendering.graphics_render import (
-    RenderError,
-    RenderWorker,
-    RenderWorkerFactory,
-    is_active_render_dir,
-    register_active_render_dir,
-    unregister_active_render_dir,
+from weread_cli.rendering import render_process
+from weread_cli.rendering.render_process import RenderError, RenderWorker, RenderWorkerFactory
+from weread_cli.rendering.render_spec import (
+    PageRenderSpec,
+    RenderFingerprint,
+    build_page_map,
+    images_fingerprint,
+    iter_raw_page_images,
+    page_image_path,
 )
-from weread_cli.rendering.letter_spacing import DEFAULT_LETTER_SPACING_SCALE
 
 DEFAULT_MAX_ENTRIES = 6
 PRERENDER_INITIAL_PAGES: tuple[int, ...] = (0, 1)
+_ACTIVE_RENDER_DIRS: set[Path] = set()
+
+
+def register_active_render_dir(directory: Path) -> None:
+    """登记当前进程正在使用的临时渲染目录 directory，避免同进程孤立目录清理误删。"""
+    _ACTIVE_RENDER_DIRS.add(directory.resolve())
+
+
+def unregister_active_render_dir(directory: Path) -> None:
+    """注销已关闭的临时渲染目录 directory。"""
+    _ACTIVE_RENDER_DIRS.discard(directory.resolve())
+
+
+def is_active_render_dir(directory: Path) -> bool:
+    """判断 directory 是否属于当前进程仍在使用的临时渲染目录。"""
+    return directory.resolve() in _ACTIVE_RENDER_DIRS
 
 
 def _is_process_alive(pid: int) -> bool:
@@ -81,20 +90,6 @@ def cleanup_orphan_render_dirs(render_root: Path) -> int:
     return removed
 
 
-def images_fingerprint(images: Mapping[str, Path]) -> str:
-    """为排版使用的插图映射 images 计算稳定摘要，确保图片增删或内容变化均区分缓存条目。"""
-    digest = sha256()
-    for reference, path in sorted(images.items()):
-        digest.update(reference.encode("utf-8"))
-        digest.update(b"\0")
-        if path.is_file():
-            digest.update(sha256(path.read_bytes()).hexdigest().encode("ascii"))
-        else:
-            digest.update(str(path).encode("utf-8"))
-        digest.update(b"\n")
-    return digest.hexdigest()
-
-
 def _link_or_copy(source: Path, destination: Path) -> None:
     """将 source 以硬链接原子发布到 destination，不支持硬链接时回退复制。"""
     if destination.exists():
@@ -109,65 +104,6 @@ def _link_or_copy(source: Path, destination: Path) -> None:
     except OSError:
         temporary.unlink(missing_ok=True)
         raise
-
-
-@dataclass(frozen=True)
-class RenderFingerprint:
-    """严格区分单次阅读会话中章节排版结果的不可变指纹。"""
-
-    revision: str
-    stylesheet_digest: str
-    images_digest: str
-    width: int
-    height: int
-    font_size: float
-    line_height: float
-    foreground: str
-    background: str = ""
-    book_id: str = ""
-    chapter_uid: str = ""
-    letter_spacing_scale: float = DEFAULT_LETTER_SPACING_SCALE
-    margin_y: int = DEFAULT_MARGIN_Y
-    margin_x: int = DEFAULT_MARGIN_X
-    font_family: str = DEFAULT_FONT_FAMILY
-
-
-def build_render_fingerprint(
-    *,
-    revision: str,
-    stylesheet: str,
-    images: Mapping[str, Path],
-    width: int,
-    height: int,
-    font_size: float,
-    line_height: float,
-    foreground: str,
-    background: str = "",
-    book_id: str = "",
-    chapter_uid: str = "",
-    letter_spacing_scale: float = DEFAULT_LETTER_SPACING_SCALE,
-    margin_y: int = DEFAULT_MARGIN_Y,
-    margin_x: int = DEFAULT_MARGIN_X,
-    font_family: str = DEFAULT_FONT_FAMILY,
-) -> RenderFingerprint:
-    """根据正文版本、样式、插图、视口、字号、行距、阅读字间距倍率、页边距、正文字体、前景色与背景色构造严格排版指纹。"""
-    return RenderFingerprint(
-        revision=revision,
-        stylesheet_digest=sha256(stylesheet.encode("utf-8")).hexdigest(),
-        images_digest=images_fingerprint(images),
-        width=int(width),
-        height=int(height),
-        font_size=round(float(font_size), 4),
-        line_height=round(float(line_height), 4),
-        foreground=foreground,
-        background=background,
-        book_id=book_id,
-        chapter_uid=chapter_uid,
-        letter_spacing_scale=round(float(letter_spacing_scale), 4),
-        margin_y=int(margin_y),
-        margin_x=int(margin_x),
-        font_family=font_family,
-    )
 
 
 @dataclass
@@ -214,7 +150,7 @@ class SessionRenderWorkspace:
         elif worker_factory is not None:
             self.worker = worker_factory()
         else:
-            self.worker = graphics_render.create_render_worker()
+            self.worker = render_process.create_render_worker()
         self._closed = False
         self._close_lock = asyncio.Lock()
         self._warmup_task: asyncio.Task[object] | None = None
@@ -270,7 +206,7 @@ class SessionRenderWorkspace:
         page_map: PageMap | None,
         generation: int | None = None,
     ) -> CachedRenderEntry | None:
-        """将 source_dir 中已生成的完整 chapter.pdf、page_count 与 page_map 按 fingerprint 写入有界 LRU 缓存；generation 不匹配当前失效代次时拒绝回写。"""
+        """将 source_dir 中已生成的完整 chapter.pdf 与原始页图写入有界 LRU 缓存；严格排除 Sixel 衍生图，generation 过期时拒绝回写。"""
         if self._closed:
             return None
         if generation is not None and generation != self.chapter_generation(
@@ -290,8 +226,8 @@ class SessionRenderWorkspace:
             entry_dir.mkdir(parents=True, exist_ok=True)
             entry = CachedRenderEntry(fingerprint, entry_dir, page_count, page_map)
         _link_or_copy(source_pdf, entry_dir / "chapter.pdf")
-        for page_png in source_dir.glob("page-*.png"):
-            _link_or_copy(page_png, entry_dir / page_png.name)
+        for page_index, page_png in iter_raw_page_images(source_dir):
+            _link_or_copy(page_png, page_image_path(entry_dir, page_index))
         self._entries[fingerprint] = entry
         self._entries.move_to_end(fingerprint)
         while len(self._entries) > self.max_entries:
@@ -317,7 +253,7 @@ class SessionRenderWorkspace:
         entry = self._entries.get(fingerprint)
         if entry is None or not entry.directory.is_dir():
             return
-        _link_or_copy(source_path, entry.directory / f"page-{page_index}.png")
+        _link_or_copy(source_path, page_image_path(entry.directory, page_index))
         self._entries.move_to_end(fingerprint)
 
     def materialize_pdf(self, entry: CachedRenderEntry, target_dir: Path) -> bool:
@@ -332,7 +268,7 @@ class SessionRenderWorkspace:
         self, entry: CachedRenderEntry, page_index: int, target_path: Path
     ) -> bool:
         """若缓存条目 entry 已保存第 page_index 页位图，则原子链接到 target_path 并返回 True。"""
-        source_png = entry.directory / f"page-{page_index}.png"
+        source_png = page_image_path(entry.directory, page_index)
         if self._closed or not source_png.is_file():
             return False
         _link_or_copy(source_png, target_path)
@@ -380,45 +316,22 @@ class SessionRenderWorkspace:
         self,
         prepared: PreparedDocument,
         *,
+        spec: PageRenderSpec,
         book_id: str,
         chapter_uid: str,
         stylesheet: str,
         images: Mapping[str, Path],
-        width: int,
-        height: int,
-        font_size: float = 20,
-        line_height: float = 1.6,
-        letter_spacing_scale: float = DEFAULT_LETTER_SPACING_SCALE,
-        foreground: str = "#000000",
-        background: str | None = None,
-        margin_y: int = DEFAULT_MARGIN_Y,
-        margin_x: int = DEFAULT_MARGIN_X,
-        font_family: str = DEFAULT_FONT_FAMILY,
         initial_pages: Sequence[int] = PRERENDER_INITIAL_PAGES,
     ) -> bool:
-        """低优先级将 prepared 按视口与排版参数（含页边距、正文字体与终端背景色）预渲染写入会话缓存，遇前台占用或失败静默让路。"""
-        if (
-            self._closed
-            or self.foreground_busy
-            or not has_sufficient_viewport(width, height, margin_x=margin_x, margin_y=margin_y)
-        ):
+        """低优先级将 prepared 按单页渲染规格 spec 预渲染写入会话缓存，遇前台占用、视口不足或失败静默让路。"""
+        if self._closed or self.foreground_busy or not spec.has_sufficient_viewport():
             return False
-        fingerprint = build_render_fingerprint(
+        fingerprint = spec.fingerprint(
             revision=prepared.revision,
             stylesheet=stylesheet,
             images=images,
-            width=width,
-            height=height,
-            font_size=font_size,
-            line_height=line_height,
-            letter_spacing_scale=letter_spacing_scale,
-            foreground=foreground,
-            background=background or "",
             book_id=book_id,
             chapter_uid=chapter_uid,
-            margin_y=margin_y,
-            margin_x=margin_x,
-            font_family=font_family,
         )
         if self.has_entry(fingerprint):
             return True
@@ -442,24 +355,12 @@ class SessionRenderWorkspace:
                 or generation != self.chapter_generation(book_id, chapter_uid)
             ):
                 return False
-            from weread_cli.rendering.graphics_render import build_page_map, build_paginate_job
-
             job = {
                 "directory": staging.name,
-                **build_paginate_job(
+                **spec.paginate_job(
                     prepared,
                     stylesheet=stylesheet,
                     images=images,
-                    width=width,
-                    height=height,
-                    font_size=font_size,
-                    line_height=line_height,
-                    letter_spacing_scale=letter_spacing_scale,
-                    foreground=foreground,
-                    background=background,
-                    margin_y=margin_y,
-                    margin_x=margin_x,
-                    font_family=font_family,
                     landing="start",
                     initial_pages=initial_pages,
                     write_pdf=True,
@@ -535,3 +436,17 @@ class SessionRenderWorkspace:
             unregister_active_render_dir(self.directory)
             if self.directory.exists():
                 self._temporary.cleanup()
+
+
+__all__ = [
+    "DEFAULT_MAX_ENTRIES",
+    "PRERENDER_INITIAL_PAGES",
+    "CachedRenderEntry",
+    "RenderFingerprint",
+    "SessionRenderWorkspace",
+    "cleanup_orphan_render_dirs",
+    "images_fingerprint",
+    "is_active_render_dir",
+    "register_active_render_dir",
+    "unregister_active_render_dir",
+]

@@ -14,6 +14,7 @@ from weread_cli.rendering.letter_spacing import (
     classify_spacing_char,
     effective_letter_spacing,
 )
+from weread_cli.rendering.render_spec import PageRenderSpec
 
 
 def test_effective_letter_spacing_scales_cjk_and_latin_baselines() -> None:
@@ -167,14 +168,16 @@ async def test_render_scales_cjk_and_latin_spacing_and_strips_book_override(
         try:
             await session.paginate(
                 prepared,
+                spec=PageRenderSpec(
+                    width=480,
+                    height=320,
+                    font_size=20,
+                    line_height=1.6,
+                    letter_spacing_scale=scale,
+                    foreground="#000000",
+                ),
                 stylesheet=stylesheet,
                 images={},
-                width=480,
-                height=320,
-                font_size=20,
-                line_height=1.6,
-                letter_spacing_scale=scale,
-                foreground="#000000",
             )
             # 索引 2 为中间汉字「丙」，索引 6 为中间英文「C」（首字受 ::first-letter 独立成盒）。
             measurements[scale] = (
@@ -207,13 +210,15 @@ async def test_render_keeps_em_dash_connected_and_exempts_code_and_footnotes(
         try:
             await session.paginate(
                 dash_prepared,
+                spec=PageRenderSpec(
+                    width=240,
+                    height=160,
+                    font_size=20,
+                    letter_spacing_scale=scale,
+                    foreground="#000000",
+                ),
                 stylesheet="",
                 images={},
-                width=240,
-                height=160,
-                font_size=20,
-                letter_spacing_scale=scale,
-                foreground="#000000",
                 write_pdf=True,
             )
             assert _dash_ink_segments(await session.export_pdf()) == 1
@@ -237,13 +242,15 @@ async def test_render_keeps_em_dash_connected_and_exempts_code_and_footnotes(
         try:
             await session.paginate(
                 mixed_prepared,
+                spec=PageRenderSpec(
+                    width=480,
+                    height=400,
+                    font_size=20,
+                    letter_spacing_scale=scale,
+                    foreground="#000000",
+                ),
                 stylesheet="p.drop { text-indent: 2em; } p.drop::first-letter { font-size: 1.5em; }",
                 images={},
-                width=480,
-                height=400,
-                font_size=20,
-                letter_spacing_scale=scale,
-                foreground="#000000",
             )
             mapping = session.page_map
             assert mapping is not None

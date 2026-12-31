@@ -11,7 +11,7 @@ from support.ui_harness import wait_until
 from weread_cli.account.account import AccountService
 from weread_cli.account.credentials import Credentials, CredentialStore
 from weread_cli.core.models import Book, Chapter, ChapterDocument
-from weread_cli.rendering import graphics_render
+from weread_cli.rendering import render_process
 from weread_cli.rendering.graphics_render import (
     RenderSession,
     RenderWorker,
@@ -19,6 +19,7 @@ from weread_cli.rendering.graphics_render import (
     create_render_worker,
     validate_render_result,
 )
+from weread_cli.rendering.render_spec import PageRenderSpec
 from weread_cli.rendering.session_render_cache import SessionRenderWorkspace
 from weread_cli.terminal.terminal import TerminalCapabilities
 from weread_cli.ui.app import WereadApp
@@ -105,29 +106,22 @@ async def test_session_and_workspace_accept_explicit_worker_or_factory(
     await workspace_from_factory.close()
     assert created[-1].closed == 1
 
+    spec = PageRenderSpec(width=320, height=400)
     session_from_factory = RenderSession(tmp_path / "session-factory", worker_factory=factory)
     assert (
-        await session_from_factory.paginate(
-            "<p>正文</p>", stylesheet="", images={}, width=320, height=400
-        )
-        == 1
+        await session_from_factory.paginate("<p>正文</p>", spec=spec, stylesheet="", images={}) == 1
     )
     assert [job["action"] for job in created[-1].jobs] == ["paginate"]
     await session_from_factory.close()
     assert created[-1].closed == 1
 
-    monkeypatch.setattr(graphics_render, "create_render_worker", factory)
+    monkeypatch.setattr(render_process, "create_render_worker", factory)
     default_workspace = SessionRenderWorkspace(tmp_path / "render-default")
     assert default_workspace.worker is created[-1]
     await default_workspace.close()
 
     default_session = RenderSession(tmp_path / "session-default")
-    assert (
-        await default_session.paginate(
-            "<p>正文</p>", stylesheet="", images={}, width=320, height=400
-        )
-        == 1
-    )
+    assert await default_session.paginate("<p>正文</p>", spec=spec, stylesheet="", images={}) == 1
     assert [job["action"] for job in created[-1].jobs] == ["paginate"]
     await default_session.close()
     assert created[-1].closed == 1

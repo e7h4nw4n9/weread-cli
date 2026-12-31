@@ -12,6 +12,7 @@ from textual.pilot import Pilot
 
 from weread_cli.account.credentials import Credentials
 from weread_cli.core.models import Book, Chapter, ChapterDocument
+from weread_cli.rendering.render_spec import DynamicLayout
 from weread_cli.storage.progress import ProgressStore
 from weread_cli.terminal.terminal import TerminalCapabilities
 from weread_cli.ui.graphics_screen import GraphicsScreen, GraphicsSessionOptions
@@ -103,7 +104,7 @@ async def test_font_and_spacing_are_not_limited_to_old_ranges(
     screen.action_letter_spacing(2.0)
     await pilot.pause()
     await asyncio.wait_for(app.workers.wait_for_complete(), 20)
-    assert screen.rendered_settings == (3.0, 4.6, 3.0)
+    assert screen.rendered_layout == DynamicLayout(3.0, 4.6, 3.0)
     assert store.load("reader", "1") == saved
 
 

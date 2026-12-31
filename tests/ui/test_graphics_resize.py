@@ -19,6 +19,7 @@ from weread_cli.core.config import ReaderConfig
 from weread_cli.core.models import Book, Chapter, ChapterDocument
 from weread_cli.reading.reading_resume import ResumePoint
 from weread_cli.reading.source_positions import prepare_document
+from weread_cli.rendering.render_spec import DynamicLayout
 from weread_cli.storage.progress import ProgressStore
 from weread_cli.terminal import terminal
 from weread_cli.terminal.terminal import TerminalCapabilities
@@ -142,7 +143,7 @@ async def test_rapid_settings_only_launch_final_render(
         app.simulate_key(key)
     await pilot.pause()
     await _wait_workers(app, 15)
-    assert screen.rendered_settings == (1.2, 1.6, 1.0)
+    assert screen.rendered_layout == DynamicLayout(1.2, 1.6, 1.0)
     actions = [job["action"] for job in screen.render_worker.jobs[jobs_before:]]
     assert actions.count("paginate") == 1
     assert screen.render_worker.pid == pid_before
@@ -182,11 +183,11 @@ async def test_native_crash_keeps_current_page_and_next_attempt_recovers(
     await _wait_workers(app, 15)
     assert screen.session is previous
     assert screen.picture.image is not None
-    assert screen.rendered_settings == (1.0, 1.6, 1.0)
+    assert screen.rendered_layout == DynamicLayout(1.0, 1.6, 1.0)
     assert not screen.rendering
     await pilot.press("plus")
     await _wait_workers(app, 15)
-    assert screen.rendered_settings == (1.1, 1.6, 1.0)
+    assert screen.rendered_layout == DynamicLayout(1.1, 1.6, 1.0)
     assert screen.session is not previous
     assert not previous.directory.exists()
     await pilot.press("escape")
@@ -237,15 +238,15 @@ async def test_late_result_cannot_replace_new_settings(
         # 原生排版响应不代表可见页已挂载，等待实际界面完成再放行旧响应。
         await wait_until(
             pilot,
-            lambda: screen.rendered_settings == (1.2, 1.6, 1.0),
+            lambda: screen.rendered_layout == DynamicLayout(1.2, 1.6, 1.0),
             timeout=15.0,
             description="新版排版完成展示",
         )
-        assert screen.rendered_settings == (1.2, 1.6, 1.0)
+        assert screen.rendered_layout == DynamicLayout(1.2, 1.6, 1.0)
         latest = screen.session
         release_old.set()
         await _wait_workers(app, 15)
-        assert screen.rendered_settings == (1.2, 1.6, 1.0)
+        assert screen.rendered_layout == DynamicLayout(1.2, 1.6, 1.0)
         assert screen.font_scale == 1.2
         assert screen.session is latest
         assert screen.pending is None
@@ -308,7 +309,7 @@ async def test_late_neighbour_page_cannot_delete_current_image(
 
         await wait_until(
             pilot,
-            lambda: screen.rendered_settings == (1.1, 1.6, 1.0),
+            lambda: screen.rendered_layout == DynamicLayout(1.1, 1.6, 1.0),
             timeout=10.0,
             description="新排版完成重排",
         )

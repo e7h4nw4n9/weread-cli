@@ -24,15 +24,15 @@
 
 工作流运行机制：
 
-1. 每当普通 PR 合入 `main`，`.github/workflows/release.yml` 的 `release-please` 作业自动创建或更新名为 `chore(main): release X.Y.Z` 的 Release PR，自动更新 `pyproject.toml` 与中文分组的 `CHANGELOG.md`。
-2. 同作业动态解析 `release-please` 实际创建的 Release PR 分支（兼容含组件后缀的 `release-please--branches--main--components--weread-cli` 命名，并在本次推送未触发 PR 更新时回退查询待合并的 `autorelease: pending` PR），检出后运行 `uv lock` 同步 `uv.lock` 中的项目版本号并校验 `uv lock --check`。
-3. 由于工作流全程仅使用内置 `GITHUB_TOKEN`，机器人推送 `uv.lock` 同步提交不会自动触发 `CI` 工作流；因此 `release.yml` 拆出独立只读下游作业 `verify-release-pr`（`permissions: contents: read`），自动检出该 Release PR 分支并执行 `uv sync --locked --dev --python 3.13`、`ruff check .`、`ruff format --check .`、`mypy` 与 `pytest -q -m "not macos_native"`。维护者在合并 Release PR 前可审阅或微调更新说明文案；若需额外触发包含 macOS 全量单测的 `CI` 检查，可关闭并重新打开该 Release PR（或向其推送一次文案微调），合并至 `main` 时 `CI / verify-macos-native` 也会再次执行全量 `pytest -q` 兜底。
+1. 每当普通 PR 或合并提交合入 `main`，`.github/workflows/release.yml` 的 `release-please` 作业自动创建或更新名为 `chore(main): release X.Y.Z` 的 Release PR，通过 `release-please-config.json` 中的 `extra-files`（TOML JSONPath）在**同一个提交内原子更新** `pyproject.toml`、`uv.lock`、`.release-please-manifest.json` 与中文分组的 `CHANGELOG.md`，不再向 PR 分支追加二次 `git push`，彻底消除因二次推送导致的双次 CI 触发与旧提交红叉。
+2. 同作业仅通过 `check_pr` 动态解析待校验的 Release PR 分支（兼容含组件后缀的 `release-please--branches--main--components--weread-cli` 命名，并在本次推送未触发 PR 更新时回退查询待合并的 `autorelease: pending` PR），随后交由独立只读下游作业 `verify-release-pr`（`permissions: contents: read`）自动免审批运行 `uv lock --check`、`uv sync --locked --dev --python 3.13`、`ruff check .`、`ruff format --check .`、`mypy` 与 `pytest -q -m "not macos_native"`。
+3. 由于工作流全程保持零外部密钥（仅使用内置 `GITHUB_TOKEN`），GitHub 对 `github-actions[bot]` 创建/更新的 Release PR 触发的 `CI` 工作流会默认挂起为唯一 **1 条** `action_required`（不消耗 Runner 配额）。维护者通常直接依据 `verify-release-pr` 绿灯结果审阅或微调更新说明即可；若希望在合并前额外触发包含 macOS 全量单测与离线归档验证的 `CI` 检查，直接在 PR 页面点击该条 `CI` 的 **Approve and run** 即可。合并至 `main` 后，`CI / verify-macos-native`（单 `macos-15` Runner 作业，顺序执行全量 `pytest -q` 与条件化离线归档试打包验证，避免并发申请多台 macOS Runner 排队超时）也会再次兜底。
 
 ## 3. 自动生成可验收的 Draft Release
 
 维护者审阅并合并 Release PR 后，`release.yml` 自动执行：
 
-1. `release-please` 创建对应版本（`vX.Y.Z`）的 **GitHub Draft Release**（草稿状态，尚未对外公开）。
+1. `release-please` 依据 `release-please-config.json` 的 `"draft": true` 与 `"force-tag-creation": true` 创建对应版本（`vX.Y.Z`）的 **GitHub Draft Release**（草稿状态，尚未对外公开）并立即落盘实体 Git tag，避免因草稿无实体 tag 导致后续运行回退 `bootstrap-sha` 而误开重复 Release PR（`weread upgrade` 查询 `/releases/latest`，仅感知已公开 Release，不受草稿与 tag 影响；若草稿验收未通过需彻底废弃该版本号，需同步清理远端对应 tag，日常建议按第 5 节直接走下一补丁版）。
 2. `build-and-verify` 在 `macos-15` ARM64 runner 上以只读权限运行全量 `ruff`、`mypy`、`pytest`，调用 `scripts/build_release_bundle.py` 生成：
    - `weread-cli-X.Y.Z-macos-arm64.tar.gz`（含应用 wheel、按 `uv.lock` 锁定的全部 Python 3.13 运行依赖 wheel、带 SHA-256 的 `requirements.lock.txt`、`LICENSE`、`install.sh`、`uninstall.sh` 与 `BUNDLE_INFO.json`）
    - `weread-cli-X.Y.Z-macos-arm64.tar.gz.sha256`
