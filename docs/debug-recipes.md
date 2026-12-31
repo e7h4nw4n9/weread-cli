@@ -43,7 +43,7 @@ cache = ReadCache(Path.home() / ".cache/weread-cli/reading", account_id="<accoun
 
 完整发版流程与恢复步骤见 [RELEASING.md](../RELEASING.md)，常见误判提示：
 
-- **`GITHUB_TOKEN` 与 `action_required`**：`release-please` 创建/更新的 Release PR 仅由内置 `GITHUB_TOKEN` 触发，PR 页 `CI` 挂起为 `action_required` 属预期（免审批校验由 `release.yml` 的 `verify-release-pr` 完成），不等同于代码失败。
+- **触发范围与 Release PR 校验**：`ci.yml` 与 `release.yml` 均仅监听 `main` 分支的 `push`（`release.yml` 另支持 `workflow_dispatch`），不监听 `dev` 或 `pull_request`；Release PR 的免审批校验由 `release.yml` 的 `verify-release-pr` 完成，避免 `dev` 分支或 `github-actions[bot]` PR 产生多余运行与 `action_required` 记录。
 - **排查远端运行日志**：`gh` 需读取 `~/.config/gh/config.yml`，执行 `gh run view <id> --log-failed` 或 `gh api` 时需与本地命令拆步运行。
 
 ## 6. 规划技能显式调用提示

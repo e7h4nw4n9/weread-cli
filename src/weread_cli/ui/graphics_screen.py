@@ -1284,7 +1284,9 @@ class GraphicsScreen(Screen[ChapterTarget | Chapter | str | None]):
         )
         if self.is_mounted:
             self._yank_flash_timer = self.set_timer(
-                YANK_FLASH_DURATION_SECONDS, self._on_yank_flash_timeout
+                YANK_FLASH_DURATION_SECONDS,
+                self._on_yank_flash_timeout,
+                name="yank-flash",
             )
 
     def exit_selection_mode(

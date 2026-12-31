@@ -26,7 +26,7 @@
 
 1. 每当普通 PR 或合并提交合入 `main`，`.github/workflows/release.yml` 的 `release-please` 作业自动创建或更新名为 `chore(main): release X.Y.Z` 的 Release PR，通过 `release-please-config.json` 中的 `extra-files`（TOML JSONPath）在**同一个提交内原子更新** `pyproject.toml`、`uv.lock`、`.release-please-manifest.json` 与中文分组的 `CHANGELOG.md`，不再向 PR 分支追加二次 `git push`，彻底消除因二次推送导致的双次 CI 触发与旧提交红叉。
 2. 同作业仅通过 `check_pr` 动态解析待校验的 Release PR 分支（兼容含组件后缀的 `release-please--branches--main--components--weread-cli` 命名，并在本次推送未触发 PR 更新时回退查询待合并的 `autorelease: pending` PR），随后交由独立只读下游作业 `verify-release-pr`（`permissions: contents: read`）自动免审批运行 `uv lock --check`、`uv sync --locked --dev --python 3.13`、`ruff check .`、`ruff format --check .`、`mypy` 与 `pytest -q -m "not macos_native"`。
-3. 由于工作流全程保持零外部密钥（仅使用内置 `GITHUB_TOKEN`），GitHub 对 `github-actions[bot]` 创建/更新的 Release PR 触发的 `CI` 工作流会默认挂起为唯一 **1 条** `action_required`（不消耗 Runner 配额）。维护者通常直接依据 `verify-release-pr` 绿灯结果审阅或微调更新说明即可；若希望在合并前额外触发包含 macOS 全量单测与离线归档验证的 `CI` 检查，直接在 PR 页面点击该条 `CI` 的 **Approve and run** 即可。合并至 `main` 后，`CI / verify-macos-native`（单 `macos-15` Runner 作业，顺序执行全量 `pytest -q` 与条件化离线归档试打包验证，避免并发申请多台 macOS Runner 排队超时）也会再次兜底。
+3. `.github/workflows/ci.yml` 仅监听 `main` 分支的 `push` 事件（不监听 `pull_request` 或 `dev` 分支），因此 `dev` 开发推送或 PR 合并准备均不会触发额外 `CI` 运行，且 `github-actions[bot]` 维护的 Release PR 也不会产生多余的 `action_required` 挂起条目；维护者直接依据 `verify-release-pr` 绿灯结果审阅或微调更新说明即可。合并至 `main` 后，`CI / verify-macos-native`（单 `macos-15` Runner 作业，顺序执行全量 `pytest -q` 与离线归档试打包验证，避免并发申请多台 macOS Runner 排队超时）会再次兜底。
 
 ## 3. 自动生成可验收的 Draft Release
 

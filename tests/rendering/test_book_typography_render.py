@@ -584,31 +584,49 @@ async def test_pagination_allows_single_line_orphans_and_widows_without_large_bo
     line_height = 1.8
     line_px = font_size * line_height
 
-    session = RenderSession(tmp_path / "orphans", worker=native_render_worker)
-    try:
-        count = await session.paginate(
-            prepared,
-            spec=PageRenderSpec(
-                width=1248,
-                height=height,
-                font_size=font_size,
-                line_height=line_height,
-                letter_spacing_scale=0.0,
-                margin_x=32,
-                margin_y=margin_y,
-            ),
-            stylesheet=stylesheet,
-            images={},
-        )
-        assert count == 2
-        assert session.page_map is not None
-        assert session.page_map.locate(p2_first_anchor) == 0
-        page0_lines = session.page_map.visible_lines(0, 0, height)
-        page1_lines = session.page_map.visible_lines(1, 0, height)
-        assert len(page0_lines) == 9
-        assert len(page1_lines) == 1
-        half_leading = (line_px - font_size) / 2
-        bottom_gap = (height - margin_y) - max(line.bottom for line in page0_lines)
-        assert bottom_gap < line_px + half_leading
-    finally:
-        await session.close()
+    # 同步覆盖默认无衬线字体（本机常见 PingFang SC，1.4em 字盒）与回退无衬线字体（macOS CI 常见 1.0em 字盒），
+    # 避免页底留白断言耦合特定字体的 Pango 逻辑字盒高度。
+    installed = _installed_font_families()
+    font_cases: list[tuple[str, str | None]] = [("default", None)]
+    compact_fallback = next(
+        (name for name in ("Hiragino Sans GB", "Heiti SC", "STHeiti") if name in installed),
+        None,
+    )
+    if compact_fallback is not None:
+        font_cases.append((compact_fallback, f'"{compact_fallback}"'))
+
+    for index, (label, font_family) in enumerate(font_cases):
+        spec_kwargs: dict[str, object] = {}
+        if font_family is not None:
+            spec_kwargs["font_family"] = font_family
+        session = RenderSession(tmp_path / f"orphans_{index}", worker=native_render_worker)
+        try:
+            count = await session.paginate(
+                prepared,
+                spec=PageRenderSpec(
+                    width=1248,
+                    height=height,
+                    font_size=font_size,
+                    line_height=line_height,
+                    letter_spacing_scale=0.0,
+                    margin_x=32,
+                    margin_y=margin_y,
+                    **spec_kwargs,  # type: ignore[arg-type]
+                ),
+                stylesheet=stylesheet,
+                images={},
+            )
+            assert count == 2, label
+            assert session.page_map is not None
+            assert session.page_map.locate(p2_first_anchor) == 0, label
+            page0_lines = session.page_map.visible_lines(0, 0, height)
+            page1_lines = session.page_map.visible_lines(1, 0, height)
+            assert len(page0_lines) == 9, label
+            assert len(page1_lines) == 1, label
+            # WeasyPrint 布局树中 TextBox.position_y 对齐 LineBox.position_y，整段行距差（line_px - TextBox.height）
+            # 位于字盒下方；按末行行盒底边（line.top + line_px）度量页底剩余空间，可跨字体严格验证不足一整行。
+            last_line_box_bottom = max(line.top for line in page0_lines) + line_px
+            line_box_bottom_gap = (height - margin_y) - last_line_box_bottom
+            assert 0 <= line_box_bottom_gap < line_px, f"{label}: gap={line_box_bottom_gap}"
+        finally:
+            await session.close()
