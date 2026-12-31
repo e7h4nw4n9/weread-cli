@@ -1,5 +1,43 @@
 # Changelog
 
+## [0.2.2](https://github.com/e7h4nw4n9/weread-cli/compare/v0.2.1...v0.2.2) (2026-12-31)
+
+
+### 新功能
+
+* **rendering:** normalize system sans font, four fallbacks, and dark-bg luminance calibration ([57c3362](https://github.com/e7h4nw4n9/weread-cli/commit/57c336206dd64e94fcebba6ea896384ac3ea1999))
+* **rendering:** use linear-sRGB inverse LUT with stem compensation for dark-bg calibration ([3b6ea4e](https://github.com/e7h4nw4n9/weread-cli/commit/3b6ea4e208e5f238a090f26aeb4cdb738f11455a))
+* **ui:** 注释弹窗支持 h/l 与左右方向键切换及编号显示 ([bfd9d35](https://github.com/e7h4nw4n9/weread-cli/commit/bfd9d358e129f97ee21d52467360bfd4a16b95e8))
+* **ui:** 阅读页复制成功时对复制区域短暂闪烁书架选中行蓝底 ([2b0ce73](https://github.com/e7h4nw4n9/weread-cli/commit/2b0ce73c3630e1e03f8d1e1ad52464b810051711))
+
+
+### 问题修复
+
+* **ci,release:** 合并单 macOS CI 作业、原子更新 uv.lock 并开启草稿提前打标 ([18fd126](https://github.com/e7h4nw4n9/weread-cli/commit/18fd1260346767be3f42fe768c404458d969dd51))
+* **ci,tests:** 修复 macOS 分页留白断言、复制闪烁定时竞态并收紧 CI 仅监听 main 推送 ([128e109](https://github.com/e7h4nw4n9/weread-cli/commit/128e1090d48b5e928c102ec7945d8ce5cb5bd2a7))
+* **rendering:** allow single-line orphans and widows in pagination ([853fb3e](https://github.com/e7h4nw4n9/weread-cli/commit/853fb3e0ea1a64b3a659fce5d3a09bd3fd39e641))
+* **rendering:** append controlled fallback font family for unmapped book fonts ([ca67412](https://github.com/e7h4nw4n9/weread-cli/commit/ca67412571170598d483a86cbdf3220ec89cb33c))
+* **rendering:** omit optional background kwarg when absent in rasterize dispatch ([8cfd81e](https://github.com/e7h4nw4n9/weread-cli/commit/8cfd81e38c1b76371725b3f06dd73594afa698cd))
+* **ui:** 修复注释弹窗触发限高时末两行被裁切且无法滚动的问题 ([9c046cd](https://github.com/e7h4nw4n9/weread-cli/commit/9c046cdac8807e5f0b915eedf29c7f5b13907d2d))
+* **ui:** 统一非阅读页竖直滚动条为 1 列并补齐内容右侧避让留白 ([777c55d](https://github.com/e7h4nw4n9/weread-cli/commit/777c55d9b1d9624814eb666368a28e9f466055ef))
+
+
+### 重构优化
+
+* clean up code review findings across rendering and book layout ([4db8ceb](https://github.com/e7h4nw4n9/weread-cli/commit/4db8cebb8a4133c8518ac04fb02a7e3f9133e31d))
+* **reading:** extract book layout override state machine and slim UI smoke tests ([8abd963](https://github.com/e7h4nw4n9/weread-cli/commit/8abd9630226f7c74528e38bdba09c3766c79d763))
+* **rendering:** introduce render specs, unidirectional cache, and page path isolation ([0faf934](https://github.com/e7h4nw4n9/weread-cli/commit/0faf9348d0c3c9fb5bb4e6762fce50878b65bfa0))
+
+
+### 文档
+
+* update GLOSSARY for book typography normalization ([fcadef0](https://github.com/e7h4nw4n9/weread-cli/commit/fcadef05797288b1ff7297a9a8e50834b1f007de))
+
+
+### 杂项
+
+* 合并 dev 分支至 main 准备发布 0.2.2 ([a476381](https://github.com/e7h4nw4n9/weread-cli/commit/a476381cdc90ddcf95cfa8fac482a2cd2feaabd9))
+
 ## [0.2.1](https://github.com/e7h4nw4n9/weread-cli/compare/v0.2.0...v0.2.1) (2026-12-29)
 
 
