@@ -273,7 +273,7 @@ class RenderSession:
         return path
 
     async def page(self, index: int) -> Path:
-        """返回 index 页的已完成图片，优先复用本会话与工作区缓存位图，缺失时由长驻进程按需栅格化并按需透传终端背景色。"""
+        """返回 index 页的已完成图片，优先复用本会话与工作区缓存位图，缺失时由长驻进程按需栅格化并按需透传终端前/背景色。"""
         if not 0 <= index < self.page_count:
             raise RenderError("页码不在当前章节范围内。")
         path = self.page_path(index)
@@ -290,6 +290,8 @@ class RenderSession:
             job["doc_token"] = self.doc_token
         if self._spec is not None and self._spec.background is not None:
             job["background"] = self._spec.background
+            if self._spec.foreground:
+                job["foreground"] = self._spec.foreground
         try:
             await self._run(job)
         except RenderError:

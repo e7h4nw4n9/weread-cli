@@ -6,28 +6,36 @@ import os
 import sys
 from collections.abc import Sequence
 from contextlib import redirect_stdout
+from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 from PIL import Image
 
-from weread_cli.rendering.color_contrast import parse_background_rgb, relative_luminance
+from weread_cli.rendering.color_contrast import (
+    composite_over_background,
+    parse_background_rgb,
+    relative_luminance,
+)
 from weread_cli.rendering.render_spec import page_image_path
 
 PNG_COMPRESS_LEVEL = 1
 ERROR_MESSAGE = "图形排版失败，请检查本地诊断日志。"
-# 仅在终端背景 WCAG 相对亮度严格小于 0.2（深色终端）时触发温和 alpha 提亮。
+# 仅在终端背景 WCAG 相对亮度严格小于 0.2（深色终端）且前景亮于背景时触发暗底亮度校准。
 DARK_BACKGROUND_LUMINANCE_THRESHOLD = 0.2
-DARK_BACKGROUND_ALPHA_GAMMA = 0.72
-_DARK_BG_ALPHA_LUT: tuple[int, ...] = tuple(
-    0
-    if alpha == 0
-    else 255
-    if alpha == 255
-    else max(1, min(254, round(((alpha / 255.0) ** DARK_BACKGROUND_ALPHA_GAMMA) * 255.0)))
-    for alpha in range(256)
-)
+# 温和茎干补偿指数：在物理线性光逆 sRGB 混合基础上补齐 PDFium 缺失的 macOS CoreText 笔画增厚。
+DARK_BACKGROUND_STEM_GAMMA = 0.85
+# 延迟 rasterize 缺省未传 foreground 时的中性亮前景色兜底基准。
+DEFAULT_DARK_BG_CALIBRATION_FOREGROUND = "#e0e0e0"
+_LUT_BISECTION_ITERATIONS = 16
 _IDENTITY_MATRIX: tuple[float, float, float, float, float, float] = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+
+
+class _RasterizeColorKwargs(TypedDict, total=False):
+    """分发至 rasterize / rasterize_cached_page 的可选终端颜色关键字参数。"""
+
+    background: str
+    foreground: str
 
 
 def should_calibrate_dark_background(background: str | None) -> bool:
@@ -38,18 +46,73 @@ def should_calibrate_dark_background(background: str | None) -> bool:
     return relative_luminance(rgb) < DARK_BACKGROUND_LUMINANCE_THRESHOLD
 
 
+def _resolve_calibration_colors(
+    background: str | None,
+    foreground: str | None = None,
+) -> tuple[tuple[float, float, float], tuple[float, float, float]] | None:
+    """校验并解析暗底校准所需的 (fg_rgb, bg_rgb)；仅对浅字深底生效，不满足或非法时返回 None。"""
+    bg_rgb = parse_background_rgb(background)
+    if bg_rgb is None or relative_luminance(bg_rgb) >= DARK_BACKGROUND_LUMINANCE_THRESHOLD:
+        return None
+    if foreground is None or not foreground.strip():
+        fg_rgb = parse_background_rgb(DEFAULT_DARK_BG_CALIBRATION_FOREGROUND)
+    else:
+        fg_rgb = parse_background_rgb(foreground)
+    if fg_rgb is None or relative_luminance(fg_rgb) <= relative_luminance(bg_rgb):
+        return None
+    return (fg_rgb, bg_rgb)
+
+
+@lru_cache(maxsize=64)
+def _build_dark_background_alpha_lut(
+    fg_rgb: tuple[float, float, float],
+    bg_rgb: tuple[float, float, float],
+) -> tuple[int, ...]:
+    """按实际 (fg_rgb, bg_rgb) 构造 256 项线性光逆 sRGB 合成 LUT（含光滑茎干补偿），保持 0/255 与单调非变暗。"""
+    fg_lum = relative_luminance(fg_rgb)
+    bg_lum = relative_luminance(bg_rgb)
+    lum_span = fg_lum - bg_lum
+    lut = [0] * 256
+    lut[255] = 255
+    previous = 0
+    for alpha in range(1, 255):
+        cov = (alpha / 255.0) ** DARK_BACKGROUND_STEM_GAMMA
+        target_lum = bg_lum + cov * lum_span
+        lo = 0.0
+        hi = 1.0
+        for _ in range(_LUT_BISECTION_ITERATIONS):
+            mid = (lo + hi) * 0.5
+            mid_lum = relative_luminance(composite_over_background(fg_rgb, mid, bg_rgb))
+            if mid_lum < target_lum:
+                lo = mid
+            else:
+                hi = mid
+        solved = round(((lo + hi) * 0.5) * 255.0)
+        mapped = max(previous, alpha, min(254, solved))
+        lut[alpha] = mapped
+        previous = mapped
+    return tuple(lut)
+
+
 def calibrate_dark_background_image(
     image: Image.Image,
     *,
     background: str | None,
+    foreground: str | None = None,
     protected_boxes: Sequence[tuple[int, int, int, int]] = (),
 ) -> Image.Image:
-    """暗底下对非插图半透明字形像素应用 alpha**0.72 查表校正，严格保持 0/255 与 protected_boxes 像素原样。"""
-    if not should_calibrate_dark_background(background) or image.mode != "RGBA":
+    """暗底下对非插图半透明字形应用物理线性光逆 sRGB LUT 校正，严格保持 0/255 与 protected_boxes 像素原样。
+
+    foreground 缺省或空白时回退中性亮前景色 #e0e0e0；显式传入非法值或 L(fg) <= L(bg) 时跳过校准。
+    """
+    if image.mode != "RGBA":
+        return image
+    colors = _resolve_calibration_colors(background, foreground)
+    if colors is None:
         return image
     width, height = image.size
     original_alpha = image.getchannel("A")
-    calibrated_alpha = original_alpha.point(_DARK_BG_ALPHA_LUT)
+    calibrated_alpha = original_alpha.point(_build_dark_background_alpha_lut(*colors))
     for x0, y0, x1, y1 in protected_boxes:
         cx0 = max(0, min(width, x0))
         cy0 = max(0, min(height, y0))
@@ -158,11 +221,12 @@ def rasterize_pdf_pages(
     *,
     sliced: bool = False,
     background: str | None = None,
+    foreground: str | None = None,
 ) -> None:
-    """将 PDF source 中的 page_indices 页栅格化保存到 directory；暗色 background 时保护插图并提亮半透明字形。"""
+    """将 PDF source 中的 page_indices 页栅格化保存到 directory；暗色 background 时保护插图并按 (foreground, background) 提亮半透明字形。"""
     import pypdfium2 as pdfium
 
-    calibrate = should_calibrate_dark_background(background)
+    calibrate = _resolve_calibration_colors(background, foreground) is not None
     scale = 4 / 3
     with pdfium.PdfDocument(source) as pdf:
         for position, target_index in enumerate(page_indices):
@@ -178,7 +242,10 @@ def rasterize_pdf_pages(
                         page, scale=scale, image_size=image.size
                     )
                     output_image = calibrate_dark_background_image(
-                        image, background=background, protected_boxes=protected_boxes
+                        image,
+                        background=background,
+                        foreground=foreground,
+                        protected_boxes=protected_boxes,
                     )
                     if output_image is not image:
                         calibrated = output_image
@@ -194,9 +261,21 @@ def rasterize_pdf_pages(
                 page.close()
 
 
-def rasterize(directory: Path, index: int, *, background: str | None = None) -> None:
+def rasterize(
+    directory: Path,
+    index: int,
+    *,
+    background: str | None = None,
+    foreground: str | None = None,
+) -> None:
     """把 directory 中 chapter.pdf 的 index 页转换为每 CSS 像素一个栅格像素，按需应用暗底亮度校准。"""
-    rasterize_pdf_pages(directory / "chapter.pdf", directory, [index], background=background)
+    rasterize_pdf_pages(
+        directory / "chapter.pdf",
+        directory,
+        [index],
+        background=background,
+        foreground=foreground,
+    )
 
 
 def _configure_logging() -> None:
@@ -210,11 +289,11 @@ def _configure_logging() -> None:
         configure()
 
 
-def _optional_background(job: dict[str, Any]) -> str | None:
-    """从任务载荷 job 中提取可选终端背景色字符串，缺省或空白返回 None。"""
-    raw_background = job.get("background")
-    if isinstance(raw_background, str) and raw_background.strip():
-        return raw_background.strip()
+def _optional_color(job: dict[str, Any], key: str) -> str | None:
+    """从任务载荷 job 中提取键 key 对应的可选终端颜色字符串，缺省或空白返回 None。"""
+    raw_value = job.get(key)
+    if isinstance(raw_value, str) and raw_value.strip():
+        return raw_value.strip()
     return None
 
 
@@ -236,19 +315,19 @@ def _execute(job: dict[str, Any], *, persistent: bool) -> dict[str, Any]:
     if action == "rasterize":
         index = int(job["index"])
         doc_token = job.get("doc_token")
-        background = _optional_background(job)
+        color_kwargs: _RasterizeColorKwargs = {}
+        background = _optional_color(job, "background")
+        foreground = _optional_color(job, "foreground")
+        if background is not None:
+            color_kwargs["background"] = background
+        if foreground is not None:
+            color_kwargs["foreground"] = foreground
         if (directory / "chapter.pdf").is_file() or not isinstance(doc_token, str):
-            if background is None:
-                rasterize(directory, index)
-            else:
-                rasterize(directory, index, background=background)
+            rasterize(directory, index, **color_kwargs)
         else:
             from weread_cli.rendering.native_render import rasterize_cached_page
 
-            if background is None:
-                rasterize_cached_page(directory, index, doc_token)
-            else:
-                rasterize_cached_page(directory, index, doc_token, background=background)
+            rasterize_cached_page(directory, index, doc_token, **color_kwargs)
         return {}
     raise ValueError(f"不支持的渲染动作：{action}")
 

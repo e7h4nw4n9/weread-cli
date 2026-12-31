@@ -491,7 +491,7 @@ async def test_dark_background_calibration_boosts_text_luminance_and_protects_in
                 dark_img, bg_rgb, exclude_boxes=[plain_box, form_box]
             )
             assert base_gain > 0.0
-            assert dark_gain > base_gain * 1.12
+            assert dark_gain > base_gain * 1.20
     finally:
         await session_baseline.close()
         await session_dark.close()

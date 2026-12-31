@@ -232,13 +232,21 @@ def rasterize_cached_page(
     doc_token: str | None = None,
     *,
     background: str | None = None,
+    foreground: str | None = None,
 ) -> None:
     """在 chapter.pdf 尚未写盘前，直接对内存中已排版文档的第 index 页切片并即时栅格化，按需应用暗底亮度校准。"""
     cached = _require_cached_document(directory, doc_token)
     if not 0 <= index < len(cached.document.pages):
         raise ValueError("页码超出当前内存排版文档范围。")
     sliced_pdf: bytes = cached.document.copy([cached.document.pages[index]]).write_pdf()
-    rasterize_pdf_pages(sliced_pdf, directory, [index], sliced=True, background=background)
+    rasterize_pdf_pages(
+        sliced_pdf,
+        directory,
+        [index],
+        sliced=True,
+        background=background,
+        foreground=foreground,
+    )
 
 
 def paginate(job: dict[str, Any], *, write_full_pdf: bool = False) -> dict[str, Any]:
@@ -333,12 +341,26 @@ def paginate(job: dict[str, Any], *, write_full_pdf: bool = False) -> dict[str, 
         temporary = path.with_suffix(".tmp")
         document.write_pdf(temporary)
         temporary.replace(path)
-        rasterize_pdf_pages(path, directory, target_pages, sliced=False, background=background)
+        rasterize_pdf_pages(
+            path,
+            directory,
+            target_pages,
+            sliced=False,
+            background=background,
+            foreground=foreground,
+        )
     else:
         sliced_pdf: bytes = document.copy(
             [document.pages[index] for index in target_pages]
         ).write_pdf()
-        rasterize_pdf_pages(sliced_pdf, directory, target_pages, sliced=True, background=background)
+        rasterize_pdf_pages(
+            sliced_pdf,
+            directory,
+            target_pages,
+            sliced=True,
+            background=background,
+            foreground=foreground,
+        )
     return {
         "page_count": page_count,
         "spans": spans,
